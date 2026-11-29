@@ -3,6 +3,42 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
+## [0.23.2] — 2026-11-29
+
+A patch, and a pairing step — but the first one where the pyguitest release
+being followed fixes something on the *record* path rather than somewhere a
+generated script merely has to tolerate.
+
+pyguitest 0.32.0 changes which member of a composite serves the window family
+on COSMIC and niri. A real session on either desktop sets `DISPLAY` and runs
+Xwayland, so it composes `x11` as well as the compositor's own backend — and
+because `x11` can place windows while `cosmic` and `niri` cannot, `x11` was
+being handed `windows()` and friends. It cannot see a native Wayland client,
+so every window lookup on those desktops returned nothing. `ContextResolver`
+reads `window_at`/`windows` to put a window and an element under each
+recorded point, and the window it finds is what a generated script scopes
+every element lookup to (`within=`) — so on those two desktops a recording
+could not name its window, and the scoping the generator relies on had
+nothing to work with. Nothing this generator emits changes; the floor moves
+because the lookup underneath it now works.
+
+### Changed
+
+- **The pyguitest floor is now 0.32.0, and `PROFILE` moves with it to
+  `pyguitest-0.32`**, with the pin in `pyproject.toml` and the version
+  numbers in `README.md`, `docs/getting-started.md` and
+  `docs/troubleshooting.md` following — `tests/test_docs.py` holds the
+  declared floor equal to `FLOOR`, and the sample `Profile:` lines equal to
+  `PROFILE`, so these move together or not at all.
+
+- **Worth knowing for anyone replaying on COSMIC or niri**: a window
+  placement call there now reaches a backend that cannot serve it instead of
+  being unreachable for want of a window. COSMIC's protocols carry no
+  move/resize request, and `x11` cannot read a `zcosmic_toplevel_handle_v1`
+  id, so `move_window` on a window the compositor issued raises rather than
+  moving anything. A recorded script only moves a window if the recording
+  did, and nothing this generator writes does so on its own.
+
 ## [0.23.1] — 2026-11-28
 
 A patch, and a pairing step only: the profile and floor follow pyguitest
