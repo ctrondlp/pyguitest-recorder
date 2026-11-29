@@ -90,7 +90,7 @@ __all__ = [
     "ValidationError",
 ]
 
-PROFILE = "pyguitest-0.31"
+PROFILE = "pyguitest-0.32"
 """The API profile this generator targets, recorded in the output header.
 
 Bumped with the pyguitest whose surface the emitted calls were actually
@@ -227,7 +227,7 @@ nothing. And `Role.ALERT` / `Role.FILE_CHOOSER` are new as window roles
 there, which `_WINDOW_ROLES` below mirrors.
 """
 
-FLOOR = "0.31.0"
+FLOOR = "0.32.0"
 """The oldest pyguitest a generated script replays correctly on every platform.
 
 What `--require-version` writes into a script (`_require_version_line`), and
@@ -272,6 +272,18 @@ replay on a bare X server with no manager now raises at a move, resize,
 maximize or close instead of passing while the window stays put -- louder,
 and not a reason the floor had to move, since every session with a manager is
 unaffected.
+
+0.32.0 is a pairing step too, and the one release here whose change the
+*record* side wants rather than merely tolerates. It adds no call: what moves
+is which member of a composite serves the window family on COSMIC and niri,
+where a session that also composes `x11` had been answering `windows()` from
+the member that cannot see a native Wayland client -- so every window lookup
+on those desktops found nothing. The resolver reads windows through exactly
+that surface (`window_at`, `windows`), which is where a generated script's
+`within=` scope for each element lookup comes from, so a recording made on
+either desktop under 0.31.0 could not name its window. Nothing emitted here
+renders differently; the floor moves because a script this generator writes
+needs a version where that lookup works.
 """
 
 # AT-SPI roles pyguitest gives a dedicated accessor. Anything else is reached
