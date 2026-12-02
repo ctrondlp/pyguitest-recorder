@@ -3,6 +3,35 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
+## [0.23.3] — 2026-12-02
+
+A patch, and a pairing step. Like 0.23.2 it follows a pyguitest release whose
+change is on the *record* path rather than something a generated script
+merely tolerates — but nothing this generator emits or replays changes, so
+the floor moves only to keep `PROFILE`'s "what the output was checked
+against" claim honest.
+
+pyguitest 0.33.0 fixes `element_at` on X11: over a point an open popup menu
+covers, it now names the item in that popup rather than the widget drawn
+behind it. Qt exposes an open menu to AT-SPI as a descendant of the item
+that opened it, inside the one application frame, so the frame's own
+point query could not see into the popup's separate native window. The
+resolver reaches `element_at` as a fallback where its own popup-layout
+snapshot (`DesktopResolver._popup_at`) has not already named a coordinate
+click, so what improves is a recording's fallback naming of a click over an
+open popup. A generated script names such a click by role and name or by a
+coordinate — neither touched by `element_at` — so it replays the same under
+0.32.0 and 0.33.0.
+
+### Changed
+
+- **The pyguitest floor is now 0.33.0, and `PROFILE` moves with it to
+  `pyguitest-0.33`**, with the pin in `pyproject.toml` and the version
+  numbers in `README.md`, `docs/getting-started.md` and
+  `docs/troubleshooting.md` following — `tests/test_docs.py` holds the
+  declared floor equal to `FLOOR`, and the sample `Profile:` lines equal to
+  `PROFILE`, so these move together or not at all.
+
 ## [0.23.2] — 2026-11-29
 
 A patch, and a pairing step — but the first one where the pyguitest release

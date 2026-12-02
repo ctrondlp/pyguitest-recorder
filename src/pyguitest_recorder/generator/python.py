@@ -90,7 +90,7 @@ __all__ = [
     "ValidationError",
 ]
 
-PROFILE = "pyguitest-0.32"
+PROFILE = "pyguitest-0.33"
 """The API profile this generator targets, recorded in the output header.
 
 Bumped with the pyguitest whose surface the emitted calls were actually
@@ -227,7 +227,7 @@ nothing. And `Role.ALERT` / `Role.FILE_CHOOSER` are new as window roles
 there, which `_WINDOW_ROLES` below mirrors.
 """
 
-FLOOR = "0.32.0"
+FLOOR = "0.33.0"
 """The oldest pyguitest a generated script replays correctly on every platform.
 
 What `--require-version` writes into a script (`_require_version_line`), and
@@ -284,6 +284,21 @@ that surface (`window_at`, `windows`), which is where a generated script's
 either desktop under 0.31.0 could not name its window. Nothing emitted here
 renders differently; the floor moves because a script this generator writes
 needs a version where that lookup works.
+
+0.33.0 is a pairing step, and a record-side one again rather than something a
+generated script replays differently. It adds no call: what moves is that
+`element_at` on X11 now names the item in an open popup menu covering a point
+where it used to answer the widget drawn behind it -- Qt exposes an open menu
+as a descendant of the item that opened it, inside the one frame, so the
+frame's own point query could not see into the popup's separate native
+window. The resolver reaches `element_at` as a fallback where its own
+popup-layout snapshot (`DesktopResolver._popup_at`) did not already name a
+coordinate click, so what improves is a recording's fallback naming of a
+click over an open popup. Nothing emitted here renders differently, and a
+generated script -- which names such a click by role and name and a
+coordinate, neither touched by `element_at` -- replays the same under 0.32.0
+and 0.33.0; the floor moves because `PROFILE` names the pyguitest the output
+was checked against, and that check now runs under 0.33.0.
 """
 
 # AT-SPI roles pyguitest gives a dedicated accessor. Anything else is reached
