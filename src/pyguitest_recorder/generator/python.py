@@ -296,9 +296,13 @@ popup-layout snapshot (`DesktopResolver._popup_at`) did not already name a
 coordinate click, so what improves is a recording's fallback naming of a
 click over an open popup. Nothing emitted here renders differently, and a
 generated script -- which names such a click by role and name and a
-coordinate, neither touched by `element_at` -- replays the same under 0.32.0
-and 0.33.0; the floor moves because `PROFILE` names the pyguitest the output
-was checked against, and that check now runs under 0.33.0.
+coordinate, neither touched by `element_at` -- *does* the same thing on
+replay under 0.32.0 and 0.33.0. A script generated with `require_version`
+still opens with `gui.require_version(FLOOR)`, which is now 0.33.0 and
+refuses to run under 0.32.0 -- the gate working as the floor intends, not a
+change in what the script does -- so the floor moves because `PROFILE` names
+the pyguitest the output was checked against, and that check now runs under
+0.33.0.
 """
 
 # AT-SPI roles pyguitest gives a dedicated accessor. Anything else is reached

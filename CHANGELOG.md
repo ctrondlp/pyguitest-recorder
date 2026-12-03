@@ -20,8 +20,12 @@ resolver reaches `element_at` as a fallback where its own popup-layout
 snapshot (`DesktopResolver._popup_at`) has not already named a coordinate
 click, so what improves is a recording's fallback naming of a click over an
 open popup. A generated script names such a click by role and name or by a
-coordinate — neither touched by `element_at` — so it replays the same under
-0.32.0 and 0.33.0.
+coordinate — neither touched by `element_at` — so what it *does* on replay is
+the same under 0.32.0 and 0.33.0. What moves is the `Profile:` header every
+new script carries (now `pyguitest-0.33`) and, for a script generated with
+`--require-version`, its opening `gui.require_version("0.33.0")`, which
+refuses to run under 0.32.0 rather than replaying unchanged — the floor
+doing its job, as it did at 0.32.0 for 0.31.0.
 
 ### Changed
 
