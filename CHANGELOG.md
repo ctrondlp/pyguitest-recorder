@@ -3,6 +3,37 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
+## [0.23.4] — 2026-12-04
+
+A patch, and a pairing step. Like 0.23.2 and 0.23.3 it follows a pyguitest
+release whose change is on the *record* path rather than something a
+generated script merely tolerates — nothing this generator emits or replays
+changes, so the floor moves only to keep `PROFILE`'s "what the output was
+checked against" claim honest.
+
+pyguitest 0.34.0 fixes compositor detection for a session that names no
+desktop but has a live one — the shape an SSH-driven capture takes, with only
+`WAYLAND_DISPLAY` and the bus address exported. Such a session used to fall
+back to a generic composition with none of the compositor's own backends, so
+on an SSH-driven KDE or GNOME recording the members that place and scope
+windows (`kdotool`, `kwinevents`, `kscreen`; the GNOME Shell extension) did
+not join, and the resolver's `within=` scope and window naming — which read
+those members through `window_at`/`windows` — had nothing to work from.
+pyguitest now asks the session bus and composes the right backends. A
+generated script replays the same under 0.33.0 and 0.34.0; what moves is the
+`Profile:` header every new script carries (now `pyguitest-0.34`) and, for a
+script generated with `--require-version`, its opening
+`gui.require_version("0.34.0")`.
+
+### Changed
+
+- **The pyguitest floor is now 0.34.0, and `PROFILE` moves with it to
+  `pyguitest-0.34`**, with the pin in `pyproject.toml` and the version
+  numbers in `README.md`, `docs/getting-started.md` and
+  `docs/troubleshooting.md` following — `tests/test_docs.py` holds the
+  declared floor equal to `FLOOR`, and the sample `Profile:` lines equal to
+  `PROFILE`, so these move together or not at all.
+
 ## [0.23.3] — 2026-12-02
 
 A patch, and a pairing step. Like 0.23.2 it follows a pyguitest release whose

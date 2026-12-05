@@ -23,7 +23,7 @@ from .generator.python import ValidationError
 from .model import Event, Recording
 from .recorder import Recorder
 
-__version__ = "0.23.3"
+__version__ = "0.23.4"
 
 __all__ = [
     "CaptureUnavailable",
