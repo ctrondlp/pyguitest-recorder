@@ -90,7 +90,7 @@ __all__ = [
     "ValidationError",
 ]
 
-PROFILE = "pyguitest-0.33"
+PROFILE = "pyguitest-0.34"
 """The API profile this generator targets, recorded in the output header.
 
 Bumped with the pyguitest whose surface the emitted calls were actually
@@ -227,7 +227,7 @@ nothing. And `Role.ALERT` / `Role.FILE_CHOOSER` are new as window roles
 there, which `_WINDOW_ROLES` below mirrors.
 """
 
-FLOOR = "0.33.0"
+FLOOR = "0.34.0"
 """The oldest pyguitest a generated script replays correctly on every platform.
 
 What `--require-version` writes into a script (`_require_version_line`), and
@@ -298,11 +298,26 @@ click over an open popup. Nothing emitted here renders differently, and a
 generated script -- which names such a click by role and name and a
 coordinate, neither touched by `element_at` -- *does* the same thing on
 replay under 0.32.0 and 0.33.0. A script generated with `require_version`
-still opens with `gui.require_version(FLOOR)`, which is now 0.33.0 and
-refuses to run under 0.32.0 -- the gate working as the floor intends, not a
-change in what the script does -- so the floor moves because `PROFILE` names
-the pyguitest the output was checked against, and that check now runs under
-0.33.0.
+still opens with `gui.require_version(FLOOR)`, which was 0.33.0 at that step
+and refused to run under 0.32.0 -- the gate working as the floor intends, not
+a change in what the script does -- so the floor moved because `PROFILE`
+names the pyguitest the output was checked against, and that check then ran
+under 0.33.0.
+
+0.34.0 is a pairing step, and a record-side one in the same vein as 0.32.0 --
+a change the record side wants rather than merely tolerates. It adds no call:
+what moves is that pyguitest now identifies the compositor of a session that
+names no desktop but has a live one -- the shape an SSH-driven capture takes,
+with only `WAYLAND_DISPLAY` and the bus address exported -- by asking the
+session bus. Before, such a session fell back to a generic composition with
+none of the compositor's own backends, so on an SSH-driven KDE or GNOME
+recording the members that place and scope windows (`kdotool`, `kwinevents`,
+`kscreen`; the GNOME Shell extension) did not join, and the resolver's
+`within=` scope and window naming -- which read those members through
+`window_at`/`windows` -- had nothing to work from. Nothing emitted here
+renders differently, and a generated script replays the same under 0.33.0 and
+0.34.0; the floor moves because `PROFILE` names the pyguitest the output was
+checked against, and that check now runs under 0.34.0.
 """
 
 # AT-SPI roles pyguitest gives a dedicated accessor. Anything else is reached
