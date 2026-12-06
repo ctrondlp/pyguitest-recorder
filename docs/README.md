@@ -12,6 +12,10 @@ scripts from it. For what it is and how to install it, start at the
 | [recipes.md](recipes.md) | Every flag that matters, by the task it serves — regeneration, checks, secrets, key bindings, config |
 | [troubleshooting.md](troubleshooting.md) | "Why is my script all coordinates?", and the rest |
 
+The vocabulary these pages share with pyguitest — element vs window,
+injection vs capture, backend, capability, session types — is defined once,
+in [pyguitest's glossary](https://github.com/ctrondlp/pyguitest/blob/main/docs/glossary.md).
+
 ## For the applications you record
 
 | File | What's in it |

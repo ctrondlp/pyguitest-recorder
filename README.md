@@ -39,8 +39,9 @@ python3 login_test.py                    # replay it (python on Windows)
 > file, and read [Privacy](#privacy) before recording anything that touches a
 > login.
 
-Recording works on X11 and XWayland, native Windows, macOS, and — with the
-`[wayland]` extra — a native Wayland session. No Wayland *client* can observe
+Recording works on X11 and XWayland (Linux and the BSDs — the X11 path has
+been run live on GhostBSD), on native Windows and macOS, and — with the
+`[wayland]` extra — on a native Wayland session. No Wayland *client* can observe
 another's input through the compositor, so the Wayland backend reads the
 kernel's input devices *below* it instead (`/dev/input`, the `input` group,
 the same access replay already needs); `auto` uses it only where no X server
