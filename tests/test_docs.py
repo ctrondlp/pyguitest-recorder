@@ -104,6 +104,68 @@ def _slug(heading):
     return re.sub(r"-+", "-", text.replace(" ", "-")).strip("-")
 
 
+def _github_slugs(text):
+    """Every anchor GitHub's own slugger mints for a page, byte-exact.
+
+    `_slug` above is deliberately forgiving — it collapses dash runs and trims
+    the ends so a test can ask "is there a section for this". GitHub does
+    neither: a heading naming `--doctor` slugs to `#--doctor-…`, both dashes
+    kept, and a repeated heading gets `-1`, `-2`, … suffixes in document
+    order. A contents entry here once passed the forgiving comparison and
+    scrolled nowhere on the rendered page, which is the failure this exists
+    to catch. Explicit `<a id>` anchors count as written.
+    """
+    slugs = set(re.findall(r"""<a\s+(?:id|name)=["']([^"']+)["']""", text))
+    in_code = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        match = re.match(r"^#{1,6} (.+)$", line)
+        if not match:
+            continue
+        heading = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", match.group(1).strip())
+        heading = heading.replace("`", "")
+        slug = re.sub(r"[^\w\- ]", "", heading.lower(), flags=re.ASCII)
+        slug = slug.replace(" ", "-")
+        candidate, n = slug, 0
+        while candidate in slugs:
+            n += 1
+            candidate = f"{slug}-{n}"
+        slugs.add(candidate)
+    return slugs
+
+
+def test_every_anchor_is_byte_exact_on_github():
+    """The failure the forgiving `_slug` forgives: a wrong-by-a-dash anchor."""
+    slugs_for = {page: _github_slugs(_read(page)) for page in _PAGES}
+    by_path = {(_ROOT / page).resolve(): page for page in _PAGES}
+    seen = cross = 0
+    for page in _PAGES:
+        for target in _LINK.findall(_read(page)):
+            if target.startswith(("http://", "https://", "mailto:")):
+                continue
+            path, _, fragment = target.partition("#")
+            if not fragment:
+                continue
+            if path:
+                destination = by_path.get(((_ROOT / page).parent / path).resolve())
+                if destination is None:
+                    continue
+                cross += 1
+            else:
+                destination = page
+            seen += 1
+            assert fragment.lower() in slugs_for[destination], (
+                f"{page} links to #{fragment}, which is not the anchor GitHub "
+                f"mints for any heading on {destination}"
+            )
+    assert seen > 10, f"only {seen} anchors were checked"
+    assert cross > 2, f"only {cross} cross-page fragments were checked"
+
+
 def _declared_floor():
     """The pyguitest floor from ``pyproject.toml``, as a version string."""
     text = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
