@@ -110,12 +110,12 @@ Capture only ever *reads* the devices, so the ACL grants `r` alone — write
 access on `/dev/input/event*` would let any process running as this user
 inject input, a capability recording never needs. And `[atspi]` is not
 optional garnish here: **password redaction depends on element resolution.**
-The recorder recognises a password field through the accessibility tree; with
+The recorder recognizes a password field through the accessibility tree; with
 no `[atspi]` extra (or a session where resolution is off) it cannot, and text
 typed into one goes into the generated script in clear unless you pass
 `--sensitive`, which redacts all typed text unconditionally.
 
-One behavioural difference between the two: the ACL is stamped on the device
+One behavioral difference between the two: the ACL is stamped on the device
 nodes that exist when the command runs, while group membership covers nodes
 udev creates later (they come up `root:input`). The backend rescans
 `/dev/input` during a recording precisely so a device plugged in mid-session
@@ -132,10 +132,10 @@ X11 machine and a pure-Wayland one alike. Naming `backend = "wayland"` selects
 it outright, and `--backend wayland` does the same from the command line,
 overriding whatever the configuration file's `backend` says — which is what a
 recording driven over SSH needs, since a bare login exports neither
-`XDG_SESSION_TYPE` nor `WAYLAND_DISPLAY` for `auto` to recognise a Wayland
+`XDG_SESSION_TYPE` nor `WAYLAND_DISPLAY` for `auto` to recognize a Wayland
 session by. (`--backend` takes any of `auto`, `xrecord`, `win32`, `macos` or
 `wayland`.) Setting `display` disables the fallback, because that asks for an
-X server by name. A setting the backend cannot honour is refused with an
+X server by name. A setting the backend cannot honor is refused with an
 explanation *before* recording starts, not silently dropped.
 
 Three limits to know going in, all documented in the backend itself:
@@ -152,7 +152,7 @@ Three limits to know going in, all documented in the backend itself:
 - Pointer coordinates are exact for an **absolute device** (a drawing tablet,
   a VM's integration pointer), scaled from the device's own range to the
   screen the DRM connector reports. A **relative mouse** only reports deltas,
-  so its position is tracked from the screen's centre and clamped — and that
+  so its position is tracked from the screen's center and clamped — and that
   starting point is a guess: the offset between the tracked position and the
   real cursor never corrects on its own, so on a session with no absolute
   device a click can be attributed to the wrong window entirely. A session

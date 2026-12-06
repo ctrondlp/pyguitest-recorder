@@ -73,7 +73,7 @@ Keys decode through `libxkbcommon` under the layout `XKB_DEFAULT_*` names (not
 the compositor's active keymap; no variables exported means the library's US
 default), with a fixed US table only where that library will not load; an
 absolute pointer (a tablet, every VM) is scaled exactly, and a relative-only
-mouse is tracked from the screen centre -- a guessed seed whose offset never
+mouse is tracked from the screen center -- a guessed seed whose offset never
 self-corrects -- unless the opt-in `screencast_cursor` setting reads the true
 position from the ScreenCast portal's cursor metadata. It stays marked
 experimental for its remaining edges: coordinate scaling assumes a single

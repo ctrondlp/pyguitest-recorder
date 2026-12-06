@@ -5,7 +5,7 @@ of this — every refusal to name an element is recorded there as a note, for
 that specific recording.
 
 - [Why is my script all coordinates?](#why-is-my-script-all-coordinates)
-- [`--doctor` says element resolution is off](#doctor-says-element-resolution-is-off)
+- [`--doctor` says element resolution is off](#--doctor-says-element-resolution-is-off)
 - [Nothing was captured at all](#nothing-was-captured-at-all)
 - [On Windows, one window records nothing](#on-windows-one-window-records-nothing)
 - [The recording stopped when I did not mean it to](#the-recording-stopped-when-i-did-not-mean-it-to)
@@ -25,7 +25,7 @@ recorder could not *reach* the accessibility layer, it reached it and did not
 *believe* what it was told, or the lookup never came back.
 
 **Start with `--doctor`.** If element resolution is off, that is the whole
-answer — see [the next section](#doctor-says-element-resolution-is-off). A
+answer — see [the next section](#--doctor-says-element-resolution-is-off). A
 recording made that way says so as it starts, in a `note:` line above
 `Recording.`, so you need not perform the whole interaction to find out.
 
@@ -311,7 +311,7 @@ window a `frame`, while UIA's Window control type and AX's `AXWindow` are
 both `window`. A scope written as `gui.element(role="frame", name=...)`
 therefore resolved on Linux and raised `ElementNotFound` on the *second
 statement* of the script on Windows and macOS, before anything had been
-driven. Since 0.16.1 the scope is `gui.window_element(title)`, which names no
+driven. Since 0.17.0 the scope is `gui.window_element(title)`, which names no
 role and answers on all three. Regenerating from the saved session is the fix
 for an older script.
 
@@ -398,7 +398,8 @@ action` (which is why the generator named it at all) and the call then raises
 (2026-09-26) on this repository's probe window: a `SysListView32` *cell* refused
 while the window's `EDIT` accepted the identical call, so the shim's fidelity
 varies by control and cannot be asked in advance. The fix is to act on the
-*control* rather than the piece under the cursor — `gui.list_item("Gamma").click()`,
+*control* rather than the piece under the cursor —
+`gui.element(role="list item", name="Gamma").click()`,
 or `.select()` where the row offers it — and `docs/developers/status.md` records
 what the recorder itself will do about the naming.
 
@@ -504,7 +505,7 @@ document has content. Where the recorder can tell that happened, the script
 does not match on the title at all: it matches the application id instead, as
 `gui.expect_window(app_id="org.gnome.TextEditor", timeout=10)`, and no helper
 is written into the file to do it. A window whose title never changed still
-matches by title, which is the thing a reader recognises.
+matches by title, which is the thing a reader recognizes.
 
 If a replay then fails to find a window that is plainly on screen, check the
 app id the script asks for before anything else. A window has two possible

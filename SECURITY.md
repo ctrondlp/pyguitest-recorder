@@ -10,8 +10,9 @@ exploitable.
 
 A useful report says what an attacker starts with, what they end up able to
 do, and which of the two is more than they had before. `pyguitest-recorder
---doctor` identifies the session, the selected capture backend and the
-permission tier it found, which is usually the context that matters.
+--doctor` identifies the session, the selected capture backend and whether
+the permission that backend needs is in place, which is usually the context
+that matters.
 
 **Do not attach a session `.json` to a report.** They are credential-bearing
 by design (see below) — describe the shape of the problem instead, or build a

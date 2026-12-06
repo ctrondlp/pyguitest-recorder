@@ -20,7 +20,7 @@ platform.
 
 Two caveats, so the rest is read accurately. Accessibility and automation are
 not the same thing: a test can also match a window title, compare an image or
-click a coordinate, so a badly labelled application is harder to test, not
+click a coordinate, so a badly labeled application is harder to test, not
 impossible. And not everything the tree exposes is worth testing against: a
 name that changes with state is published, visible and still useless to a
 test.
@@ -31,7 +31,7 @@ test.
 [Why it matters](#why-it-matters-the-failure-is-silent) ·
 [1. Names](#1-name-every-control-a-user-acts-on) ·
 [2. Unique names](#2-make-names-unique-within-a-window) ·
-[3. Widget types](#3-use-the-widget-type-that-matches-the-behaviour) ·
+[3. Widget types](#3-use-the-widget-type-that-matches-the-behavior) ·
 [4. Stable names](#4-keep-names-stable-when-state-changes) ·
 [5. Window identity](#5-give-the-window-a-stable-identity) ·
 [6. Positions](#6-report-widget-positions-where-your-toolkit-allows) ·
@@ -82,7 +82,7 @@ what it does and does not check, and the shape to paste it into a suite.
 
 ### If you are choosing a toolkit, or writing a custom widget
 
-[Section 3](#3-use-the-widget-type-that-matches-the-behaviour) decides whether
+[Section 3](#3-use-the-widget-type-that-matches-the-behavior) decides whether
 any of the rest is reachable. A "button" built from a clickable box, a canvas
 you draw yourself, a virtualized list that publishes nothing — none of those
 can be fixed by labelling, because there is nothing there to label.
@@ -149,7 +149,7 @@ Nothing in that file says what it does. It breaks when the window moves, when
 a toolbar item is added, and when the dialog opens a little slower than it did
 on the day it was recorded.
 
-**After**, with `Save` labelled, the filename entry `labelled-by` its label,
+**After**, with `Save` labeled, the filename entry `labelled-by` its label,
 and a status message that appears while writing:
 
 ```python
@@ -329,7 +329,7 @@ In order of preference:
 3. If neither is possible, at least know it — the test will have to find the
    parent first.
 
-## 3. Use the widget type that matches the behaviour
+## 3. Use the widget type that matches the behavior
 
 A "button" built from a clickable box or a bare drawing area shows up outside
 your process as a generic container. It's not findable as a button, it isn't
@@ -355,7 +355,7 @@ about, and where a custom implementation most often publishes nothing.
   moment anything is sorted or inserted.
 - **Expose selection as state, not as styling.** A test asks "is this row
   selected?" through the selected state. If selection exists only as a
-  background colour, it is invisible to everything outside your process.
+  background color, it is invisible to everything outside your process.
 - **Name the columns.** A cell whose column is anonymous can only be found
   positionally, which is the table equivalent of a pixel coordinate.
 - **Virtualized lists are a real constraint, not a bug** — a list that
@@ -670,7 +670,7 @@ fix — "4 visible control(s) have no accessible name: 3 x push button, 1 x
 entry".
 
 **What it does not check**, so nobody reads a green build as more than it is:
-colour contrast, keyboard operability, tab order, focus visibility, whether a
+color contrast, keyboard operability, tab order, focus visibility, whether a
 name is *meaningful* rather than merely present (`"Button1"` passes), whether
 labels are associated with the right fields, screen-reader announcement
 quality, or anything about states and values being honest. It is a floor, not

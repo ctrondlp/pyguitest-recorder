@@ -24,7 +24,7 @@ generated script did with it.
   application developers. It is the answer when a recording came out as
   coordinates because of the application rather than the tool.
 - **Adding tests** — the suite drives fakes rather than a live desktop, which
-  makes a test that pins a normalisation rule the cheapest contribution here.
+  makes a test that pins a normalization rule the cheapest contribution here.
 - **Fixing a bug** — a fix with a regression test beside it is the easiest
   thing to review, and the entries in [CHANGELOG.md](CHANGELOG.md) are usually
   that shape, naming the live run that found the bug.
@@ -165,9 +165,8 @@ ran `twine check --strict` over.
 **On PyPI** — a Trusted Publisher rather than an API token:
 
 1. pypi.org → *Your account* → *Publishing* → *Add a new pending publisher*
-   (the pending form specifically — this project has no release yet, so
-   *Manage* → *Publishing* on an existing project isn't an option until
-   after the first upload).
+   (the pending form is only for a project that has never published; this
+   one has, so *Manage* → *Publishing* on the project is the place).
 2. PyPI Project Name `pyguitest-recorder`, Owner `ctrondlp`, Repository
    `pyguitest-recorder`, Workflow name `ci.yml`, Environment name `pypi`.
 
