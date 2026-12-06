@@ -30,7 +30,7 @@ recording has to invent it again. Same for the capture backends: a backend
 that cannot see an event is a backend to fix, not an event to filter out.
 
 **Phrases to treat as alarms in your own output.** "Left open and
-characterised", "reported rather than changed", "recorded here rather than
+characterized", "reported rather than changed", "recorded here rather than
 fixed", "awaits a future round", "out of scope for this change",
 "pre-existing, so not mine". When one appears, either fix the thing or ask.
 
@@ -152,7 +152,7 @@ through the same backend).
 
 **A platform-specific change needs a live check on that platform before it
 ships, not just this repo's mocked test suite.** If a change touches a
-capture backend (`backends/windows.py` or the win32 hook path, X11/XRecord,
+capture backend (`backends/win32.py`'s hook path, X11/XRecord,
 `backends/wayland.py`'s evdev reader — which has five live compositors to
 answer to, see `docs/developers/status.md` — or `backends/macos.py`'s
 `CGEventTap`), the resolver's platform-specific

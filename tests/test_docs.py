@@ -305,7 +305,11 @@ def test_documented_flags_exist_in_the_parser():
     for action in parser._actions:
         known.update(action.option_strings)
     for page in _PAGES:
-        for flag in re.findall(r"(?<![\w-])--[a-z][a-z0-9-]+", _read(page)):
+        # `(?<!\(#)` keeps a link target out of the flag set: a heading that
+        # *starts* with a flag spelling (`## --doctor says ...`) slugs to an
+        # anchor whose leading dashes GitHub keeps, so `(#--doctor-...)` is a
+        # link, not a documented flag.
+        for flag in re.findall(r"(?<!\(#)(?<![\w-])--[a-z][a-z0-9-]+", _read(page)):
             if flag in _NOT_OURS:
                 continue
             assert flag in known, f"{page} documents {flag}, which the parser lacks"

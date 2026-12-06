@@ -47,7 +47,7 @@ the same access replay already needs); `auto` uses it only where no X server
 is reachable, so one install serves an X11 and a Wayland machine alike.
 `--backend` overrides that selector — `auto`, `xrecord`, `win32`, `macos` or
 `wayland` — and is how a recording is driven over SSH, where a bare login
-exports nothing for `auto` to recognise a Wayland session by.
+exports nothing for `auto` to recognize a Wayland session by.
 Keyboard, typed text, and clicks on focus- or selection-taking controls are
 element-named there; a plain button, which the Wayland toolkit publishes no
 observable event for, records as a coordinate.
@@ -328,16 +328,21 @@ once, so a single such block consumed the call. 0.25.0 makes that activation
 refusal a plain `PyGUITestError`, which falls into the retry branch so
 `focus_window` asks again, pausing between attempts, while the "no owning
 process" case alone keeps the `CapabilityUnsupported` fast-fail -- a
-behavioural change `validate()` cannot catch, since the method is present on
+behavioral change `validate()` cannot catch, since the method is present on
 either side of it.
 
-0.30.0 is the release this output is verified against now. That step is a
-pairing one -- nothing here renders a call 0.30.0 introduced -- but it does
+0.34.0 is the release this output is verified against now. The steps from
+0.31.0 to it are pairing ones -- nothing here renders a call they introduced:
+0.31.0 adds `Session.keymap_safe`, 0.32.0 fixes which composite member serves
+the window family on COSMIC and niri and 0.33.0 `element_at` over an open
+popup on X11 (both on the *record* path the resolver reads), and 0.34.0
+composes the compositor's own backends for an SSH session that names no
+desktop. 0.30.0 before them did
 change what one emitted construct *does* on a Mac: an AltGr chord, which the
 generator spells `&(…)`, used to type a literal ampersand into the
 application there, and 0.30.0 refuses it instead. A script generated here
 and replayed under 0.29.0 on macOS therefore does the wrong thing silently
-where this floor does it loudly.
+where that floor does it loudly.
 
 The step to 0.29.0 before it was load-bearing: this generator renders
 `Role.POPUP_MENU`, `Role.MENU_BAR` and `Role.TOOL_TIP` -- a Qt popup menu, a
@@ -349,7 +354,7 @@ every later action in that application unanswered, so the dialog it opened is
 never dismissed -- and on 0.26.1 that call could move no pointer at all on a
 GNOME/Wayland session, silently. 0.27.0 fixes the route, and is also the
 release whose macOS backend reads `AXSubrole`, which is what lets this
-recorder recognise a Mac dialog.
+recorder recognize a Mac dialog.
 
 0.26.1, the floor before it, was a smaller step with its own specific
 reason: this generator emits `Prior` and

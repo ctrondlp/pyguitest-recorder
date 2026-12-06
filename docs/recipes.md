@@ -12,6 +12,7 @@ see [troubleshooting.md](troubleshooting.md).
 - [Forcing coordinates, or forcing elements](#forcing-coordinates-or-forcing-elements)
 - [Turning off inference](#turning-off-inference)
 - [Changing how long an inferred wait is allowed](#changing-how-long-an-inferred-wait-is-allowed)
+- [Pacing the replay's own input](#pacing-the-replays-own-input)
 - [Putting your own header on the file](#putting-your-own-header-on-the-file)
 - [Quieting warnings you already know about](#quieting-warnings-you-already-know-about)
 - [Recording a specific display](#recording-a-specific-display)
@@ -150,7 +151,7 @@ showing, so it needs the menu to have been opened by a click the recording saw.
 **Choose the motion for a menu-driven interface deliberately.** Under
 `motion = "natural"` a move from one point to the next with no rest beside it
 is drawn as a bowed line, and from a menu-bar entry down to an item that line can
-clip the neighbouring entry -- in GTK, an open menu switches to whichever entry
+clip the neighboring entry -- in GTK, an open menu switches to whichever entry
 the pointer crosses, so the item the next line clicks is no longer showing. The
 same recording replayed correctly under `--teleport-motion` (the default) and
 failed under `--natural-motion`, measured on pluma; `--recorded-motion` keeps the
