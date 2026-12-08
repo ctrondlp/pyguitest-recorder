@@ -63,24 +63,103 @@ minutes, which is precisely the recording that produces them.
 """
 
 
-def _injected_note(keysyms: list[str]) -> str:
+def _injected_note(keysyms: list[str], withheld: int = 0) -> str:
     """Say which keystrokes came from another process, and how many.
 
     Named rather than counted alone: a reader who sees `F15` here recognises
     their own keep-awake script instantly, where "3 injected keystrokes" would
     send them looking through the script for something they did.
+
+    Only names that cannot *be* the injected text are said, though. The same
+    injected flag marks a password manager's auto-type, whose keysyms are the
+    secret one character at a time -- `U+XXXX` under `KEYEVENTF_UNICODE`, bare
+    letters under virtual-key auto-type -- and this note travels with the
+    script, so naming "the first five distinct keysyms" printed the first five
+    distinct characters of a password into the very artifact the
+    sensitive-field redaction had just scrubbed the text run from. The keys
+    that did produce text never reach here by name at all -- see
+    `Recorder._note_injected`.
+
+    **Nor by number.** `withheld` is how many there were, and for an
+    auto-typed password that integer *is* the secret's length: it narrows a
+    guess, it is one of the few facts a redacted field exists to withhold, and
+    this note travels with the script to wherever the script goes. So the only
+    count this says out loud is of the presses it can also name -- the
+    keep-awake reading, where "twice a minute" is the useful part -- and the
+    withheld presses are reported as having happened and in no other way. Where
+    every press was withheld the note carries no digit at all, which is checked
+    rather than merely intended -- see
+    `test_no_number_at_all_appears_where_every_press_was_withheld`. A *total* is
+    just as disclosing as the withheld count, since a reader can subtract the
+    named one, so no total is printed either.
+
+    What is left is the same line the excluded-windows note draws when it names
+    the patterns and never the titles that matched them: the reader learns that
+    something else was typing, which is the whole of what the note is for, and
+    nothing about what it typed.
+
+    The test below is a *weaker* backstop than that rule, not the same rule
+    applied twice, and the difference is worth stating because it is where the
+    residual exposure lives. It withholds a single character and a `U+XXXX`
+    form; it does **not** withhold a multi-character keysym that is a
+    character, which is exactly what X11 calls punctuation -- `comma`,
+    `period`, `minus`, `space`, `semicolon`, `apostrophe`, `grave`, `equal`.
+    Given a press marked injected with no `text` filled in, those would be
+    named, which for an auto-typed password means naming which punctuation it
+    contains.
+
+    Nothing reaches that today: `injected` is set by the win32 backend alone
+    (see `RawEvent.injected`), and that backend fills `text` for every key that
+    produces one -- `ToUnicodeEx` for a real virtual key, and `VK_PACKET`'s own
+    `scanCode` for `KEYEVENTF_UNICODE`, which the `U+XXXX` clause catches in
+    any case. So this is a latent gap, owned by whoever next sets `injected` on
+    a backend: a capture source that marks injection without filling `text`
+    needs this test strengthened before it ships, not merely this note read.
     """
-    seen: list[str] = []
+    named: list[str] = []
+    presses = 0
+    unnamed = withheld
     for keysym in keysyms:
-        if keysym not in seen:
-            seen.append(keysym)
-    named = ", ".join(seen[:5]) + (", ..." if len(seen) > 5 else "")
+        if len(keysym) > 1 and not keysym.startswith("U+"):
+            presses += 1
+            if keysym not in named:
+                named.append(keysym)
+        else:
+            unnamed += 1
+    shown = ", ".join(named[:5]) + (", ..." if len(named) > 5 else "")
+    # The reason the withheld half carries no figure, said once and shared by
+    # both branches that have one.
+    because = (
+        "an injected keysym can be a character of injected text, and how many "
+        "there were is how long that text was"
+    )
+    tail = (
+        "whatever the script kept of them it marks rather than drops, but "
+        "nothing pressed them -- a keep-awake or macro tool is the usual "
+        "source, and stopping it while recording is the fix"
+    )
+    if not presses:
+        # Not one digit in this branch, which is the point of it: an
+        # auto-typed password is entirely withheld, so any number here would
+        # be its length. "further" is deliberately absent too -- nothing was
+        # enumerated, and the phrasing must not read as an elided list.
+        return (
+            "Keystrokes in this recording were injected by another process "
+            f"rather than typed, their names and number withheld -- {because}; "
+            f"{tail}"
+        )
+    if not unnamed:
+        return (
+            f"{presses} keystroke(s) in this recording were injected by "
+            f"another process rather than typed ({shown}); {tail}"
+        )
+    # Both kinds at once -- a keep-awake tool and a password manager can run
+    # in one session. The count is of the *named* presses only, never a total,
+    # because a total minus a named count is the withheld count.
     return (
-        f"{len(keysyms)} keystroke(s) in this recording were injected by "
-        f"another process rather than typed ({named}); they are in the script "
-        "because this recorder does not drop what it saw, but nothing pressed "
-        "them -- a keep-awake or macro tool is the usual source, and stopping "
-        "it while recording is the fix"
+        f"{presses} named keystroke(s) in this recording were injected by "
+        f"another process rather than typed ({shown}), along with further "
+        f"keystrokes, their names and number withheld -- {because}; {tail}"
     )
 
 
@@ -714,8 +793,21 @@ class Recorder:
     """The furthest behind live input consumption ever fell during this run."""
 
     _injected_keys: list[str] = field(default_factory=list, init=False)
-    """Keysyms another process synthesised during this run. See
-    `_note_injected`."""
+    """Keysyms another process synthesised during this run, text ones left out.
+    See `_note_injected`."""
+
+    _injected_text_keys: int = field(default=0, init=False)
+    """How many of this run's injected presses produced text.
+
+    Counted rather than collected, because collecting them would be keeping a
+    copy of what another process typed -- which is the password a manager
+    auto-typed, in a field the normalizer has just redacted. See
+    `_note_injected`.
+
+    An integer held in memory, and never one printed: `_injected_note` reads
+    this only to decide *whether* to say that withheld presses happened, since
+    the number itself is the length of the text they typed. Anything new that
+    reads this field owes the same restraint."""
 
     _lag_reported_at: float = field(default=0.0, init=False)
     """When `on_lag` was last called, so it is not called per event."""
@@ -960,8 +1052,15 @@ class Recorder:
         gap = getattr(self._backend, "hook_lost_seconds", None)
         if isinstance(gap, float):
             self.recording.environment.notes.append(_hook_lost_note(gap))
-        if self._injected_keys:
-            self.recording.environment.notes.append(_injected_note(self._injected_keys))
+        if self._injected_keys or self._injected_text_keys:
+            # Both halves, because an auto-typed password is *only* the half
+            # this recorder deliberately did not keep by name -- a note that
+            # fired on the keep-awake case and stayed silent on the one that
+            # put a whole injected text run in the script would have the
+            # priority backwards.
+            self.recording.environment.notes.append(
+                _injected_note(self._injected_keys, self._injected_text_keys)
+            )
         if self._excluded_events:
             # The sanctioned exception to "marked, never dropped": the events
             # are gone on purpose, so the note names how many and under which
@@ -1136,9 +1235,28 @@ class Recorder:
         what a screen-sharing or remote-control tool does constantly, and a
         note firing on every recording made over RDP would be noise rather
         than a finding.
+
+        A press that produced text is counted and not kept, which is what
+        stops the note becoming the leak the redaction just prevented: the
+        other thing injection means is a password manager's auto-type, and
+        there the keysyms *are* the secret, one character per keystroke. The
+        backend's own `text` is what decides, because a key name cannot be
+        trusted to tell: X11 names punctuation `comma`, `period`, `minus`,
+        `space` -- multi-character names that are characters all the same.
+
+        This is the only test that closes that hole, and `_injected_note`'s own
+        is deliberately weaker rather than the same line drawn twice -- it
+        withholds a single character and a `U+XXXX` form and would still name
+        `comma`. That matters only for a backend that marks a press injected
+        without filling `text` in, which none does: `injected` is win32's alone
+        and win32 always fills it. See `_injected_note` for what a new capture
+        source owes this note before setting the flag.
         """
         if getattr(raw, "injected", False) and getattr(raw, "kind", "") == "key_press":
-            self._injected_keys.append(getattr(raw, "keysym", "") or "?")
+            if getattr(raw, "text", ""):
+                self._injected_text_keys += 1
+            else:
+                self._injected_keys.append(getattr(raw, "keysym", "") or "?")
 
     def _pending_events(self) -> list[Any] | None:
         """What capture holds that has not been consumed, or None if it cannot say.

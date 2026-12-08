@@ -25,12 +25,48 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
 __all__ = [
+    "PORTABLE_BASE_KEYS",
     "RawEvent",
     "RawKind",
     "CaptureBackend",
     "CaptureUnavailable",
     "pending_from",
 ]
+
+PORTABLE_BASE_KEYS = frozenset({"Tab", "Print", "Pause"})
+"""Named keys a *shifted* keysym may be rewritten to as its base spelling.
+
+`RawEvent.base_keysym` is offered wherever both keysyms name a character --
+`equal` under a `plus` -- and that rule, on its own, declined every pair whose
+members are both *keys*. Two of those are real and common: Shift+Tab resolves
+to `ISO_Left_Tab` and Shift+Print to `Sys_Req` (Shift+Pause to `Break` on the
+X11 path), and all three of those shifted names are refused by pyguitest's
+uinput, win32 and macquartz backends -- so a recorded Ctrl+Shift+Tab, which is
+"previous tab" in every browser and editor there is, generated
+`gui.send_keys("^(+({ISO_Left_Tab}))")` and raised on three of the five
+backends that resolve a name.
+
+The pairs that must keep declining are the keypad's. With Num Lock on, the
+keypad 7 resolves to `KP_7` while level 0 of that key is `KP_Home` -- the
+key's *other legend*, not an unshifted spelling of this one -- and carrying it
+as a base renames a recorded Ctrl+KP_7 to a key uinput, win32 and macquartz
+have no name for at all, which is the very failure a base spelling exists to
+prevent. Nothing readable from the keysyms separates the two cases, so what
+separates them here is the one thing that actually matters: whether the base
+is a name a replay can press. `Tab`, `Print` and `Pause` are names this
+package already records plain presses of, so substituting one introduces no
+refusal the plain key does not already have (`Print` and `Pause` have no key
+on a Mac, which is true of `Sys_Req` and `Break` as well). `KP_Home`,
+`KP_Delete` and the rest of the keypad's level-0 legends are not.
+
+The three are the measured level-0 names of every named shift pair a standard
+PC keymap carries -- enumerated over a live US keymap, where the only others
+were the keypad's and two vendor keycodes above 200 whose shifted member is a
+hex keysym nothing can press either way. `tests/test_keysyms.py` is the
+authority that each name here really does resolve on every replay backend;
+this set must stay a subset of the vocabulary that file holds to them, and a
+name added here without going through that check is a name that can raise at
+replay."""
 
 RawKind = Literal[
     "motion",
@@ -55,6 +91,18 @@ class RawEvent:
     whole pipeline unchanged. `text` is the character the key produced when it
     produced one, which is what the normalizer coalesces into typed strings.
 
+    `base_keysym` is the *unshifted* name of the same physical key, carried
+    only where it differs from `keysym` -- `equal` beside a `plus` that Shift
+    produced. Two names for one press, because the two consumers want
+    different ones: a run of typing wants the character that was typed, and a
+    chord has to name a key `Session.press_key` will accept, which a shifted
+    character is not: `uinput`, `win32`, `macquartz` and the portal transport
+    all refuse `plus` by name. None means
+    "the keysym above is already the base spelling", which is the answer for
+    every key that is not a shifted character and for every backend that does
+    not fill this in. See `analyzer/normalize.py`'s `_on_key_press`, which is
+    where the choice between the two is made.
+
     `injected` is False everywhere except the win32 backend, which is the one
     capture source that can actually tell: `KBDLLHOOKSTRUCT`/`MSLLHOOKSTRUCT`
     carry `LLKHF_INJECTED`/`LLMHF_INJECTED`, a bit XRecord has no equivalent
@@ -73,6 +121,7 @@ class RawEvent:
     dy: int = 0
     keysym: str = ""
     text: str = ""
+    base_keysym: str | None = None
     injected: bool = False
 
     def to_dict(self) -> dict[str, object]:
@@ -88,6 +137,7 @@ class RawEvent:
             "dy": self.dy,
             "keysym": self.keysym,
             "text": self.text,
+            "base_keysym": self.base_keysym,
             "injected": self.injected,
         }
 

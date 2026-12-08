@@ -8,8 +8,10 @@ with real `Xlib.protocol.event` structures and stand-in connections, which is
 the difference between this file being written and being known to work.
 """
 
+import contextlib
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -173,13 +175,14 @@ def motion(x=7, y=8):
     )
 
 
-def backend(keymap=None, screen=0, group_mask=None, stop_key=None):
+def backend(keymap=None, screen=0, group_mask=None, stop_key=None, numlock_mask=None):
     made = X11CaptureBackend(screen=screen, stop_key=stop_key)
     made._control = FakeConnection(keymap)
     made._pump = FakeConnection(keymap)
     made._keymap = _keymap_of(keymap)
     made._keysyms = _keysym_names({"XK": __import__("Xlib.XK", fromlist=["XK"])})
     made._group_mask = group_mask
+    made._numlock_mask = numlock_mask
     return made
 
 
@@ -356,6 +359,70 @@ def test_a_restart_does_not_inherit_the_previous_run_held_keys(monkeypatch):
     assert made._down == set()
 
 
+def test_a_restart_delivers_the_new_runs_events_instead_of_ending_at_once(monkeypatch):
+    """A second run on the same backend is a recording, not an empty stream.
+
+    `start()`'s docstring has always promised the instance is startable
+    again, and three pieces of per-run state said otherwise: `_finished`,
+    set when the stop chord completed, made the restarted pump drop
+    everything it parsed; and the end-of-stream markers `stop()` and
+    `_run`'s finally had put on the reused queue made `events()` return
+    before reaching anything the new run captured. The recorder's win32
+    backend fixed exactly this class (its `start()` takes a fresh queue and
+    resets the rest), and there is nothing different about this one.
+    """
+    from Xlib import XK
+
+    gates = []
+
+    class Fake(FakeConnection):
+        """A connection whose record context can be enabled once per run."""
+
+        def __init__(self):
+            super().__init__(keymap={(9, 0): XK.XK_Escape})
+
+        def query_extension(self, name):
+            return True
+
+        def record_create_context(self, *args):
+            # One gate per run, created before that run's pump starts, so a
+            # stop() in the first run cannot let the second run's pump
+            # straight back out again.
+            gates.append(threading.Event())
+            return object()
+
+        def record_enable_context(self, context, callback):
+            gates[-1].wait(timeout=5)
+
+        def record_free_context(self, context):
+            pass
+
+        def record_disable_context(self, context):
+            for gate in gates:
+                gate.set()
+
+    monkeypatch.setattr(x11_module, "_connect", lambda xlib, name: Fake())
+    made = X11CaptureBackend(stop_key=StopKey())
+
+    made.start()
+    made._handle(FakeReply(key(9), key(9, kind=xevent.KeyRelease), key(9)))
+    assert made.stop_pressed_at is not None
+    assert [e.kind for e in made.events()] == [
+        "key_press",
+        "key_release",
+        "key_press",
+    ]
+    made.stop()
+
+    made.start()
+    assert made.stop_pressed_at is None, (
+        "the previous run's stop press is not this one's"
+    )
+    made._handle(FakeReply(key(9)))
+    made.stop()
+    assert [e.kind for e in made.events()] == ["key_press"]
+
+
 def test_two_different_keys_held_at_once_are_both_reported():
     """The held set is per keycode, not a single flag."""
     from Xlib import XK
@@ -374,6 +441,154 @@ def test_the_shift_state_picks_the_shifted_keysym():
     made._handle(FakeReply(key(38, state=1)))
     got = drain(made)[0]
     assert (got.keysym, got.text) == ("A", "A")
+
+
+def test_a_shifted_character_also_records_the_base_keysym():
+    """The keysym that was typed, and the one a chord over it has to name.
+
+    `plus` is right for text and unreplayable as a key name: `uinput`,
+    `win32`, `macquartz` and the portal transport all refuse a
+    shifted-character keysym, so the base spelling travels beside it for
+    the chord path to use. See
+    `analyzer/normalize.py`'s `_on_key_press`.
+    """
+    from Xlib import XK
+
+    made = backend(keymap={(21, 0): XK.XK_equal, (21, 1): XK.XK_plus})
+    made._handle(FakeReply(key(21, state=x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert (got.keysym, got.text) == ("plus", "+")
+    assert got.base_keysym == "equal"
+
+
+def test_a_key_that_is_its_own_base_records_no_second_spelling():
+    # None rather than a copy of `keysym`: the field says "the chord wants a
+    # different name than the text did", and for most keys it does not.
+    from Xlib import XK
+
+    made = backend(keymap={(38, 0): XK.XK_a, (38, 1): XK.XK_A})
+    made._handle(FakeReply(key(38)))
+    assert drain(made)[0].base_keysym is None
+
+
+def test_the_keypad_is_not_renamed_to_its_level_zero_legend():
+    """Shift moves the keypad's level, and its unshifted member is another key.
+
+    The guard, and the measurement that makes it one. A keypad keycode carries
+    `[KP_Home, KP_7]`, so Shift+KP_7 resolves to `KP_7` -- correct -- while the
+    unshifted member of that pair is `KP_Home`: the key's *other legend*, not an
+    unshifted spelling of this one. Offered as a base it renamed a recorded
+    Ctrl+KP_7 to a key neither pyguitest's uinput backend nor its win32 one has
+    a name for at all (there is no `KEY_KP_HOME`, and no virtual key either),
+    turning a chord that replayed everywhere into one that replays on X11 alone.
+    `KP_Home` names no character, which is exactly what the guard tests -- the
+    same rule `_xkb._base_spelling` applies on the other capture path.
+    """
+    from Xlib import XK
+
+    made = backend(keymap={(79, 0): XK.XK_KP_Home, (79, 1): XK.XK_KP_7})
+    made._handle(FakeReply(key(79, state=x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert got.keysym == "KP_7"
+    assert got.base_keysym is None
+
+
+@pytest.mark.parametrize(
+    ("unshifted", "shifted", "resolved", "base"),
+    [
+        ("XK_Tab", "XK_ISO_Left_Tab", "ISO_Left_Tab", "Tab"),
+        ("XK_Print", "XK_Sys_Req", "Sys_Req", "Print"),
+        ("XK_Pause", "XK_Break", "Break", "Pause"),
+    ],
+)
+def test_a_shift_pair_of_named_keys_offers_the_base_it_can_press(
+    unshifted, shifted, resolved, base
+):
+    """The pairs whose members are both keys, and which of them can be pressed.
+
+    Neither member of these three is a character, so the character rule
+    declined them and the chord kept `ISO_Left_Tab`/`Sys_Req`/`Break` --
+    measured against pyguitest 0.35.0, refused by uinput, win32 and macquartz
+    (`Break` by uinput and macquartz, `Sys_Req` by win32 and macquartz). A
+    recorded Ctrl+Shift+Tab therefore generated
+    `gui.send_keys("^(+({ISO_Left_Tab}))")` and raised on replay anywhere but
+    X11 and the portal, for the commonest "previous tab" chord there is.
+
+    What separates these from the keypad is not readable in the keysyms, so it
+    is not read there: the base is offered when it is a name every replay
+    backend accepts -- `PORTABLE_BASE_KEYS`, held to that claim by
+    `tests/test_keysyms.py`. `Tab`, `Print` and `Pause` are; `KP_Home` and
+    `KP_Delete` are not, which is `test_the_keypad_is_not_renamed_*` below.
+    """
+    from Xlib import XK
+
+    made = backend(
+        keymap={(23, 0): getattr(XK, unshifted), (23, 1): getattr(XK, shifted)}
+    )
+    made._handle(FakeReply(key(23, state=x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert got.keysym == resolved
+    assert got.base_keysym == base
+
+
+def test_a_shift_pair_whose_base_no_backend_can_press_still_offers_none():
+    """The keypad's decimal key, which is the guard's shape without the digit.
+
+    `[KP_Delete, KP_Decimal]` is a real pair on a real keymap, and both
+    members are named keys -- so the character rule is no help and the only
+    thing that declines it is `KP_Delete` not being pressable: measured,
+    pyguitest's uinput, win32 and macquartz backends all refuse that name,
+    while `KP_Decimal` is accepted by every one of them. Renaming the key
+    would have taken a working chord and broken it on three backends.
+    """
+    from Xlib import XK
+
+    made = backend(keymap={(91, 0): XK.XK_KP_Delete, (91, 1): XK.XK_KP_Decimal})
+    made._handle(FakeReply(key(91, state=x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert got.keysym == "KP_Decimal"
+    assert got.base_keysym is None
+
+
+def test_an_altgr_group_base_is_offered_and_is_not_a_portable_name():
+    """A stated limit of the X11 path, not a case the base spelling fixes.
+
+    X11 reaches the third level by switching keyboard *group*, so the unshifted
+    member of the group the press was made in is the AltGr keysym itself -- `at`
+    for a German AltGr+q, `asciitilde`'s partner here. Both names are
+    characters, so the guard offers it, and `at` is a name pyguitest's uinput
+    and win32 backends both refuse: the chord is no worse than the `asciitilde`
+    it replaces, and no better.
+
+    Closing it means reading group 1's unshifted keysym -- the physical key's
+    plain legend, `q`, which is what `_xkb._base_spelling` answers for the same
+    press because xkb models AltGr as a level of one layout rather than a second
+    group. That is a change to *which* group is read, not a loosening of this
+    guard, and it is not made here. Asserted so the limit is visible rather than
+    mistaken for the fix working.
+    """
+    from Xlib import XK
+
+    made = backend(
+        keymap={
+            (10, 0): XK.XK_1,
+            (10, 1): XK.XK_exclam,
+            (10, 2): XK.XK_at,
+            (10, 3): XK.XK_asciitilde,
+        },
+        group_mask=1 << 4,
+    )
+    made._handle(FakeReply(key(10, state=(1 << 4) | x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert (got.keysym, got.base_keysym) == ("asciitilde", "at")
+
+
+def test_the_base_keysym_reaches_the_raw_diagnostic_log():
+    from Xlib import XK
+
+    made = backend(keymap={(21, 0): XK.XK_equal, (21, 1): XK.XK_plus})
+    made._handle(FakeReply(key(21, state=x11_module._SHIFT_MASK)))
+    assert drain(made)[0].to_dict()["base_keysym"] == "equal"
 
 
 def test_a_key_with_no_shifted_mapping_falls_back_to_the_unshifted_one():
@@ -446,6 +661,109 @@ def test_capslock_does_not_affect_digits_or_punctuation():
     # Lock has no case pair to latch onto here, so it is simply ignored --
     # a real CapsLock does not turn "1" into "!".
     assert (got.keysym, got.text) == ("1", "1")
+
+
+_NUMLOCK = 1 << 4  # Mod2, where every X server this was measured on binds it
+
+
+def _keypad_seven():
+    """The keypad 7 as a real X keymap carries it: KP_Home under KP_7."""
+    from Xlib import XK
+
+    return {(79, 0): XK.XK_KP_Home, (79, 1): XK.XK_KP_7}
+
+
+def test_a_pump_that_outlived_the_join_refuses_the_next_recording():
+    """CodeRabbit caught this: the stale pump writes into the new queue.
+
+    `stop()` joins the pump for a bounded 2s and clears `self._thread`
+    before joining, so a pump the X server never released is forgotten. Its
+    `finally` then puts `_SENTINEL` through `self._queue` -- which `start()`
+    has replaced -- ending the *next* recording the moment that thread
+    returns, under a clean exit. A recording that captures nothing and says
+    nothing is the worst available outcome, so starting is refused instead.
+    """
+    made = backend()
+    made._stale_pump = SimpleNamespace(is_alive=lambda: True)
+    with pytest.raises(CaptureUnavailable) as caught:
+        made.start()
+    message = str(caught.value)
+    assert "has not exited" in message
+    assert "new process" in message
+
+
+def test_a_stale_pump_that_has_since_finished_is_forgotten(monkeypatch):
+    # It wrote its sentinel into the queue it was started with, not the one
+    # `start()` is about to make, so there is nothing to refuse. The connect
+    # is stubbed out: this must not open the developer's own display.
+    monkeypatch.setattr(
+        x11_module,
+        "_connect",
+        lambda xlib, name: (_ for _ in ()).throw(CaptureUnavailable("no server")),
+    )
+    made = backend()
+    made._stale_pump = SimpleNamespace(is_alive=lambda: False)
+    with contextlib.suppress(CaptureUnavailable):
+        made.start()
+    assert made._stale_pump is None
+
+
+def test_numlock_resolves_the_keypad_to_its_numeric_legend():
+    """The defect a live run found, with the application as the oracle.
+
+    Measured on Mint 22.3 (Cinnamon/X11, 2026-12-07): Num Lock on, a bare
+    keypad 7 injected through XTEST put `7` in a QLineEdit while this backend
+    recorded `KP_Home` -- so the generated script pressed Home where the
+    recording had typed a digit. Num Lock is the keypad's Shift and had no
+    handling here at all; CapsLock's half of the same core-protocol rule was
+    implemented and this half was not.
+    """
+    made = backend(keymap=_keypad_seven(), numlock_mask=_NUMLOCK)
+    made._handle(FakeReply(key(79, state=_NUMLOCK)))
+    got = drain(made)[0]
+    assert got.keysym == "KP_7"
+
+
+def test_shift_cancels_numlock_on_the_keypad():
+    # The protocol XORs them, exactly as it does Shift and CapsLock: with
+    # Num Lock on, Shift returns the other legend.
+    made = backend(keymap=_keypad_seven(), numlock_mask=_NUMLOCK)
+    made._handle(FakeReply(key(79, state=_NUMLOCK | x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert got.keysym == "KP_Home"
+
+
+def test_numlock_off_leaves_the_keypad_on_its_other_legend():
+    # Not a regression guard for the fix so much as the reason the fix needed
+    # measuring: `KP_Home` was the right answer all along for this state, and
+    # that is what made the wrong one look plausible.
+    made = backend(keymap=_keypad_seven(), numlock_mask=_NUMLOCK)
+    made._handle(FakeReply(key(79, state=0)))
+    got = drain(made)[0]
+    assert got.keysym == "KP_Home"
+
+
+def test_numlock_does_not_touch_a_key_outside_the_keypad():
+    # The condition is the shifted member being a keypad keysym, the way
+    # CapsLock's is the pair being a case pair. A real Num Lock does not turn
+    # "1" into "!" or "a" into "A".
+    from Xlib import XK
+
+    for code, pair, expected in (
+        (10, {(10, 0): XK.XK_1, (10, 1): XK.XK_exclam}, "1"),
+        (38, {(38, 0): XK.XK_a, (38, 1): XK.XK_A}, "a"),
+    ):
+        made = backend(keymap=pair, numlock_mask=_NUMLOCK)
+        made._handle(FakeReply(key(code, state=_NUMLOCK)))
+        assert drain(made)[0].keysym == expected
+
+
+def test_a_keyboard_with_no_numlock_bound_reads_the_keypad_unshifted():
+    # `_numlock_mask` is None when nothing is bound to Num_Lock, and the
+    # keypad then reads as the keyboard actually produces it.
+    made = backend(keymap=_keypad_seven(), numlock_mask=None)
+    made._handle(FakeReply(key(79, state=_NUMLOCK)))
+    assert drain(made)[0].keysym == "KP_Home"
 
 
 def test_an_unmapped_keycode_is_reported_rather_than_dropped():

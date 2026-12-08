@@ -12,6 +12,22 @@ means a character under an assumed layout, and real layout resolution would
 need xkbcommon. Codes absent from the table fall back to their evdev name as
 the keysym and empty text, so an unmapped key is recorded honestly rather than
 dropped.
+
+That fallback is honest and it is not replayable, which is why the table has
+to cover every key an ordinary keyboard has rather than only the keys that
+type something. An evdev name is a name only uinput accepts -- `KP7`,
+`KPPLUS`, `NUMLOCK`, `SYSRQ`, `COMPOSE` are all refused by pyguitest's
+`x11`, `win32`, `macquartz` and portal backends, and by `eiinput`, which
+is the transport the generated Wayland header itself recommends -- so a
+keypad or lock key that fell through here produced a script that raised
+everywhere but the one backend. The spellings are X11's, matching this
+recorder's own win32 capture table key for key, because that is the
+vocabulary `Session.press_key`
+documents, and the one `x11`, `uinput`, `win32` and `macquartz` all
+resolve. Not the portal transport, which takes single characters and a
+short table of named keys and refuses every `KP_*` name measured -- a
+limit of that transport rather than of a spelling, since no name for the
+keypad is accepted there at all.
 """
 
 from __future__ import annotations
@@ -54,7 +70,6 @@ _KEYSYMS: dict[int, tuple[str, str, str]] = {
     _e.KEY_SPACE: ("space", " ", " "),
     # whitespace / editing -- keysym only
     _e.KEY_ENTER: ("Return", "", ""),
-    _e.KEY_KPENTER: ("Return", "", ""),
     _e.KEY_TAB: ("Tab", "", ""),
     _e.KEY_BACKSPACE: ("BackSpace", "", ""),
     _e.KEY_DELETE: ("Delete", "", ""),
@@ -81,6 +96,34 @@ _KEYSYMS: dict[int, tuple[str, str, str]] = {
     _e.KEY_CAPSLOCK: ("Caps_Lock", "", ""),
     # function keys
     **{getattr(_e, f"KEY_F{n}"): (f"F{n}", "", "") for n in range(1, 13)},
+    # The keypad, in X11's own spelling -- `KP_7`, not the kernel's `KP7`.
+    # Both halves of that matter. The name is what a script presses, and
+    # only uinput accepts a kernel name: the keypad used to fall through to
+    # the fallback below, so a Wayland recording generated `tap_key("KP7")`
+    # and `send_keys("^({KPPLUS})")`, which x11, win32, macquartz and
+    # eiinput all refuse -- including eiinput, the transport the generated
+    # Wayland header itself recommends. The text is empty because this table
+    # cannot say what a keypad key types: that depends on Num Lock, which is
+    # the keyboard's state rather than the key's, and claiming the digit
+    # would record a cursor move as typing. With no text these stay on the
+    # key path, where the name is what replays.
+    **{getattr(_e, f"KEY_KP{n}"): (f"KP_{n}", "", "") for n in range(10)},
+    _e.KEY_KPENTER: ("KP_Enter", "", ""),
+    _e.KEY_KPDOT: ("KP_Decimal", "", ""),
+    _e.KEY_KPPLUS: ("KP_Add", "", ""),
+    _e.KEY_KPMINUS: ("KP_Subtract", "", ""),
+    _e.KEY_KPASTERISK: ("KP_Multiply", "", ""),
+    _e.KEY_KPSLASH: ("KP_Divide", "", ""),
+    # Locks and system keys, where the kernel's name and X11's differ by
+    # more than case. `SYSRQ` is Print Screen and `KEY_PRINT` is a printer
+    # key, which is why pyguitest's own uinput table resolves the `Print`
+    # keysym to SYSRQ; `COMPOSE` is the context-menu key next to the right
+    # Ctrl, which X11 calls `Menu`.
+    _e.KEY_NUMLOCK: ("Num_Lock", "", ""),
+    _e.KEY_SCROLLLOCK: ("Scroll_Lock", "", ""),
+    _e.KEY_SYSRQ: ("Print", "", ""),
+    _e.KEY_PAUSE: ("Pause", "", ""),
+    _e.KEY_COMPOSE: ("Menu", "", ""),
 }
 
 

@@ -28,6 +28,7 @@ from pyguitest_recorder.model import (
     HotKey,
     KeyStroke,
     MouseMove,
+    Origin,
     Pause,
     Recording,
     Scroll,
@@ -570,6 +571,23 @@ def test_a_double_click_event_gets_no_internal_settle_wait(window):
     # prevent, turning a real double-click into two single ones on replay.
     source = render(Click(target=Target(x=5, y=5, window=window), count=2))
     assert "gui.wait(0.5)" not in source
+
+
+def test_a_refused_double_click_leaves_no_element_preamble_behind(window):
+    # The module's own rule -- check before asking for a locator -- applied to
+    # `_double_click`. A label carries a name but no rectangle and no click
+    # action, so the gesture renders as coordinates; asking `_element_expr` for
+    # a locator first recorded ELEMENT_TREE anyway, and a script whose every act
+    # is a coordinate then opened with `gui.require(..., ELEMENT_TREE)` -- which
+    # refuses the whole run on a desktop that publishes no element tree, on line
+    # one, for a capability nothing in the file uses.
+    label = ElementRef(role="label", name="Total", actions=())
+    source = render(
+        Click(target=Target(x=5, y=5, window=window, element=label), count=2)
+    )
+    assert "gui.double_click()" in source
+    assert "ELEMENT_TREE" not in source
+    assert "gui.element(" not in source
 
 
 def test_double_click_on_a_named_element_still_degrades(window, save_button):
@@ -2604,6 +2622,23 @@ def test_an_unknown_check_from_a_later_recorder_is_reported():
     assert "unknown check 'colour'" in source
 
 
+def test_a_check_named_after_a_helper_of_this_class_is_still_unknown():
+    # Dispatch by `_check_<name>` could land on a method that is not a
+    # renderer: `_check_comment(what, state)` labels a check in a comment, and
+    # a hand-edited session asking for `"check": "comment"` reached it with the
+    # Assertion itself as `what` -- printing the dataclass repr, the expected
+    # value included, straight into the script. A sensitive check's value went
+    # in with it, in clear, past the redaction and with no warning. Only the
+    # names the model publishes are renderers.
+    recording = Recording(
+        events=[check("comment", "password text", "Password", expected="hunter2")]
+    )
+    source = generate(recording, GeneratorOptions())
+    assert "unknown check 'comment'" in source
+    assert "hunter2" not in source
+    assert "Assertion(" not in source
+
+
 def test_checks_still_generate_with_comments_switched_off():
     source = render(check("showing", "push button", "Undo"), comments=False)
     assert "expect_showing(" in source
@@ -4385,6 +4420,331 @@ class TestTheClickThatOpensAWindow:
             WaitForWindow(timestamp=3.0, window=dialog),
         )
         assert 'via="pointer"' not in source
+
+    ROW = ElementRef(
+        role="list item",
+        name="Report",
+        extents=(20, 60, 200, 22),
+        actions=(),
+        selectable=True,
+        path=(("frame", "Example"),),
+    )
+    """A row whose rendering says out loud which route it took: `select()` is
+    the ladder, `click(via="pointer")` is the opener path that skips it."""
+
+    def _across(self, window, between, pid=99):
+        """A click, `between`, then the first touch of some other window.
+
+        `_announce` puts a wait in front of that touch however long the window
+        has been open, which is what makes the wait weak evidence on its own.
+
+        The other window shares the clicked window's process by default -- a
+        second document window of the same application -- so what these tests
+        read is the `between` event and nothing else. A window of an
+        *unrelated* process is rejected whatever stands between (see
+        `test_a_window_of_another_process_is_not_this_clicks_to_open`), and a
+        `pid` that differs here would let these pass without the reset list
+        doing any of the work.
+        """
+        other = WindowRef(
+            title="Long Open",
+            app_id="org.example.Other",
+            pid=pid,
+            geometry=(0, 0, 400, 300),
+            title_stable=True,
+        )
+        return render(
+            Click(
+                timestamp=1.0,
+                target=Target(x=60, y=70, window=window, element=self.ROW),
+            ),
+            between,
+            WaitForWindow(timestamp=40.0, window=other),
+            Click(timestamp=41.0, target=Target(x=20, y=30, window=other)),
+        )
+
+    def test_a_pause_left_in_front_of_the_wait_clears_it(self, window):
+        """The reset list read directly, on a shape the analyzer rarely hands over.
+
+        Deliberately a unit test of the filter and labelled as one: a `Pause`
+        sitting in front of a `WaitForWindow` is *not* what
+        `infer_synchronization` produces for "click, long pause, click into a
+        long-open window" -- there the window rule converts the pause into the
+        wait rather than leaving it in front of one, which is the limit
+        `_opening_clicks` states and
+        `test_a_wait_derived_from_the_pause_still_credits_the_click` pins. What
+        this covers is the shapes that do reach the `Pause` branch: sync
+        inference switched off, a pause the window rule declined, a
+        hand-edited session. Kept rather than dropped because the branch is
+        live; named so it is not mistaken for coverage of the case above.
+        """
+        source = self._across(window, Pause(timestamp=10.0, seconds=30.0))
+        assert ".select()" in source
+        assert 'via="pointer"' not in source
+
+    def _pause_converted_to_the_wait(self, window, pid):
+        """A click, a long pause, then the first click in another window.
+
+        `sync._resolve`'s window rule consumes the `Pause` and returns the
+        `WaitForWindow` in its place, so nothing is left between the click and
+        the wait for the search to stop at. Returns the generated source,
+        having asserted that shape -- which is the whole point of going
+        through the real analyzer here.
+        """
+        from pyguitest_recorder.analyzer import SyncOptions, infer_synchronization
+
+        other = WindowRef(
+            title="Long Open",
+            app_id="org.example.Other",
+            pid=pid,
+            geometry=(0, 0, 400, 300),
+            title_stable=True,
+        )
+        events = [
+            Click(
+                timestamp=1.0,
+                target=Target(x=60, y=70, window=window, element=self.ROW),
+            ),
+            Pause(timestamp=2.0, seconds=30.0, origin=Origin.INFERRED),
+            Click(timestamp=40.0, target=Target(x=20, y=30, window=other)),
+        ]
+        analyzed = Recording(events=infer_synchronization(events, SyncOptions()))
+        assert [type(event).__name__ for event in analyzed.events] == [
+            "WaitForWindow",
+            "Click",
+            "WaitForWindow",
+            "Click",
+        ]
+        return generate(analyzed, GeneratorOptions(include_header=False))
+
+    def test_a_wait_derived_from_the_pause_still_credits_the_click(self, window):
+        """The known limit, pinned end to end so it cannot change unnoticed.
+
+        With the pause consumed into the wait, nothing stands between the
+        click and it, and a second window of the *same application* is
+        credited to the click however long it had been open. Telling that
+        apart from a click that really did open a dialog differs only by
+        duration, and no threshold was invented for it -- so this asserts what
+        the generator actually does rather than what it would ideally do. If a
+        later change does separate the two, this test is the one that should
+        fail.
+        """
+        source = self._pause_converted_to_the_wait(window, pid=99)
+        assert 'via="pointer"' in source
+        assert ".select()" not in source
+
+    def test_the_same_pause_credits_nothing_across_processes(self, window):
+        """Half of that limit is closed, and by evidence rather than a clock.
+
+        The shape is identical -- the pause converted into the wait, nothing
+        in between -- and the window that appeared belongs to another process,
+        which the action handler this credit exists for cannot have opened.
+        """
+        source = self._pause_converted_to_the_wait(window, pid=50)
+        assert ".select()" in source
+        assert 'via="pointer"' not in source
+
+    def test_an_inferred_idle_wait_clears_it_too(self, window):
+        # What the pause rule leaves behind where the window was already seen:
+        # the same "time passed here" evidence, in the analyzer's own words.
+        source = self._across(
+            window, WaitForIdle(timestamp=10.0, window=window, timeout=30.0)
+        )
+        assert ".select()" in source
+        assert 'via="pointer"' not in source
+
+    def test_a_window_of_another_process_is_not_this_clicks_to_open(self, window):
+        """The evidence that replaced reading a pointer move as a dismissal.
+
+        The credit exists to keep one application's at-spi bridge free of an
+        action handler that will not return, so what it turns on is whether
+        the window that appeared is in *that* application: a toplevel of
+        another process cannot be the nested loop this click would have left
+        running, and the later clicks that would wait behind one are answered
+        by a different bridge connection. Unknowable on a window backend that
+        publishes no pid, which falls to crediting -- the side whose cost is a
+        rendering and not a script that silently does nothing.
+        """
+        source = self._across(
+            window,
+            MouseMove(timestamp=10.0, target=Target(x=300, y=300, window=window)),
+            pid=50,
+        )
+        assert ".select()" in source
+        assert 'via="pointer"' not in source
+
+    def test_a_click_with_no_window_at_all_is_still_credited(self, window):
+        """The far end of "unknown is read as yes".
+
+        A missing pid is one way to be unanswerable; a click carrying no
+        window reference at all is the other, and it is the one a backend
+        that publishes no toplevel for the surface under the pointer leaves
+        behind. Both fall the same way and for the same reason -- a wrong
+        rejection is a script that opens a dialog and then silently does
+        nothing, which is the more expensive of the two mistakes.
+        """
+        source = self._recording(None)
+        assert 'via="pointer"' in source
+        assert ".select()" not in source
+
+    def test_a_pointer_move_on_its_own_does_not_clear_it(self, window):
+        """Measured: the move is what a *genuine* opener is followed by.
+
+        A move was read as "time passed and the pointer moved on" for one
+        round, and that cost more than it bought. Driving the real pipeline
+        for "click Confirm, look away for 0.65s, click OK in the dialog" --
+        `Normalizer` over raw motion and button events, then
+        `infer_synchronization` -- the analyzed stream is the click, one
+        `MouseMove` holding the rest, the minted `WaitForWindow` and the click
+        in the dialog: the hover is the only thing in between, the pause rule
+        never fires (0.95s of idle, under `pause_threshold`), and the opener
+        lost its credit to the move. That is the measured GTK deadlock back
+        again, on the most ordinary shape there is -- the pointer does not sit
+        still while a dialog opens.
+        """
+        source = self._across(
+            window,
+            MouseMove(timestamp=10.0, dwell=0.65, target=Target(x=300, y=300)),
+        )
+        assert 'via="pointer"' in source
+        assert ".select()" not in source
+
+    def test_the_analyzers_own_output_reaches_this_rule_that_way(self, window):
+        """The same scenario end to end, through the real synchronization pass.
+
+        Worth one test that does not hand-build the event list, because the
+        list this rule reads is the analyzer's output and not the recording: a
+        long idle in the window that was clicked becomes a `WaitForIdle`, the
+        rest the pointer took stays a `MouseMove`, and the wait in front of the
+        long-open window's first click is minted by `_announce`. The
+        `WaitForIdle` is what this stops at -- the move beside it no longer
+        counts, see `test_a_pointer_move_on_its_own_does_not_clear_it` -- and
+        the window here shares the clicked window's process, so the idle is
+        carrying the rejection on its own. Measured against the rule before
+        the reset list grew, this recording rendered `click(via="pointer")`
+        and no `select()`.
+        """
+        from pyguitest_recorder.analyzer import SyncOptions, infer_synchronization
+
+        other = WindowRef(
+            title="Long Open",
+            app_id="org.example.Other",
+            pid=99,
+            geometry=(0, 0, 400, 300),
+            title_stable=True,
+        )
+        events = [
+            Click(
+                timestamp=1.0,
+                target=Target(x=60, y=70, window=window, element=self.ROW),
+            ),
+            Pause(timestamp=2.0, seconds=30.0, origin=Origin.INFERRED),
+            MouseMove(
+                timestamp=32.0, dwell=1.0, target=Target(x=300, y=300, window=window)
+            ),
+            Click(timestamp=40.0, target=Target(x=20, y=30, window=other)),
+        ]
+        analyzed = Recording(events=infer_synchronization(events, SyncOptions()))
+        source = generate(analyzed, GeneratorOptions(include_header=False))
+        assert ".select()" in source
+        assert 'via="pointer"' not in source
+
+    @pytest.mark.needs_via
+    def test_a_rest_between_the_opener_and_the_dialog_keeps_the_credit(self, window):
+        """The regression, end to end from the normalizer's own output.
+
+        Built as `Normalizer` really renders "click Confirm, move away and
+        rest, click OK" -- the hover is emitted when the pointer *leaves* the
+        rest, so it sits between the two clicks -- and run through the real
+        synchronization pass, which converts nothing here and mints the
+        dialog's wait at the click inside it.
+        """
+        from pyguitest_recorder.analyzer import SyncOptions, infer_synchronization
+
+        dialog = WindowRef(
+            title="Confirm Action",
+            app_id="org.example.App",
+            pid=99,
+            geometry=(340, 270, 200, 140),
+            title_stable=True,
+        )
+        events = [
+            Click(
+                timestamp=1.05,
+                target=Target(x=360, y=357, window=window, element=self.OPENER),
+            ),
+            MouseMove(
+                timestamp=1.3, dwell=0.65, target=Target(x=380, y=200, window=window)
+            ),
+            Click(
+                timestamp=2.05,
+                target=Target(x=405, y=391, window=dialog, element=self.INSIDE),
+            ),
+        ]
+        analyzed = Recording(events=infer_synchronization(events, SyncOptions()))
+        assert [type(event).__name__ for event in analyzed.events] == [
+            "WaitForWindow",
+            "Click",
+            "MouseMove",
+            "WaitForWindow",
+            "Click",
+        ]
+        source = generate(analyzed, GeneratorOptions(include_header=False))
+        assert 'gui.button("Confirm", within=example_2).click(via="pointer")' in source
+
+    @pytest.mark.needs_via
+    def test_recording_the_motion_does_not_change_how_the_opener_renders(self, window):
+        """`record_motion` is a setting about what is kept, not about routing.
+
+        With it on, every position between the click and the dialog is a
+        `MouseMove` of its own -- so a reset on moves turned the opener's
+        route into a property of that option, and the deadlock into something
+        that appeared when somebody asked for a fuller recording.
+        """
+        dialog = WindowRef(
+            title="Confirm Action",
+            app_id="org.example.App",
+            pid=99,
+            geometry=(340, 270, 200, 140),
+            title_stable=True,
+        )
+        source = render(
+            Click(
+                timestamp=1.0,
+                target=Target(x=360, y=357, window=window, element=self.OPENER),
+            ),
+            *[
+                MouseMove(timestamp=1.1 + step / 10, target=Target(x=370 + step, y=360))
+                for step in range(6)
+            ],
+            WaitForWindow(timestamp=2.0, window=dialog),
+            Click(
+                timestamp=2.5,
+                target=Target(x=405, y=391, window=dialog, element=self.INSIDE),
+            ),
+        )
+        assert 'via="pointer"' in source
+
+    @pytest.mark.needs_via
+    def test_the_window_that_followed_the_click_is_still_credited(self, window):
+        # The sequence this rule exists for, kept: nothing in between, so the
+        # window is this click's and the click goes through the pointer.
+        dialog = WindowRef(
+            title="Confirm Action",
+            app_id="org.example.App",
+            pid=99,
+            geometry=(340, 270, 200, 100),
+            title_stable=True,
+        )
+        source = render(
+            Click(
+                timestamp=1.0,
+                target=Target(x=60, y=70, window=window, element=self.ROW),
+            ),
+            WaitForWindow(timestamp=2.0, window=dialog),
+        )
+        assert ".select()" not in source
+        assert 'via="pointer"' in source
 
     def test_a_selection_that_opened_a_window_is_a_pointer_click_too(self, window):
         """`select()` is an accessible action, and carries the same deadlock.

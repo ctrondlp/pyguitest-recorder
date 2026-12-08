@@ -112,6 +112,34 @@ capture, resolver or generator change:
   that an older pyguitest lacks or gets wrong is exactly what `FLOOR`
   carries — see "`PROFILE`, `FLOOR` and the `pyproject.toml` floor move
   together" below.
+- **Every name this generator can emit must replay on every pyguitest
+  input backend — not just the one the recording was made on.** This is the
+  half that fails silently at authoring time and loudly on someone else's
+  desktop. Measured 2026-12-07: X11 capture records the keysym a keystroke
+  actually produced, which is right for text and wrong for a chord, so
+  Ctrl+Shift+= was recorded as `plus` and the generated
+  `send_keys("^(+({plus}))")` raised `ValueError` on `uinput`, `win32` and
+  `macquartz` — every desktop but the one it was recorded on. The evdev
+  table's fallback emitted raw kernel names (`KP7`, `KPPLUS`, `NUMLOCK`,
+  `COMPOSE`) that only `uinput` accepts, *including* `eiinput`, the
+  transport the generated Wayland header itself recommends. `test_keysyms.py`
+  now derives its list from both capture tables and checks every name
+  against pyguitest's X11, Windows and evdev resolvers; a new name earns its
+  place by passing that test, not by looking portable.
+- **What you record for text is not what you record for a chord.** The
+  shifted keysym is correct for a `TextInput` and wrong for a `HotKey`, so
+  capture records both spellings and the normalizer picks per gesture —
+  with Shift already named in the chord, the base key reproduces the
+  character. Offer a base spelling only where both names are characters:
+  level 0 of the keypad 7 is `KP_Home`, its other legend, which no evdev or
+  virtual-key table names at all, so naming it would trade a chord that
+  replays everywhere for one that replays on X11 alone.
+- **A pyguitest fix on the replay path can make the floor a requirement
+  rather than a pairing step.** 0.35.0 is one: a generated `Menu` tap
+  resolved to the kernel's remote "show menu" key instead of the physical
+  context-menu key before it, so a script emitted here did the wrong thing
+  with nothing raised. Say which kind a floor move is in the CHANGELOG — a
+  real requirement reads differently to a user than a pairing step.
 - **Tables that mirror pyguitest groups are pinned by test, not import.**
   Every `import pyguitest` in this package is function-local on purpose —
   a recorder slow to start is a recorder that misses input — so

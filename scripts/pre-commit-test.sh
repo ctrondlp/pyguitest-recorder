@@ -144,10 +144,32 @@ command -v "$RUFF" >/dev/null || missing+=("$RUFF")
 # exactly this reason -- without it those checks pass vacuously, which is worse
 # than failing -- so its absence is a setup problem rather than a skip.
 "$PYTHON" -c 'import pyguitest' 2>/dev/null || missing+=("pyguitest (for $PYTHON)")
+# python-xlib earns the same treatment, by the same argument. `tests/test_x11.py`
+# skips at *module* level without it -- `pytest.importorskip` on the very first
+# import -- so the whole XRecord parse path, the keysym resolution under the
+# shift state, the base-spelling rule and the restart contract report as one
+# tidy "1 skipped" and the run still says it passed. Measured on this script's
+# own venv: installing it took the suite from 1570 tests to 1753. The command
+# below already tells the user to install `.[x11,dev]`; this makes it true
+# rather than advisory.
+"$PYTHON" -c 'import Xlib' 2>/dev/null || missing+=("python-xlib (for $PYTHON)")
 if ((${#missing[@]})); then
     printf '%spre-commit-test.sh: not installed:%s %s\n' "$RED" "$RESET" "${missing[*]}" >&2
     echo "install with: pip install -e '.[x11,dev]'" >&2
     exit 2
+fi
+
+# evdev is *not* in the list above, and the asymmetry is deliberate rather than
+# an oversight: the wayland extra needs a C extension and a Linux kernel header
+# set, so requiring it would refuse this script on the macOS and FreeBSD boxes
+# where it is also run. What that costs is said out loud instead of passing
+# quietly -- `tests/test_wayland.py` and the evdev half of
+# `tests/test_keysyms.py` (the check that keeps `_EVDEV_NAMES` honest against
+# the real table) skip wholesale without it. CI's `tests (evdev)` job is what
+# actually runs them.
+if ! "$PYTHON" -c 'import evdev' 2>/dev/null; then
+    printf '%spre-commit-test.sh: evdev is absent,%s so tests/test_wayland.py and the evdev half of tests/test_keysyms.py will skip entirely. Install with: pip install -e %s.[wayland]%s\n' \
+        "$YELLOW" "$RESET" "'" "'" >&2
 fi
 
 LOGDIR="$(mktemp -d "${TMPDIR:-/tmp}/recorder-checks.XXXXXX")"

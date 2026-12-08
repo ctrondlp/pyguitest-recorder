@@ -1661,12 +1661,17 @@ class TestTheHookHealthHeartbeat:
         monkeypatch.setattr(win32_module.time, "monotonic", lambda: clock["t"])
         return Win32CaptureBackend(), fake, kernel, clock
 
+    def _both_hooks_last_ran(self, made, when):
+        """Stamp both hooks, the state any mixed-input recording is in."""
+        made._last_key_event = when
+        made._last_mouse_event = when
+
     def test_a_healthy_hook_reports_no_gap(self, monkeypatch):
         # The system's last input and this backend's last callback are the same
         # instant: a hook that is working trails by microseconds, so this is 0
         # whatever the sampling rate happens to be.
         made, fake, kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
-        made._last_event = 100.0
+        self._both_hooks_last_ran(made, 100.0)
         fake.last_input_at = 10_000.0  # input arrived just now, and was seen
         assert made._unseen_input_seconds() == pytest.approx(0.0, abs=0.01)
 
@@ -1675,7 +1680,8 @@ class TestTheHookHealthHeartbeat:
         # arriving, so six seconds of it is missing -- which is the number the
         # note on the recording carries.
         made, fake, kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
-        made._last_event = 93.5  # now is 100.0, so the last callback was 6.5s ago
+        # now is 100.0, so the last callback of either hook was 6.5s ago
+        self._both_hooks_last_ran(made, 93.5)
         fake.last_input_at = 9_500.0  # the system saw input 0.5s ago
         assert made._unseen_input_seconds() == pytest.approx(6.0)
 
@@ -1685,7 +1691,8 @@ class TestTheHookHealthHeartbeat:
         # wait is the ordinary case, and reporting a gap here would make the
         # note worthless.
         made, fake, kernel, _clock = self._patched(monkeypatch, ticks=90_000.0)
-        made._last_event = 40.0  # 60s ago, the same instant as the input below
+        # 60s ago, the same instant as the input below
+        self._both_hooks_last_ran(made, 40.0)
         fake.last_input_at = 30_000.0
         assert made._unseen_input_seconds() == pytest.approx(0.0, abs=0.01)
 
@@ -1694,8 +1701,52 @@ class TestTheHookHealthHeartbeat:
         # sides wrap together, so a machine that has been up that long must not
         # be reported as having lost forty-nine days of input.
         made, fake, kernel, _clock = self._patched(monkeypatch, ticks=200.0)
-        made._last_event = 99.75  # a quarter of a second ago
+        self._both_hooks_last_ran(made, 99.75)  # a quarter of a second ago
         fake.last_input_at = 2**32 - 50  # 50ms before that wrap
+        assert made._unseen_input_seconds() == pytest.approx(0.0, abs=0.01)
+
+    def test_each_hook_keeps_its_own_last_callback_stamp(self, monkeypatch):
+        # One shared stamp conflated the two hooks' liveness: a mouse callback
+        # refreshed the keyboard hook's evidence of life, so nothing here could
+        # even describe a keyboard hook that had stopped being called.
+        fake = FakeUser32(text="a")
+        patch_windows(monkeypatch, fake_user32=fake)
+        made = Win32CaptureBackend()
+        assert (made._last_key_event, made._last_mouse_event) == (0.0, 0.0)
+        mouse, _info = mouse_lparam()
+        made._on_mouse_event(HC_ACTION, WM_MOUSEMOVE, mouse)
+        assert made._last_mouse_event > 0.0
+        assert made._last_key_event == 0.0, "a mouse callback is not keyboard life"
+        lparam, _info = keyboard_lparam(0x41)
+        made._on_keyboard_event(HC_ACTION, WM_KEYDOWN, lparam)
+        assert made._last_key_event > 0.0
+
+    def test_the_gap_is_measured_from_whichever_hook_ran_last(self, monkeypatch):
+        # What the reading can prove is input that *neither* hook saw, so the
+        # more recent of the two stamps is the one the system's last input is
+        # held against -- see `_unseen_input_seconds`.
+        made, fake, kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
+        made._last_key_event = 90.0  # 10s ago
+        made._last_mouse_event = 96.0  # 4s ago, so this is the live one
+        fake.last_input_at = 10_000.0  # input is arriving now
+        assert made._unseen_input_seconds() == pytest.approx(4.0)
+
+    def test_a_mouse_only_stretch_is_not_reported_as_a_lost_hook(self, monkeypatch):
+        """A guard, and the reason the *older* stamp is not what is compared.
+
+        Reading a page with the wheel, or typing a paragraph without touching
+        the mouse, leaves one hook legitimately silent for as long as that
+        goes on -- and through `GetLastInputInfo`, which reports a time and
+        not a kind, that is indistinguishable from the other hook having been
+        removed. Holding the older stamp against the system's last input would
+        therefore put the "input may be missing" note on very nearly every
+        real recording, which is the same noise trade this package refuses for
+        injected pointer motion.
+        """
+        made, fake, kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
+        made._last_key_event = 40.0  # a minute of mousing with nothing typed
+        made._last_mouse_event = 100.0  # the mouse hook is firing now
+        fake.last_input_at = 10_000.0
         assert made._unseen_input_seconds() == pytest.approx(0.0, abs=0.01)
 
     def test_a_refused_query_is_no_answer_rather_than_a_healthy_hook(self, monkeypatch):
@@ -1709,7 +1760,7 @@ class TestTheHookHealthHeartbeat:
         # is what a removed hook looks like from here.
         monkeypatch.setattr(win32_module, "HOOK_HEALTH_INTERVAL", 0.01)
         made, fake, kernel, _clock = self._patched(monkeypatch)
-        made._last_event = time.monotonic() - 5.0
+        self._both_hooks_last_ran(made, time.monotonic() - 5.0)
         kernel.ticks = 1_000.0  # pinned, so the system's last input stays "now"
         fake.last_input_at = 1_000.0
         thread = threading.Thread(target=made._watch_health)
@@ -1724,12 +1775,12 @@ class TestTheHookHealthHeartbeat:
         # difference at zero however long the recording runs.
         monkeypatch.setattr(win32_module, "HOOK_HEALTH_INTERVAL", 0.01)
         made, fake, kernel, _clock = self._patched(monkeypatch)
-        made._last_event = time.monotonic()
+        self._both_hooks_last_ran(made, time.monotonic())
         kernel.ticks = 1_000.0
 
         def input_arriving_now():
             """The session's last input, always as old as the last callback."""
-            return kernel.ticks - (time.monotonic() - made._last_event) * 1000.0
+            return kernel.ticks - (time.monotonic() - made._last_callback()) * 1000.0
 
         fake.last_input_at = input_arriving_now
         thread = threading.Thread(target=made._watch_health, daemon=True)
@@ -1746,14 +1797,14 @@ class TestTheHookHealthHeartbeat:
         fake = FakeUser32(text="a")
         patch_windows(monkeypatch, fake_user32=fake)
         made = Win32CaptureBackend()
-        assert made._last_event == 0.0
+        assert made._last_callback() == 0.0
         lparam, _info = keyboard_lparam(0x41)
         made._on_keyboard_event(HC_ACTION, WM_KEYDOWN, lparam)
-        after_key = made._last_event
+        after_key = made._last_callback()
         assert after_key > 0.0
         mouse, _info = mouse_lparam()
         made._on_mouse_event(HC_ACTION, WM_MOUSEMOVE, mouse)
-        assert made._last_event >= after_key
+        assert made._last_callback() >= after_key
 
     def test_a_non_action_code_does_not_stamp_it(self, monkeypatch):
         # `HC_ACTION` is what says the message carries data; anything else must
@@ -1763,7 +1814,9 @@ class TestTheHookHealthHeartbeat:
         made = Win32CaptureBackend()
         lparam, _info = keyboard_lparam(0x41)
         made._on_keyboard_event(-1, WM_KEYDOWN, lparam)
-        assert made._last_event == 0.0
+        mouse, _info = mouse_lparam()
+        made._on_mouse_event(-1, WM_MOUSEMOVE, mouse)
+        assert (made._last_key_event, made._last_mouse_event) == (0.0, 0.0)
 
     def test_start_runs_the_heartbeat_and_stop_ends_it(self, monkeypatch):
         # Wired into the pump thread's own lifetime rather than into `start`'s:

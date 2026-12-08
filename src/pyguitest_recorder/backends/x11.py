@@ -33,7 +33,7 @@ from typing import Any
 
 from ..stopkey import StopKey
 from ._xkb import keysym_text
-from .base import CaptureUnavailable, RawEvent, pending_from
+from .base import PORTABLE_BASE_KEYS, CaptureUnavailable, RawEvent, pending_from
 
 __all__ = ["X11CaptureBackend", "available", "unavailable_reason"]
 
@@ -174,10 +174,17 @@ class X11CaptureBackend:
         self._pump: Any = None
         self._context: Any = None
         self._thread: threading.Thread | None = None
+        self._stale_pump: threading.Thread | None = None
+        """A pump thread that outlived `stop()`'s bounded join.
+
+        Held so `start()` can refuse rather than let it write a
+        sentinel into the next recording's queue.
+        """
         self._queue: queue.Queue[Any] = queue.Queue()
         self._keysyms: dict[int, str] = {}
         self._keymap = _Keymap()
         self._group_mask: int | None = None
+        self._numlock_mask: int | None = None
         # A remap a client requested, held until the server's MappingNotify
         # says it took effect; and the notify just applied, whose copies to
         # every other client follow it and must not be applied again.
@@ -199,13 +206,50 @@ class X11CaptureBackend:
         failing to start) leaked whatever had already been opened.
         """
         xlib = _import_xlib()
-        # Per-run state, cleared here rather than in stop(): a key held when
-        # the previous run ended stays in the held set otherwise, and the
-        # next run's first real press of it would be read as autorepeat and
-        # dropped. stop() does not end the backend's life -- it leaves the
-        # instance startable again, having cleared the pump thread -- so
-        # this is the only place the two runs are separated.
+        # Per-run state, cleared here rather than in stop(): stop() does not
+        # end the backend's life -- it leaves the instance startable again,
+        # having cleared the pump thread -- so this is the only place the two
+        # runs are separated. Four things, each of which made a restarted
+        # backend wrong in its own way, and three of which made it silently
+        # useless rather than merely inaccurate:
+        #
+        # - a key held when the previous run ended stays in the held set, and
+        #   the next run's first real press of it reads as autorepeat;
+        # - `_finished`, set by `_finish_at_stop` when the stop chord
+        #   completed, makes `_handle` drop everything the new run parses;
+        # - the queue still holds the end-of-stream markers `stop()` and
+        #   `_run`'s finally put on it, so `events()` returns before reaching
+        #   anything the new run captured. A fresh queue rather than a drain:
+        #   the previous run's pump may still be unwinding and owes it one
+        #   more marker;
+        # - `stop_pressed_at` still names the previous run's stop press,
+        #   which the recorder reads to decide where the recording ended.
+        #
+        # The recorder's win32 backend takes a fresh queue and resets its own
+        # per-run state in `start()` for these same reasons, and documents
+        # them there; there is nothing different about this backend.
+        # A pump from a previous capture that never exited still writes
+        # through `self._queue`, which the line below replaces -- so its
+        # sentinel would land in this recording and end it immediately. A
+        # recording that captures nothing under a clean exit is the worst
+        # of the available outcomes, so this says so instead.
+        stale = self._stale_pump
+        if stale is not None:
+            if stale.is_alive():
+                raise CaptureUnavailable(
+                    "the previous capture's pump thread has not exited "
+                    f"(it outlived a {_JOIN_TIMEOUT}s join), so starting "
+                    "another recording now would end it the moment that "
+                    "thread returns. The X server never answered the "
+                    "record-context disable; a new process is the way out"
+                )
+            # It finished after the join, so its sentinel went into the queue
+            # it was started with, not the one made below.
+            self._stale_pump = None
         self._down.clear()
+        self._finished = False
+        self._queue = queue.Queue()
+        self.stop_pressed_at = None
         try:
             self._control = _connect(xlib, self.display_name)
             self._pump = _connect(xlib, self.display_name)
@@ -217,6 +261,7 @@ class X11CaptureBackend:
             self._keysyms = _keysym_names(xlib)
             self._keymap.load(self._control)
             self._group_mask = _group_switch_mask(self._keymap, xlib)
+            self._numlock_mask = _numlock_mask(self._keymap, xlib)
             # Created on the pump connection because that is the one that will
             # enable it; see the module docstring.
             self._context = self._pump.record_create_context(
@@ -377,16 +422,57 @@ class X11CaptureBackend:
             self._down.add(event.detail)
         else:
             self._down.discard(event.detail)
-        keysym = self._resolve_keysym(event.detail, event.state)
+        keysym, base = self._resolve_keysym(event.detail, event.state)
+        name = self._keysyms.get(keysym, f"0x{keysym:x}")
         return RawEvent(
             kind="key_press" if kind == _KEY_PRESS else "key_release",
             timestamp=now,
             x=event.root_x,
             y=event.root_y,
             screen=self.screen,
-            keysym=self._keysyms.get(keysym, f"0x{keysym:x}"),
+            keysym=name,
+            base_keysym=self._base_spelling(keysym, base, name),
             text=_printable(keysym),
         )
+
+    def _base_spelling(self, keysym: int, base: int, name: str) -> str | None:
+        """This key's unshifted name, where offering one is sound. None otherwise.
+
+        `_xkb._base_spelling`'s rule, applied to the pair `_resolve_keysym`
+        answers -- the same rule rather than a second one, because a chord built
+        on one capture path has to replay wherever a chord built on the other
+        does. Offered where *both* keysyms name a character, which is not
+        fussiness: it is what keeps a key whose shift level means something
+        other than "the same key, shifted" from being renamed to a different
+        key altogether.
+
+        The keypad is the case that proves it. Its keycode carries
+        `[KP_Home, KP_7]`, so Shift+KP_7 resolves to `KP_7` while the unshifted
+        member is `KP_Home` -- the key's other legend, not an unshifted spelling
+        of this one. Carried as a base it renamed a recorded Ctrl+KP_7 to a key
+        pyguitest's uinput and win32 backends have no name for at all, which is
+        the very failure the base spelling exists to prevent. `KP_Home` names no
+        character; `equal`, `2` and `q` do.
+
+        A pair of *named* keys is offered where the unshifted one is a name
+        every replay backend accepts -- `PORTABLE_BASE_KEYS`, which is `Tab`,
+        `Print` and `Pause`. That is what tells Shift+Tab from the keypad:
+        nothing in the keysyms separates them, and the thing that actually
+        matters is whether the name can be pressed. `ISO_Left_Tab`, `Sys_Req`
+        and `Break` cannot be, on three backends each.
+
+        The limit, stated rather than implied: an AltGr press is made in
+        another *group*, whose unshifted member is the AltGr keysym itself
+        (`at`) -- a character, so it is offered, and not a name any scancode
+        backend accepts; see `_resolve_keysym` for why the group that was
+        pressed in is the one read.
+        """
+        base_name = self._keysyms.get(base, f"0x{base:x}")
+        if base_name == name:
+            return None
+        if _is_character(keysym) and _is_character(base):
+            return base_name
+        return base_name if base_name in PORTABLE_BASE_KEYS else None
 
     def _requested(self, data: bytes) -> None:
         """Stage a remap a client asked for, in stream order.
@@ -468,10 +554,14 @@ class X11CaptureBackend:
         # Mode_switch/ISO_Level3_Shift is bound to, and which keycodes carry
         # those keysyms. Found once at start, it would otherwise go on
         # reading AltGr presses after such a remap as group 1.
-        self._group_mask = _group_switch_mask(self._keymap, _import_xlib())
+        xlib = _import_xlib()
+        self._group_mask = _group_switch_mask(self._keymap, xlib)
+        # Num Lock can be rebound by the same SetModifierMapping this
+        # refresh exists for, so it is re-found here beside the group bit.
+        self._numlock_mask = _numlock_mask(self._keymap, xlib)
 
-    def _resolve_keysym(self, keycode: int, state: int) -> int:
-        """Pick the one keysym this keycode+modifier state actually produces.
+    def _resolve_keysym(self, keycode: int, state: int) -> tuple[int, int]:
+        """The keysym this keycode+modifier state produces, and its base keysym.
 
         The old version only ever read index 0 or 1 -- group 1, unshifted or
         shifted -- so an AltGr-produced character (group 2, selected by
@@ -493,6 +583,35 @@ class X11CaptureBackend:
           digits or punctuation -- and when it does, it acts as a second
           Shift: `effective_shift = shift ^ (lock and case_pair)`, which is
           why Shift+CapsLock on a letter types lowercase.
+        - **Num Lock is the same identity over the keypad**, and was missing
+          until it was measured. With Num Lock on, the keypad's pair resolves
+          to its numeric member -- `KP_7`, not `KP_Home` -- and the condition
+          is the shifted member being a keypad keysym, exactly as CapsLock's
+          is the pair being a case pair. Measured on Mint 22.3 (Cinnamon/X11,
+          2026-12-07) with the application itself as the oracle: Num Lock on,
+          a bare keypad 7 injected through XTEST put **`7`** in a QLineEdit
+          while this function answered `KP_Home`, so a generated script
+          pressed Home where the recording had typed a digit. Shift is XORed
+          rather than ignored, which is the protocol's rule too: Shift with
+          Num Lock on returns the unshifted member.
+
+        The *base* keysym -- the unshifted member of the same group's pair --
+        is returned alongside it, which is a second question with a different
+        consumer. The shifted keysym is what was typed and the only right
+        answer for text; it is also, for a shifted character, a key name no
+        chord can be built from: `plus` and `exclam` are refused by
+        `uinput`, `win32`, `macquartz` and the portal transport alike. So
+        both travel on the
+        event and the normalizer picks per path -- see `RawEvent.base_keysym`
+        and `analyzer/normalize.py`'s `_on_key_press`. Read in whichever
+        group the press was actually made in, for the same reason the keysym
+        itself is: group 1's unshifted keysym is a different character.
+
+        This answers the pair and nothing more. Whether the base is worth
+        *offering* is a separate question with a separate answer, because the
+        unshifted member of a pair is not always an unshifted spelling of the
+        same key -- the keypad's is its other legend -- and `_base_spelling`
+        is where that is decided.
         """
         base_index = 2 if self._group_mask and (state & self._group_mask) else 0
         unshifted = self._keymap.keycode_to_keysym(keycode, base_index)
@@ -500,11 +619,22 @@ class X11CaptureBackend:
         if shifted == 0:
             shifted = unshifted
         lock_shifts = bool(state & _LOCK_MASK) and _is_case_pair(unshifted, shifted)
-        effective_shift = bool(state & _SHIFT_MASK) ^ lock_shifts
+        numlock_shifts = (
+            self._numlock_mask is not None
+            and bool(state & self._numlock_mask)
+            and _is_keypad(shifted)
+        )
+        effective_shift = bool(state & _SHIFT_MASK) ^ (lock_shifts or numlock_shifts)
         keysym = shifted if effective_shift else unshifted
+        base = unshifted
         if keysym == 0:
             keysym = self._keymap.keycode_to_keysym(keycode, 0)
-        return int(keysym)
+        if base == 0:
+            # A group with nothing at the unshifted index falls back the same
+            # way the resolved keysym does, so an unmapped keycode answers
+            # the same value twice rather than one name and one hex string.
+            base = self._keymap.keycode_to_keysym(keycode, 0)
+        return int(keysym), int(base)
 
     def events(self) -> Iterator[RawEvent]:
         """Yield captured events until `stop` is called."""
@@ -568,6 +698,14 @@ class X11CaptureBackend:
             # Bounded: a server that never answers the disable must not hang
             # the process, and the daemon thread dies with it either way.
             thread.join(timeout=_JOIN_TIMEOUT)
+            if thread.is_alive():
+                # It outlived the join, so it is still holding a reference to
+                # whatever `self._queue` is when it finally returns -- and
+                # `start()` replaces that attribute. Its `finally` would then
+                # drop a sentinel into the *next* recording's queue and end
+                # that recording before it captured anything, under a clean
+                # exit. Remembered so `start()` can refuse instead.
+                self._stale_pump = thread
         if self._context is not None and self._pump is not None:
             with contextlib.suppress(Exception):
                 self._pump.record_free_context(self._context)
@@ -780,6 +918,49 @@ def _is_case_pair(unshifted: int, shifted: int) -> bool:
     return bool(lower and upper and lower != upper and lower.lower() == upper.lower())
 
 
+_KEYPAD_KEYSYM_FIRST = 0xFF80
+_KEYPAD_KEYSYM_LAST = 0xFFBD
+"""X11's keypad block, `XK_KP_Space` through `XK_KP_Equal`.
+
+The range Num Lock's own effect is conditioned on, the way `_is_case_pair` is
+what CapsLock's is conditioned on: Num Lock acts as a second Shift for a
+keypad keysym and does nothing whatsoever for any other key.
+"""
+
+
+def _is_keypad(keysym: int) -> bool:
+    """Whether this keysym is one of the keypad's.
+
+    Read on the *shifted* member of the pair, which is where the core
+    protocol puts the condition -- a keypad key's pair is `KP_Home`/`KP_7`,
+    numeric member second, and it is that member being a keypad keysym that
+    makes Num Lock apply.
+    """
+    return _KEYPAD_KEYSYM_FIRST <= keysym <= _KEYPAD_KEYSYM_LAST
+
+
+def _numlock_mask(display: Any, xlib: dict[str, Any]) -> int | None:
+    """The `event.state` bit bound to Num_Lock, if any.
+
+    Found the same way and for the same reason as `_group_switch_mask`:
+    conventionally Mod2, but `xmodmap` can bind it anywhere, and a keyboard
+    with no Num Lock at all binds it nowhere -- in which case this returns
+    None and the keypad is read unshifted, which is what such a keyboard
+    produces.
+    """
+    target = getattr(xlib["XK"], "XK_Num_Lock", None)
+    if target is None:
+        return None
+    with contextlib.suppress(Exception):
+        for index, keycodes in enumerate(display.get_modifier_mapping()):
+            if index < 3:  # Shift, Lock, Control are never Num Lock
+                continue
+            for keycode in keycodes:
+                if keycode and display.keycode_to_keysym(keycode, 0) == target:
+                    return 1 << index
+    return None
+
+
 _UNICODE_KEYSYM_BASE = 0x01000000
 """ICCCM's direct-Unicode keysym block: `keysym - this` is the codepoint.
 
@@ -846,6 +1027,23 @@ def _printable(keysym: int) -> str:
     if len(text) != 1 or ord(text) < 32 or ord(text) == 127:
         return ""
     return text
+
+
+def _is_character(keysym: int) -> bool:
+    """Whether this keysym names a character rather than a key.
+
+    The same predicate `_xkb._is_character` is, deliberately: it is what both
+    capture paths gate a base spelling on, and a rule written twice is a rule
+    the two paths drift apart on. Asked through `_printable`, which already
+    answers "" for the whole miscellaneous block and for a control character
+    out of the keysym tables -- the one gap left is a *Unicode* keysym naming a
+    control character (`0x01000009`), which `chr()` happily returns, so that is
+    excluded here rather than left to a caller to remember.
+    """
+    text = _printable(keysym)
+    if not text:
+        return False
+    return not (len(text) == 1 and (ord(text) < 0x20 or ord(text) == 0x7F))
 
 
 def _now() -> float:

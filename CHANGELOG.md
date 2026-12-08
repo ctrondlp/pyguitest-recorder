@@ -3,6 +3,308 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
+## [0.24.0] — 2026-12-07
+
+From a full cross-platform review of this generator and pyguitest, and a
+minor because what a generated script *contains* changes: a chord over a
+shifted character now names the key under it rather than the character, and
+the keypad, the lock keys and the context-menu key are named in X11's
+spellings — the vocabulary `Session.press_key` documents, which pyguitest's
+X11, Windows and evdev resolvers all accept. Both were scripts that failed
+on any desktop but the one they were recorded on, and in the two ways a
+portability defect has: a name most backends refuse, which raises
+`ValueError` partway through a replay, and a name they accept for the wrong
+physical key, which replays quietly and presses something else.
+
+The fixes about what a recording carries out of the session it watched are
+the ones to read first. The others share the shape the review found on both
+sides: an invariant stated in a docstring, and a path beneath it that did
+not keep it.
+
+### Fixed
+
+- **The injected-keystroke note could print the first characters of an
+  auto-typed password into the generated script.** Windows marks every
+  keystroke a password manager types as injected, so the note that exists
+  to tell a reader "a macro tool pressed these, not you" named the first
+  five distinct keysyms of the secret — `U+XXXX` code units under
+  `KEYEVENTF_UNICODE`, bare letters under virtual-key auto-type — into the
+  very artifact the sensitive-field redaction had just scrubbed the typed
+  run from. A press that produced text is now withheld from the note
+  entirely — never named, and not counted precisely either, since an exact
+  count of withheld keystrokes is the length of the secret and a length is
+  itself a leak for a password. Where *every* injected press was withheld,
+  which is exactly the auto-typed-password case, the note carries no digit
+  at all; a run that mixes the two counts only the keys it can name and
+  says the rest were withheld, since a total minus a named count is a
+  withheld count. Which presses those are is decided by the
+  backend's own text field rather than by the shape of the name: X11 calls a
+  comma `comma`, so a shape test alone would still have printed a password's
+  punctuation. The note's wording no longer claims the keystrokes are in the
+  script either, which was false exactly when the text had been withheld.
+
+- **Num Lock was ignored on X11, so every keypad press was recorded as the
+  key's other legend.** The core protocol's default interpretation makes Num
+  Lock a second Shift over the keypad exactly as CapsLock is one over a cased
+  letter, and only the CapsLock half was implemented — so with Num Lock on, a
+  keypad 7 was recorded as `KP_Home` and a generated script pressed Home
+  where the recording had typed a digit. The second of the two shapes this
+  release's other keypad work is about, and the quieter one: `KP_Home` is a
+  name every backend accepts, so nothing raised and the replay simply did
+  something else. Found by measuring rather than reading, with the
+  application as the oracle — Num Lock on, a keypad 7 injected through XTEST
+  put `7` in a text field while the backend reported `KP_Home` (Mint 22.3,
+  Cinnamon/X11, 2026-12-07). Shift is XORed rather than overridden, which is
+  the protocol's rule too: Shift with Num Lock on gives the other legend
+  back. A keyboard with nothing bound to `Num_Lock` reads the keypad
+  unshifted, as such a keyboard produces it.
+
+- **A recording kept capturing after Ctrl-C, on Wayland.** The tail
+  collection that salvages what arrived before an interrupt drained the
+  queue until it was empty, where every other backend bounds the drain at
+  the depth it found — and on a Wayland recording the evdev reader thread is
+  still running at that point, because the backend does not take the
+  cooperative-interrupt path and the CLI stops it only afterwards. So input
+  made *after* the interrupt was absorbed into the recording and reached the
+  script, and under continued desktop use the drain could refill faster than
+  it emptied. Bounded now, with the end-of-stream marker put back rather
+  than swallowed.
+
+- **`--regenerate --to` left behind text typed after the cut.** A run of
+  typing is stored as one event stamped at its *first* character, so a run
+  that began before the cut kept every character typed after it — in the
+  script, and in the re-saved session on the record path that writes one —
+  which is precisely what the flag is advertised to remove from a recording
+  left open too long. A run whose end
+  cannot be proven to fall before the cut is now dropped whole; the end is
+  bounded by the next event that is not pointer motion, since the normalizer
+  flushes pending text before a click, a key, a hotkey, a scroll, a check or
+  a pause, while a move — a rest or a hover alike — is stamped at the moment
+  it began and proves nothing about when the typing stopped. The note that
+  reports the drop names when the run started and which flag cut it, never a
+  character of what it held. A pause that straddles the cut is clamped to it
+  instead of kept whole.
+
+- **A chord over a shifted character generated a key name most input
+  backends refuse.** X11 records the keysym a keystroke actually produced,
+  which is right for text and wrong for a chord: Ctrl+Shift+= was recorded
+  as `plus` and Ctrl+Shift+1 as `exclam`, and `send_keys("^(+({plus}))")`
+  raises `ValueError` on uinput, win32 and macquartz, which hold no
+  shifted-character names, and raised it on the portal transport too until
+  pyguitest 0.35.0 gave that backend the names it was missing. Both capture
+  paths now also record the key *under*
+  the character — X11 from the base index of the active group, Wayland from
+  libxkbcommon's level 0 — and the chord is built from that, with Shift
+  already named beside it. Offered where both spellings name a character,
+  and for a shift pair of *named* keys where the unshifted one is a name
+  every replay backend accepts: `Tab` under `ISO_Left_Tab`, `Print` under
+  `Sys_Req`, `Pause` under `Break`. All three shifted names are refused by
+  two or three of pyguitest's five name-resolving backends, so
+  Ctrl+Shift+Tab — "previous tab" in every browser and editor — and even a
+  bare Shift+Tab generated a `send_keys` that raised on replay anywhere but
+  X11 and the portal. What is still declined is the keypad: with Num Lock
+  on, level 0 of the keypad 7 is `KP_Home` and of the decimal key
+  `KP_Delete`, its other legend rather than an unshifted spelling, and no
+  evdev, virtual-key or Carbon table names either — naming them would break
+  a chord that worked. Nothing in the keysyms separates the two cases, so
+  what separates them is whether the base can be pressed at all: the names
+  that may be substituted are `PORTABLE_BASE_KEYS`, and `test_keysyms.py`
+  is what holds each of them to all five backends. On the
+  Wayland path the same rule gives German AltGr+q the base `q`, where it
+  used to generate the refused `at`. Not on X11: the third level is reached
+  there by switching keyboard *group*, so the base index in the group the
+  key was pressed in is the AltGr keysym itself, and an AltGr chord recorded
+  on X11 is unchanged. With pyguitest 0.35.0's portal fix beside this one,
+  all four of the backends that refused `plus` accept the `equal` that
+  replaces it.
+
+- **The keypad, the lock keys and the context-menu key were recorded under
+  their evdev names on a Wayland session without libxkbcommon.** That
+  fallback table covered letters, the number row, punctuation, editing,
+  navigation, modifiers and the function row, and everything else fell
+  through to the raw kernel name — `KP7`, `KPPLUS`, `NUMLOCK`, `SYSRQ`,
+  `COMPOSE` — which only uinput accepts, and not eiinput, the transport the
+  generated Wayland header itself recommends. They are named `KP_7`,
+  `KP_Add`, `Num_Lock`, `Print` and `Menu` now, the spellings this
+  recorder's own Windows capture already used, and the spellings
+  libxkbcommon was already answering wherever it is installed — which is
+  why this surfaced only on a session without it. The portability argument
+  holds fully only alongside pyguitest 0.35.0: the portal transport refused
+  `KP_7` outright until that release gave it the keypad names, so before
+  the pair this rename was right for four backends and not for the one the
+  generated Wayland header points a reader at.
+
+- **Keypad Enter was recorded as the main Enter.** The same fallback table
+  mapped `KEY_KPENTER` to `Return`, which is a perfectly portable name for
+  a *different* physical key: the two carry distinct keycodes, visibly so on
+  macOS. So this one replayed cleanly and pressed the wrong key, where the
+  names above replayed into a `ValueError`. It is `KP_Enter` now.
+
+- **Nothing compared the two capture tables' key names against the backends
+  that have to accept them.** A parity test now derives the Windows half of
+  its list from that table and checks every name in both against pyguitest's
+  X11, Windows and evdev resolvers, so a name one of them takes and another
+  rejects fails here rather than part way through someone's replay. Two
+  limits worth stating: the evdev half of the list is literal rather than
+  derived, and the evdev checks skip where the `evdev` package is absent,
+  which includes this project's own CI environment — so that column is
+  pinned where a developer has it installed and not in CI. And the check
+  asks whether the resolver *knows* each name, not whether the chosen
+  transport can send it: `F13`–`F24`, `Cancel` and `Help` are names the
+  Windows capture can still emit which pyguitest 0.35.0 now refuses on
+  uinput with `CapabilityUnsupported` — the floor turning a press that
+  silently did nothing into a loud refusal, which is the better failure but
+  is a failure a Linux replay of a Windows recording can now hit.
+
+- **A menu cancelled with Escape could name the next click for an item
+  that was no longer there.** An open popup's remembered layout was spent
+  only by a press, which is what keeps "click File, press Down, click New"
+  naming the item rather than the toolbar behind it — but Escape *cancels*
+  a popup, so the layout outlived the menu and a click on the control that
+  had been underneath it, inside the same rectangle and inside the
+  six-second memory, came back as `gui.menu_item("New").click()`. Driven
+  through the real objects, that is exactly what it produced. Reachable in
+  the default configuration rather than a corner: the stop key *is*
+  Escape, so a single press is handed over late and never reaches the
+  keystroke path at all. The one key whose job is to cancel a popup now
+  says so — and says it by checking, not on trust: the owner's items are
+  re-read, and where they are still showing the layout is refreshed
+  instead of dropped, so a submenu's Escape leaves the menu it came from
+  in play.
+
+- **A click that opened a dialog lost its pointer route when the pointer
+  moved while the dialog appeared.** Such a click is rendered
+  `click(via="pointer")` because an accessible-action click on that button
+  leaves every later action in the application unanswered — a measured GTK
+  deadlock. Pointer movement between the click and the dialog's first
+  mention was being read as evidence the click opened nothing, and a
+  genuine opener is followed by movement more often than not: measured
+  through the real pipeline on "click Confirm, look away, click OK", the
+  hover is the *only* event between the two, because 0.95s of idle sits
+  under the one-second pause threshold. So the deadlock came back on the
+  commonest shape there is, and with `--record-motion` on every shape. A
+  move is no longer evidence. What rejects an unrelated window instead is
+  whether it belongs to the clicked window's own *process*, which is what
+  the credit was always about; a window backend publishing no pid falls to
+  crediting, since a wrong rejection is a script that silently does
+  nothing and a wrong credit is only a pointer click where a select would
+  have read better.
+
+- **An open menu lost its layout to anything the pointer did next.** The
+  snapshot that lets a click on a menu item be attributed to the item
+  rather than to whatever is drawn behind the menu was spent by resolutions
+  that are not presses — a keystroke, a scroll, a typed run's pointer
+  fallback — so clicking "File", pressing an arrow key or scrolling, then
+  clicking "New" attributed the choosing click to the toolbar widget under
+  the popup, confidently and by name. The design said only a press outside
+  dismisses a popup; now only a press spends it, on both halves of the path.
+
+- **A refused double click left an element requirement behind in the
+  script.** The locator was built, recording a need for `ELEMENT_TREE` and
+  sometimes a window-scope binding, before the check that renders the
+  gesture as plain coordinates instead — so a script whose every act is a
+  coordinate opened by demanding an element backend, and refused outright on
+  a session with none.
+
+- **A click was credited with opening a window it had nothing to do with.**
+  The analyzer mints a wait before the first act in a window it has not seen
+  before, including one that was open all along, and a pause, an inferred
+  idle wait or a pointer move did not clear the candidate — so a click in
+  one window, a long pause, and then the first click in a long-open second
+  window made the first click render as a bare pointer click, skipping the
+  disclosure, expand and select routes. (A wait the analyzer derived from
+  the pause itself still credits the click; separating that from a genuinely
+  opening dialog differs only by duration, and no threshold was invented
+  for it here.)
+
+- **An assertion could be rendered by a method that was never a renderer.**
+  Dispatch was by name onto this class, and a session file naming the check
+  `comment` reached a helper that takes a string — printing the assertion's
+  own representation, including a sensitive assertion's expected value in
+  clear, past the redaction every real renderer applies. Dispatch is
+  restricted to the model's registry of checks now; an unknown name still
+  degrades to a comment and a warning.
+
+- **A caption with a trailing space cost a click its element, on pid-less
+  Wayland.** Ownership was decided by comparing an unstripped accessible
+  name against a stripped window title — the one difference this file
+  already strips for elsewhere, measured on KDE — so a correctly focused
+  widget was refused and the click fell back to a coordinate. All three
+  comparison sites strip now.
+
+- **An out-of-range `--drop` index destroyed the recording it was given.**
+  The trim ran before the session was written, so a typo'd index — one that
+  cannot be known before recording ends — exited with an error and lost the
+  whole capture. On the record path invalid indices are now reported and
+  ignored, and the recording and its outputs survive; `--regenerate` keeps
+  the hard error, where the input file is still there.
+
+- **The all-teleport warning was silenced by the hovers it was meant to
+  warn about.** It asked whether the recording held any pointer motion at
+  all, and a hover is motion — but only dwell-less motion is rendered as a
+  route, so a session of hovers regenerated with `--recorded-motion` got no
+  route and no warning either. It asks for dwell-less motion now, the same
+  rule the renderer applies.
+
+- **The screencast cursor position was stamped in physical pixels into a
+  logical recording.** Every other coordinate is converted; this one was
+  deliberately left alone while its space was unmeasured, which on a scaled
+  desktop mixed two spaces inside one session — on the opt-in path whose
+  whole purpose is a more accurate pointer. Converted now, with the Mutter
+  measurement it rests on named, and the other portals' spaces still
+  honestly unmeasured.
+
+- **An X11 backend could not be restarted, though `start()` said it
+  could.** Only the held-key set was reset, so a second run inherited the
+  finished flag and the stale end-of-stream markers in the reused queue and
+  delivered nothing, or ended at once. Fresh queue and reset state now, the
+  shape the Windows backend already documented. Latent — nothing in this
+  package restarts a backend — but the class is public and its docstring
+  invites it.
+
+### Changed
+
+- **`PROFILE`, `FLOOR`, the dependency pin and the documented version
+  numbers move to pyguitest 0.35.0.** Not only a pairing step this time: a
+  generated script that taps the context-menu key emits `Menu`, and before
+  0.35.0 pyguitest's uinput backend derived that name to `KEY_MENU` (139),
+  the kernel's remote-control "show menu" code — which is outside the range
+  its virtual device declares, so the kernel dropped the press without
+  reporting anything. The tap did nothing, silently, on every Linux replay
+  that used uinput. 0.35.0 maps the name to `KEY_COMPOSE`, the physical
+  context-menu key beside the right Ctrl, so the floor is a real requirement
+  of what this version emits rather than a pairing step. (X11 and Windows
+  always resolved `Menu` correctly; it was uinput alone.) 0.35.0 also fixes
+  `element_at` over an open menu on macOS and typing on non-Latin-1 X11
+  layouts, both on the record path the resolver reads.
+
+- **A lost Windows hook is still only reported when input reached neither
+  hook, and the module now says so.** `GetLastInputInfo` publishes a time
+  and never a device kind, so "the keyboard hook is dead" and "the user is
+  scrolling and not typing" are the same reading, and firing on the
+  difference would warn on nearly every honest recording. The claim that a
+  lost hook is therefore reported is narrowed to what the heartbeat can
+  prove, with raw input — which does attribute a kind — named as what would
+  close the rest. The groundwork for that is in place: Windows unhooks the
+  specific hook whose callback was too slow, and the two callbacks now keep
+  separate stamps instead of sharing one. That changes no detection today,
+  since the detector holds the system's last-input time against the more
+  recent of the two, which is exactly what the shared stamp was — a dead
+  keyboard hook stays invisible while the mouse keeps moving, and
+  keystrokes still simply vanish from such a recording.
+
+- **Three shapes a caller outside this package can see.** `RawEvent`
+  carries a `base_keysym` — the unshifted name of the same physical key,
+  `None` where it is the same as `keysym` — and `to_dict` includes it, so a
+  `--record-raw` log has one more field per event.
+  `ContextResolver.resolve` takes a keyword-only `spend`, which is how a
+  resolution that is not a press stops consuming an open menu's layout; a
+  resolver implemented against the protocol elsewhere has to accept it. And
+  a resolver may implement an optional `popup_dismissed_by(key)`, which the
+  normalizer calls for every named key when it is there — the same optional
+  seam `resolve_keyboard` and `resolve_hover` use, so a resolver without it
+  behaves exactly as before.
+
 ## [0.23.4] — 2026-12-04
 
 A patch, and a pairing step. Like 0.23.2 and 0.23.3 it follows a pyguitest

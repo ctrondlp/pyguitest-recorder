@@ -27,6 +27,15 @@ other thing that reads the same way -- input on a desktop these hooks cannot
 see, such as a UAC prompt or the lock screen -- is why the note says "may be
 missing" rather than naming a cause it cannot prove.
 
+Each hook is stamped separately (`_last_key_event`, `_last_mouse_event`),
+because they are removed independently. What the heartbeat can *prove* from
+those two stamps is input that reached neither hook, which is what it reports;
+the case it cannot reach is one hook removed while the other keeps being
+called during mixed input, because `GetLastInputInfo` publishes a time and
+never a kind -- a silent keyboard hook and a person who is not typing are the
+same reading. `_unseen_input_seconds` sets out why that case is left
+unreported rather than guessed at, and what would close it.
+
 Periodic re-installation is still not attempted, and that is now a *choice*
 rather than a limit: whether re-installing restores a silently-removed hook is
 not settled by Windows' own documentation, and this backend no longer has to
@@ -1055,15 +1064,33 @@ class Win32CaptureBackend:
         self._queue: queue.Queue[Any] = queue.Queue()
         self._vocabulary = _KeyVocabulary()
         self._reset_input_state()
-        self._last_event: float = 0.0
-        """When a hook callback last ran, on `time.monotonic`'s clock.
+        self._last_key_event: float = 0.0
+        """When the keyboard hook's callback last ran, on `time.monotonic`'s clock.
 
-        Stamped by both callbacks, which is the one thing the heartbeat asks of
-        them: a single float assignment, the cheapest write there is, in the one
-        place the platform's `LowLevelHooksTimeout` rule says to keep minimal.
-        The module's own `_now` is the same clock and is deliberately *not* used
-        here -- one function call less, in the callback.
+        One stamp per hook rather than one shared between them, because the two
+        hooks are removed independently and a shared stamp cannot say which of
+        them was still being called. Each callback writes its own, which is the
+        one thing the heartbeat asks of them: a single float assignment, the
+        cheapest write there is, in the one place the platform's
+        `LowLevelHooksTimeout` rule says to keep minimal. The module's own `_now`
+        is the same clock and is deliberately *not* used here -- one function
+        call less, in the callback.
+
+        **What the split does not do, said here because the shape invites the
+        opposite reading.** No detection changed when these two replaced the one
+        stamp. `_last_callback` takes the *more recent* of them, which is the
+        value the shared stamp already held, so a keyboard hook that has stopped
+        being called is still invisible while the mouse hook keeps firing --
+        `_unseen_input_seconds` sets out why the older stamp cannot be the one
+        compared, and it is not a gap this arrangement closes. What the split
+        buys is that the two liveness facts now *exist* separately, which is the
+        groundwork the raw-input work named at the end of
+        `_unseen_input_seconds` needs: `RegisterRawInputDevices` can attribute an
+        input time to a device kind, and only then is there a question to hold
+        the per-hook stamps against.
         """
+        self._last_mouse_event: float = 0.0
+        """When the mouse hook's callback last ran. See `_last_key_event`."""
         self._health_stop = threading.Event()
         self._health_thread: threading.Thread | None = None
 
@@ -1076,10 +1103,14 @@ class Win32CaptureBackend:
     because the heartbeat can only answer for the interval it has just watched.
 
     None means the question never came up: hooks that kept firing, or a run too
-    short for a heartbeat to be sure. The recorder turns this into a note (see
+    short for a heartbeat to be sure -- and, named here because it is a real
+    silence rather than a clean bill of health, one hook removed while the
+    other goes on being called during mixed input, which `GetLastInputInfo`
+    cannot separate from a device nobody is using (see
+    `_unseen_input_seconds`). The recorder turns this into a note (see
     `recorder._hook_lost_note`), which is the whole reason it is public: a
-    recording whose hook was removed looks complete, and a script generated from
-    it replays a sequence with a hole in the middle that nobody can see.
+    recording whose hooks were removed looks complete, and a script generated
+    from it replays a sequence with a hole in the middle that nobody can see.
 
     The other reading of the same number is not a defect and not distinguishable
     from here: input on a desktop these hooks cannot see -- a UAC prompt, the
@@ -1269,10 +1300,10 @@ class Win32CaptureBackend:
                 lib.PeekMessageW(pointer, None, 0, 0, 0)
                 # Started here rather than before the hooks, and for the reason
                 # the hooks are installed here at all: a heartbeat with nothing
-                # to watch would measure its own start-up. `_last_event` is
-                # stamped at the same moment for the same reason -- both hooks
-                # are live, so "no callback since" is a fact from now on.
-                self._last_event = time.monotonic()
+                # to watch would measure its own start-up. Both stamps are set
+                # at the same moment for the same reason -- both hooks are
+                # live, so "no callback since" is a fact from now on for each.
+                self._last_key_event = self._last_mouse_event = time.monotonic()
                 self._health_stop.clear()
                 self._health_thread = threading.Thread(
                     target=self._watch_health,
@@ -1305,7 +1336,7 @@ class Win32CaptureBackend:
                 lib.DispatchMessageW(pointer)
         finally:
             # Asked to stop before the hooks come off, not after: the heartbeat
-            # reads `_last_event`, and a heartbeat still polling through the
+            # reads the hooks' own stamps, and one still polling through the
             # teardown would be measuring the gap the unhooking itself makes.
             self._health_stop.set()
             self._health_thread = None
@@ -1326,8 +1357,10 @@ class Win32CaptureBackend:
         the callback -- the only part of this process the platform ever speaks
         to -- has no way to notice its own absence. What the platform *does*
         publish is the session's own last-input time, which is kept whether or
-        not any hook exists, and comparing it with the last time a callback ran
-        is what turns "undetectable" into "detected".
+        not any hook exists, and comparing it with the last time either hook's
+        callback ran is what turns "undetectable" into "detected" -- for the
+        input that reached neither of them, which is the part this can prove
+        (`_unseen_input_seconds` draws that line and says why).
 
         Stops after the first answer rather than repeating: what a recording is
         owed is the fact and a duration, not a log, and the recorder states it
@@ -1347,16 +1380,47 @@ class Win32CaptureBackend:
                 self.hook_lost_seconds = missed
                 return
 
+    def _last_callback(self) -> float:
+        """When either hook's callback last ran, whichever was more recent.
+
+        What the heartbeat holds the system's last-input time against -- see
+        `_unseen_input_seconds` for why it is this one of the two stamps and
+        not the older.
+        """
+        return max(self._last_key_event, self._last_mouse_event)
+
     def _unseen_input_seconds(self) -> float | None:
-        """How much input the system saw that these hooks did not, or None.
+        """How much input the system saw that neither hook did, or None.
 
         Two *ages*, both read now, so the two clocks never have to agree about
         anything except a rate: `GetLastInputInfo`'s tick count -- milliseconds
         since boot, kept by the system for idle detection -- and this backend's
-        monotonic stamp of its own last callback. A working hook trails the
+        monotonic stamp of its last callback. A working hook trails the
         system by microseconds whatever the sample rate; one that has been
         removed trails it by everything since, and the difference between the
         two ages is exactly the input that went unrecorded.
+
+        **Which stamp, and the limit that follows from it.** The hooks are
+        stamped separately (`_last_key_event`, `_last_mouse_event`) and the
+        *more recent* of the two is what the system's last input is held
+        against, so what this reports is input that reached neither hook. The
+        older stamp cannot be the one compared, and the reason is what
+        `GetLastInputInfo` publishes: a time, never a kind. A keyboard hook
+        silent for a minute while the mouse hook fires is exactly what reading
+        a page with the wheel looks like, and also exactly what a removed
+        keyboard hook looks like -- the two readings are identical from here.
+        Comparing the older stamp would put "input may be missing" on nearly
+        every honest recording (typing a paragraph without touching the mouse
+        is enough), which is the trade this package refuses elsewhere for the
+        same reason it refuses a note on injected pointer motion.
+
+        So the gap this measures is the one it can prove, and the case it
+        cannot reach is named rather than implied: one hook removed while the
+        other keeps being called, during mixed input, goes unreported. Closing
+        it needs an input time this backend can attribute to a *kind*, which
+        `GetLastInputInfo` is not -- raw input (`RegisterRawInputDevices`),
+        already this module's documented next step, is where that would come
+        from.
 
         Answering None is "could not be asked", never "all is well": a `user32`
         that will not load here is the same answer `unavailable_reason` gives,
@@ -1379,7 +1443,7 @@ class Win32CaptureBackend:
         # or nothing -- mypy is right to insist.
         elapsed_ms = int(kernel.GetTickCount()) - int(info.dwTime)
         since_input = (elapsed_ms & 0xFFFFFFFF) / 1000.0
-        since_callback = time.monotonic() - self._last_event
+        since_callback = time.monotonic() - self._last_callback()
         return since_callback - since_input
 
     def _on_keyboard_event(self, code: int, wparam: int, lparam: int) -> int:
@@ -1397,10 +1461,11 @@ class Win32CaptureBackend:
         """
         lib = _user32()
         if code == HC_ACTION:
-            # The heartbeat's whole input, and the reason it is outside the
-            # `suppress` below: this cannot raise, and a callback that was
-            # reached at all is what it is reporting.
-            self._last_event = time.monotonic()
+            # The heartbeat's whole input from this hook, and the reason it is
+            # outside the `suppress` below: this cannot raise, and a callback
+            # that was reached at all is what it is reporting. This hook's own
+            # stamp, never a shared one -- see `_last_key_event`.
+            self._last_key_event = time.monotonic()
             # Suppressed, and the reason is the person at the keyboard rather
             # than tidiness: an exception escaping a ctypes callback does not
             # propagate anywhere a caller can catch it -- ctypes prints the
@@ -1532,8 +1597,9 @@ class Win32CaptureBackend:
         """`WH_MOUSE_LL`'s callback: read the structure, enqueue, return."""
         lib = _user32()
         if code == HC_ACTION:
-            # The heartbeat's reading, exactly as in `_on_keyboard_event`.
-            self._last_event = time.monotonic()
+            # The heartbeat's reading for this hook, exactly as in
+            # `_on_keyboard_event` and kept apart from it for the same reason.
+            self._last_mouse_event = time.monotonic()
             # Guarded for `_on_keyboard_event`'s reason: an escaping exception
             # would cost the pointer event the rest of its hook chain.
             with contextlib.suppress(Exception):
