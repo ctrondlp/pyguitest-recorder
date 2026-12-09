@@ -634,7 +634,7 @@ jobs:
 
       # Handed to the publish job below rather than rebuilt there, so what
       # reaches PyPI is byte-for-byte what twine just checked.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -671,7 +671,13 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      # v8 fails the job on a hash mismatch rather than carrying on, which
+      # is the behavior a publish path wants: the point of handing the
+      # artifact over instead of rebuilding it is that what reaches PyPI is
+      # what twine checked, and a silently corrupted download would defeat
+      # exactly that. Downloads by `name` are unaffected by v5's path
+      # change, which was about `artifact-ids`.
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
