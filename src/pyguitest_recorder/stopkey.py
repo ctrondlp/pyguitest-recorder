@@ -47,7 +47,20 @@ def _is_chord_press(event: RawEvent, key: str) -> bool:
     interval between taps (`_last_chord_press`) -- so the three cannot
     drift apart about what advances a run.
     """
-    return event.kind == "key_press" and (not key or event.keysym == key)
+    return event.kind == "key_press" and (not key or bool(_names(event) & {key}))
+
+
+def _names(event: RawEvent) -> set[str]:
+    """Every spelling this keystroke can be named by.
+
+    Both the keysym the server resolved and the base spelling under it,
+    because a chord is *generated* in the base one -- see
+    `normalize.chord_matches`. A stop key configured as the generator
+    would write it has to be recognised when it is pressed.
+    """
+    resolved = getattr(event, "keysym", "") or ""
+    base = getattr(event, "base_keysym", "") or ""
+    return {name for name in (resolved, base) if name}
 
 
 def _presses(events: list[RawEvent], key: str = "") -> int:
@@ -251,5 +264,7 @@ class StopKey:
             # two-press chord stop on the modifier -- see `_presses`.
             return True
         if raw.kind == "key_release":
-            return bool(key) and raw.keysym == key and bool(self._held)
-        return chord_matches(self.chord, mods, raw.keysym)
+            return bool(key) and bool(_names(raw) & {key}) and bool(self._held)
+        return chord_matches(
+            self.chord, mods, raw.keysym, getattr(raw, "base_keysym", "") or ""
+        )

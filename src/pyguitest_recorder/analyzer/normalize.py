@@ -78,16 +78,30 @@ def parse_chord(spec: str) -> tuple[frozenset[str], str]:
     return (frozenset(part.lower() for part in parts[:-1]), parts[-1])
 
 
-def chord_matches(spec: str, held: set[str], keysym: str) -> bool:
-    """Whether `keysym`, with exactly `held` down, is the chord `spec` names.
+def chord_matches(spec: str, held: set[str], keysym: str, base: str = "") -> bool:
+    """Whether this key, with exactly `held` down, is the chord `spec` names.
 
     Exactly, not merely including: `ctrl+F1` must not fire on `ctrl+shift+F1`,
     so the combinations around a bound key stay usable in the application
     being recorded. An empty spec matches nothing, which is how a key is
     turned off.
+
+    **`base` is why one keystroke has two spellings to match against.** A
+    shifted character resolves to a keysym no chord can name -- Ctrl+Shift+=
+    produces `plus`, which `uinput`, `win32`, `macquartz` and the portal
+    transport all refuse -- so `RawEvent.base_keysym` carries the spelling
+    underneath it and the *generated* chord uses that one. A spec therefore
+    has to be matched against both, or recognition and generation disagree
+    about the same keystroke: `--check-key ctrl+shift+equal` was configured
+    in the spelling the generator emits and compared against the one the
+    server produced, so it never fired, while the same press generated
+    `^(+({equal}))` perfectly well. Same class as the pyguitest defect where
+    a window's focus lookup and its listing used two identities.
     """
     modifiers, key = parse_chord(spec)
-    return bool(key) and keysym == key and held == modifiers
+    if not key or held != modifiers:
+        return False
+    return key in (spelling for spelling in (keysym, base) if spelling)
 
 
 # AT-SPI roles that receive typed text. Used to decide which element a run of
@@ -927,7 +941,9 @@ class Normalizer:
 
     def _on_key_press(self, raw: RawEvent) -> list[Event]:
         """Record a check, accumulate text, or emit a hotkey or a named key."""
-        if chord_matches(self.options.check_key, self._mods, raw.keysym):
+        if chord_matches(
+            self.options.check_key, self._mods, raw.keysym, raw.base_keysym or ""
+        ):
             return self._check(raw)
         modifier = MODIFIERS.get(raw.keysym)
         if modifier is not None:

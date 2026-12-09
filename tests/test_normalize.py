@@ -36,6 +36,40 @@ def drain(normalizer, raws):
     return out
 
 
+def test_a_check_key_named_in_the_base_spelling_is_recognised():
+    """Cross-applied from the pyguitest PR review: two spellings, one key.
+
+    A shifted character resolves to a keysym no chord can name -- Ctrl+Shift+=
+    produces `plus`, which four of the five replay transports refuse -- so the
+    *generated* chord uses `base_keysym` instead. A check key configured in
+    that same spelling was compared against the resolved one and never fired,
+    while the identical press generated `^(+({equal}))` perfectly well:
+    recognition and generation disagreeing about one keystroke, which is the
+    class the pyguitest round found between a window's focus lookup and its
+    listing.
+    """
+    from pyguitest_recorder.analyzer.normalize import chord_matches
+
+    held = {"ctrl", "shift"}
+    assert chord_matches("ctrl+shift+equal", held, "plus", "equal")
+    # And the resolved spelling still matches, for anyone who named it that way.
+    assert chord_matches("ctrl+shift+plus", held, "plus", "equal")
+
+
+def test_a_chord_still_requires_exactly_its_own_modifiers():
+    # The guard the extra spelling must not relax.
+    from pyguitest_recorder.analyzer.normalize import chord_matches
+
+    assert not chord_matches("ctrl+equal", {"ctrl", "shift"}, "plus", "equal")
+    assert not chord_matches("ctrl+shift+equal", {"ctrl"}, "plus", "equal")
+
+
+def test_an_unrelated_key_matches_neither_spelling():
+    from pyguitest_recorder.analyzer.normalize import chord_matches
+
+    assert not chord_matches("ctrl+shift+equal", {"ctrl", "shift"}, "minus", "")
+
+
 def test_press_and_release_become_one_click(press, release):
     events = drain(Normalizer(), [press(1.0), release(1.05)])
     assert len(events) == 1

@@ -43,6 +43,18 @@ not keep it.
   punctuation. The note's wording no longer claims the keystrokes are in the
   script either, which was false exactly when the text had been withheld.
 
+- **A check key or stop key named in the base spelling never fired.** This
+  release made a *generated* chord use `RawEvent.base_keysym` -- Ctrl+Shift+=
+  emits `equal`, not the `plus` four of the five replay transports refuse --
+  but recognition went on comparing the configured name against the keysym
+  the server produced. So `--check-key ctrl+shift+equal`, written the way the
+  generator writes it, was never matched, while the identical press generated
+  `^(+({equal}))` perfectly well: one keystroke with two spellings, and
+  recognition and generation disagreeing about which. Both spellings are
+  matched now, in `chord_matches` and in the stop key's own comparisons.
+  Found by carrying a pyguitest review finding across -- the same class as a
+  window whose focus lookup and whose listing used two identities.
+
 - **Num Lock was ignored on X11, so every keypad press was recorded as the
   key's other legend.** The core protocol's default interpretation makes Num
   Lock a second Shift over the keypad exactly as CapsLock is one over a cased
