@@ -81,11 +81,15 @@ needs the maintainer to have agreed to leave it unfixed first.
 ## Verifying a change
 
 `./scripts/pre-commit-test.sh` is the authoritative gate — tests (pytest),
-ruff lint, ruff format check, and mypy, mirroring `.github/workflows/ci.yml`'s
-`lint` and `tests` jobs. A green run here is what CI means. `--full` adds the
-sdist/wheel build and `twine check --strict`; `live` (recording a real
-application on a real X server) is deliberately not covered — see the
-script's own header before running it by hand.
+ruff lint, ruff format check, mypy, shellcheck over `scripts/*.sh`, actionlint
+over the workflow, and the coverage floor, mirroring
+`.github/workflows/ci.yml`'s `lint`, `tests` and `tests (evdev)` jobs. A green
+run here is what CI means. The last three report SKIP where the tool is absent
+(shellcheck and actionlint are pinned in CI's lint job rather than in the `dev`
+extra; the coverage floor needs evdev, since that is the extra it was measured
+with). `--full` adds the sdist/wheel build and `twine check --strict`; `live`
+(recording a real application on a real X server) is deliberately not covered
+— see the script's own header before running it by hand.
 
 Fix lint/format/type issues right the first time rather than looping
 edit-check-edit-check; run the full gate once near the end of a change, not

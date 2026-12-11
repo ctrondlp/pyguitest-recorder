@@ -1146,7 +1146,7 @@ def _trimmed_events(
     return kept
 
 
-def _discard(what: str) -> None:  # noqa: ARG001 - the no-op `warn`
+def _discard(what: str) -> None:
     """Say nothing. What `_trimmed_events` does with its notes given no `warn`."""
 
 

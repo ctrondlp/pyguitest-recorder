@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from typing import Any
+from typing import Any, ClassVar
 from unittest import mock
 
 import pytest
@@ -426,7 +426,9 @@ class NotingBackend(_SilentBackend):
     own.
     """
 
-    notes = ["the kernel dropped input events while recording (SYN_DROPPED)"]
+    notes: ClassVar[list[str]] = [
+        "the kernel dropped input events while recording (SYN_DROPPED)"
+    ]
 
 
 def test_what_a_backend_admits_to_reaches_the_recording() -> None:

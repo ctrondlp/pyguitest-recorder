@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
-# Run pyguitest-recorder's check suite -- tests, ruff lint, ruff format, mypy --
-# and report a pass/fail summary. Intended as the gate to clear before
-# committing.
+# Run pyguitest-recorder's check suite -- tests, ruff lint, ruff format, mypy,
+# the shell and workflow linters, and the coverage floor -- and report a
+# pass/fail summary. Intended as the gate to clear before committing.
 #
 # The command list mirrors .github/workflows/ci.yml rather than inventing a
 # house style, so a green run here means what CI means: CI's `lint` job (its
-# three commands, then the `tests` job's suite). What is deliberately not here
+# five commands), the `tests` job's suite, and the coverage floor the
+# `tests (evdev)` job holds. Three of those report SKIP rather than failing
+# when the tool is absent, because they are pinned in CI's lint job rather
+# than carried by the `dev` extra (see the comment on `dev` in
+# pyproject.toml): shellcheck, actionlint, and coverage -- the last also
+# needs evdev, since the floor is the number measured *with* the wayland
+# extra, and without it the evdev reader counts as entirely uncovered.
+#
+# What is deliberately not here
 # are the parts of those jobs which describe the runner rather than the tree --
 # `pip install -e '.[x11,dev]'` -- so run this with the extra installed in the
 # interpreter it points at.
@@ -59,15 +67,24 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python3}"
 RUFF="${RUFF:-ruff}"
 
-# name|command. Run from the repository root, via eval, so the quoting here is
-# ordinary shell quoting. CI's `lint` job, then its `tests` job. Bare `.`, not
+# name|command[|guard|needs]. Run from the repository root, via eval, so the
+# quoting here is ordinary shell quoting. CI's `lint` job, then its `tests`
+# job, then the coverage floor from `tests (evdev)`. Bare `.`, not
 # `src tests`: this repo's own config lints everything it ships, including the
 # scripts the live job runs.
+#
+# The last three carry a guard, so a machine without the tool reports SKIP and
+# names what it could not check -- the same contract `--full`'s build check
+# has, and the reason these are not preflight requirements: the gate is run on
+# the macOS, Windows and FreeBSD boxes too.
 CHECKS=(
     "ruff|$RUFF check ."
     "format|$RUFF format --check ."
     "mypy|$PYTHON -m mypy"
     "tests|$PYTHON -m pytest -q"
+    "shell|shellcheck scripts/*.sh|needs_shellcheck|shellcheck"
+    "actions|actionlint|needs_actionlint|actionlint"
+    "coverage|$PYTHON -m coverage run -m pytest -q && $PYTHON -m coverage report|needs_coverage|coverage and evdev (the floor is measured with the wayland extra)"
 )
 
 # name|command|guard|needs -- only with --full. The guard answers "are the
@@ -174,13 +191,40 @@ fi
 
 LOGDIR="$(mktemp -d "${TMPDIR:-/tmp}/recorder-checks.XXXXXX")"
 
+# -------------------------------------------------------------------- guards
+#
+# Named in the CHECKS table above and called through that name, which is why
+# each carries a shellcheck disable: the call is `"$guard"` in the run loop,
+# and no static reading of this file can see it.
+#
+# Two things to know before editing comments in this file, both learned the
+# hard way: a comment line must not *begin* with the word "shellcheck", which
+# that tool reads as a malformed directive to itself and refuses to parse; and
+# the header block above is what `--help` prints, so a note meant for whoever
+# edits this script belongs down here instead.
+
+# shellcheck disable=SC2329 # invoked by name from the CHECKS table
+needs_shellcheck() { command -v shellcheck >/dev/null 2>&1; }
+
+# shellcheck disable=SC2329 # invoked by name from the CHECKS table
+needs_actionlint() { command -v actionlint >/dev/null 2>&1; }
+
+# Both, not just coverage: the floor in `[tool.coverage.report]` is the number
+# CI's `tests (evdev)` job measures, and without evdev the whole evdev reader
+# counts as missed -- a floor failure that says nothing about the change in
+# front of you.
+# shellcheck disable=SC2329 # invoked by name from the CHECKS table
+needs_coverage() { "$PYTHON" -c 'import coverage, evdev' 2>/dev/null; }
+
 # --------------------------------------------------------------- full checks
 
+# shellcheck disable=SC2329 # invoked by name from the FULL_CHECKS table
 needs_build() { "$PYTHON" -c 'import build, twine' 2>/dev/null; }
 
 # CI's build job, minus the artifact upload. Everything happens in a temporary
 # directory rather than in dist/, so a release artifact already sitting in the
 # tree is neither clobbered nor mistaken for this run's output.
+# shellcheck disable=SC2329 # invoked by name from the FULL_CHECKS table
 check_build() {
     local dist status=0
     dist="$(mktemp -d "${TMPDIR:-/tmp}/recorder-build.XXXXXX")" || return 1

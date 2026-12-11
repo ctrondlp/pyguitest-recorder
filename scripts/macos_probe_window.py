@@ -28,9 +28,9 @@ import sys
 if sys.platform != "darwin":
     sys.exit("macos_probe_window.py only runs on macOS")
 
-import AppKit  # noqa: E402
-import objc  # noqa: E402
-from Foundation import NSObject  # noqa: E402
+import AppKit
+import objc
+from Foundation import NSObject
 
 # Named rather than imported directly: older PyObjC exposes these AppKit enum
 # values only under their classic spellings (`NSSwitchButton`, `NSRadioButton`),

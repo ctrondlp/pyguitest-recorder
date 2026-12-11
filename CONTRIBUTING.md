@@ -114,8 +114,18 @@ pip install -e '.[x11,dev]'
 
 That is the gate — `scripts/pre-commit-test.sh` — and it mirrors
 `.github/workflows/ci.yml` rather than inventing a house style: ruff lint,
-ruff format, mypy and the suite, in CI's order and over the same paths, with
-a pass/fail summary and a non-zero exit when anything failed.
+ruff format, mypy, the suite, shellcheck over `scripts/*.sh`, actionlint over
+the workflow, and the coverage floor, in CI's order and over the same paths,
+with a pass/fail summary and a non-zero exit when anything failed.
+
+The last three report SKIP rather than failing when the tool is absent.
+shellcheck and actionlint are pinned in CI's `lint` job instead of being
+carried by the `dev` extra, which the Windows, macOS and FreeBSD jobs install
+too — a wheel missing on one of those platforms should not break the suite
+everywhere to gate two files only Linux CI reads. The coverage check wants
+evdev as well as `coverage`: the floor in `[tool.coverage.report]` is the
+number CI's `tests (evdev)` job measures, and a run without the `wayland`
+extra executes none of the evdev reader's statements.
 
 `--full` adds CI's `build` job so far as it is checkable here: the sdist and
 wheel built into a temporary directory, `twine check --strict` over them, and

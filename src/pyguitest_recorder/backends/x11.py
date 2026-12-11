@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import queue
+import struct
 import sys
 import threading
 import time
@@ -59,6 +60,22 @@ _FROM_CLIENT = 1
 
 _SHIFT_MASK = 1 << 0
 _LOCK_MASK = 1 << 1
+
+_GROUP_STATE_SHIFT = 13
+_GROUP_STATE_MASK = 0b11
+"""Where the active keyboard group lives in a core event's `state`.
+
+XKB reuses bits 13-14 of the 16-bit core `state` for the group index --
+`XkbGroupForCoreState(s)` is `(s >> 13) & 3`. Measured on GhostBSD 26.1 /
+Xorg: with `us,ru,de` and a group toggle, keycode 24's events carried
+`state` 0x0000, 0x2000 and 0x4000 as the active group went 0, 1, 2. This is
+the group the key was pressed in, available on the event itself -- no
+`XkbGetState` round trip, and distinct from the AltGr *modifier* below,
+which selects a level within whatever group this names and leaves these
+bits at 0."""
+
+_XKB_USE_CORE_KBD = 0x0100
+"""XkbUseCoreKbd: the device spec meaning "the core keyboard"."""
 
 # X11 reports the wheel as buttons. The signs here convert to pyguitest's
 # convention on the way in, so nothing downstream has to know X11's: `dy`
@@ -183,8 +200,18 @@ class X11CaptureBackend:
         self._queue: queue.Queue[Any] = queue.Queue()
         self._keysyms: dict[int, str] = {}
         self._keymap = _Keymap()
-        self._group_mask: int | None = None
+        self._level3_mask: int | None = None
         self._numlock_mask: int | None = None
+        # Per-key group widths from the server's XKB map -- what tells group
+        # 1's own AltGr pair (core index 4/5) from a later group's levels
+        # flattened into the same slots. None until read, and None where the
+        # server has no fetchable XKB map, which keeps the width-blind layout.
+        # Read from the *control* connection, in the same breath as the rows it
+        # is paired with (`_refresh_level_counts`), so a row and its widths
+        # always come from one map instant. `_xkb` holds that connection's XKB
+        # opcode and GetMap request once `_enable_xkb_extension` has run on it.
+        self._level_counts: dict[tuple[int, int], int] | None = None
+        self._xkb: tuple[int, type] | None = None
         # A remap a client requested, held until the server's MappingNotify
         # says it took effect; and the notify just applied, whose copies to
         # every other client follow it and must not be applied again.
@@ -259,9 +286,16 @@ class X11CaptureBackend:
                     "x11-xserver-utils / xorg-x11-server-extra package"
                 )
             self._keysyms = _keysym_names(xlib)
+            # Enable XKB on the control connection before the first keymap read,
+            # so the widths come from the same connection -- and so the same
+            # map -- as the rows. Safe here where it would not be on the pump:
+            # the control connection's own MappingNotify is redundant (the
+            # record stream carries it) and already discarded.
+            self._xkb = _enable_xkb_extension(self._control)
             self._keymap.load(self._control)
-            self._group_mask = _group_switch_mask(self._keymap, xlib)
+            self._level3_mask = _level3_modifier_mask(self._keymap, xlib)
             self._numlock_mask = _numlock_mask(self._keymap, xlib)
+            self._refresh_level_counts()
             # Created on the pump connection because that is the one that will
             # enable it; see the module docstring.
             self._context = self._pump.record_create_context(
@@ -461,11 +495,11 @@ class X11CaptureBackend:
         matters is whether the name can be pressed. `ISO_Left_Tab`, `Sys_Req`
         and `Break` cannot be, on three backends each.
 
-        The limit, stated rather than implied: an AltGr press is made in
-        another *group*, whose unshifted member is the AltGr keysym itself
-        (`at`) -- a character, so it is offered, and not a name any scancode
-        backend accepts; see `_resolve_keysym` for why the group that was
-        pressed in is the one read.
+        The limit, stated rather than implied: an AltGr press is made at
+        level 3, whose unshifted member is the AltGr keysym itself (`at`) --
+        a character, so it is offered, and not a name any scancode backend
+        accepts; see `_resolve_keysym` for why the pair the press was made in
+        is the one read.
         """
         base_name = self._keysyms.get(base, f"0x{base:x}")
         if base_name == name:
@@ -534,10 +568,18 @@ class X11CaptureBackend:
         )
         if key == self._applied:
             return
+        xlib = _import_xlib()
         staged, self._staged = self._staged, None
         if staged is not None and staged[:3] == key:
             if request == _MAPPING_KEYBOARD:
                 self._keymap.apply_keyboard(staged[1], staged[3])
+                # A staged core remap's rows come from the stream, not the
+                # server, so there is no matching-instant width to read for
+                # them; the widths from the last XKB read stand. This is sound
+                # where it matters: a core CHANGE_KEYBOARD_MAPPING *can* re-derive
+                # a key's type from a changed symbol count, but the keycodes it
+                # remaps in practice are xdotool's spare ones, not the layout
+                # keys whose AltGr width is being checked.
             else:
                 self._keymap.apply_modifiers(staged[3])
             self._applied = key
@@ -548,74 +590,118 @@ class X11CaptureBackend:
                     self._keymap.load_keyboard(
                         self._control, event.first_keycode, event.count
                     )
+                    # An XKB layout switch re-reads the rows live from the
+                    # control connection; the widths are re-read from that same
+                    # connection, in the same breath, so the row and its widths
+                    # come from one map. Both share the pre-existing exposure
+                    # this branch already carries -- a later remap overtaking
+                    # the live read -- rather than desyncing from each other.
+                    self._refresh_level_counts()
                 else:
                     self._keymap.load_modifiers(self._control)
-        # Both mappings decide which modifier bit is AltGr: which modifier
-        # Mode_switch/ISO_Level3_Shift is bound to, and which keycodes carry
-        # those keysyms. Found once at start, it would otherwise go on
-        # reading AltGr presses after such a remap as group 1.
-        xlib = _import_xlib()
-        self._group_mask = _group_switch_mask(self._keymap, xlib)
+        # Both mappings decide which modifier bit is AltGr (level 3): which
+        # modifier Mode_switch/ISO_Level3_Shift is bound to, and which
+        # keycodes carry those keysyms. Found once at start, it would
+        # otherwise go on reading AltGr presses after such a remap as the
+        # base level.
+        self._level3_mask = _level3_modifier_mask(self._keymap, xlib)
         # Num Lock can be rebound by the same SetModifierMapping this
-        # refresh exists for, so it is re-found here beside the group bit.
+        # refresh exists for, so it is re-found here beside the level-3 bit.
         self._numlock_mask = _numlock_mask(self._keymap, xlib)
 
     def _resolve_keysym(self, keycode: int, state: int) -> tuple[int, int]:
         """The keysym this keycode+modifier state produces, and its base keysym.
 
-        The old version only ever read index 0 or 1 -- group 1, unshifted or
-        shifted -- so an AltGr-produced character (group 2, selected by
-        whichever modifier the server binds to Mode_switch/ISO_Level3_Shift)
-        was recorded as whatever group 1 happens to hold at that keycode, and
-        CapsLock was ignored outright rather than treated as a latched Shift.
-        Both are core-protocol default-interpretation rules
-        (`XLookupString`'s documented behaviour with no per-key override,
-        which this server-side capture has no way to ask for anyway), not a
-        guess:
+        Two selectors decide which of a keycode's keysyms was typed, and an
+        earlier version conflated them. The **group** is which layout is
+        active (`us`, `ru`, `de` of a `us,ru,de` desktop), switched by a group
+        toggle and carried in `state`'s own bits 13-14. The **level** is which
+        of that group's keysyms -- plain, Shift, AltGr, Shift+AltGr -- selected
+        by the Shift and ISO_Level3_Shift/Mode_switch *modifiers*. AltGr is a
+        level, not a group: it leaves the group bits at 0. The old code read
+        the AltGr modifier (`_level3_mask`, which it misnamed a group switch),
+        called it "group 2", and read core index 2/3 for it -- which is a
+        *second layout's* base pair, not AltGr's levels -- so AltGr+q on
+        `us(intl)` recorded as plain `q`, the accented character dropped, and
+        a secondary layout's own characters were never read at all because the
+        group bits were ignored. Both measured live on GhostBSD 26.1 / Xorg.
 
-        - Group 2 is active when `_group_mask` (found once in `start()`) is
-          set in `state`; group 1 otherwise. A layout with no third level
-          binds no modifier to either keysym, `_group_mask` is None, and this
-          always reads group 1 -- unchanged from before.
-        - Within a group, Shift and Lock combine by this identity: Lock only
-          matters for a keysym pair whose two members are the letter-case
+        `_level_pair` turns (group, AltGr) into the core-map index pair, which
+        is the record-side of pyguitest's `_group_levels` and agrees with it
+        position for position -- the flattening is `XkbGetCoreMap`'s and the
+        two backends read the same server the same way. Group 1's AltGr pair
+        (core index 4/5) is only *its* pair when group 1 is four levels wide,
+        though: `_group_owns_index` checks the per-key width read from the
+        server's XKB map (`_read_group_widths`) and falls a 4/5 the active
+        group is too narrow for back to its base, the record-side of
+        playback's `_active_group_owns`. Group 2's base pair is placed
+        exactly; a secondary layout's AltGr and a third-or-later group remain
+        unplaceable from the flattened row and fall back to the group's base,
+        documented at `_level_pair`.
+
+        This all assumes an XKB server, which every X server has been since
+        X11R6.1. On a server with no XKEYBOARD extension at all, `Mode_switch`
+        is a *core* group-2 selector -- it would pick core index 2/3, not the
+        4/5 this reads as XKB level 3 -- so a `Mode_switch` press there records
+        the group's base rather than its second-group legend. Not handled,
+        because such a server does not exist in the wild (and `self._xkb` being
+        None cannot tell "no XKEYBOARD" apart from "XKEYBOARD present, request
+        machinery unavailable", where 4/5 *is* the right XKB-flattened pair);
+        it is the record-side of the same core-vs-XKB boundary, stated rather
+        than coded for a server type there is no way left to test against.
+
+        Within the chosen pair, Shift and Lock combine by the core protocol's
+        default-interpretation rule (`XLookupString`'s, which this server-side
+        capture cannot ask the server to apply for it):
+
+        - Lock only matters for a pair whose two members are the letter-case
           pair of each other (`_is_case_pair`) -- CapsLock has no effect on
-          digits or punctuation -- and when it does, it acts as a second
-          Shift: `effective_shift = shift ^ (lock and case_pair)`, which is
-          why Shift+CapsLock on a letter types lowercase.
-        - **Num Lock is the same identity over the keypad**, and was missing
-          until it was measured. With Num Lock on, the keypad's pair resolves
-          to its numeric member -- `KP_7`, not `KP_Home` -- and the condition
-          is the shifted member being a keypad keysym, exactly as CapsLock's
-          is the pair being a case pair. Measured on Mint 22.3 (Cinnamon/X11,
-          2026-12-07) with the application itself as the oracle: Num Lock on,
-          a bare keypad 7 injected through XTEST put **`7`** in a QLineEdit
-          while this function answered `KP_Home`, so a generated script
-          pressed Home where the recording had typed a digit. Shift is XORed
-          rather than ignored, which is the protocol's rule too: Shift with
-          Num Lock on returns the unshifted member.
+          digits or punctuation -- and when it does it acts as a second Shift:
+          `effective_shift = shift ^ (lock and case_pair)`, which is why
+          Shift+CapsLock on a letter types lowercase.
+        - **Num Lock is the same identity over the keypad.** With Num Lock on
+          the keypad's pair resolves to its numeric member -- `KP_7`, not
+          `KP_Home` -- the condition being the shifted member being a keypad
+          keysym. Measured on Mint 22.3 (Cinnamon/X11, 2026-12-07) with the
+          application as oracle: Num Lock on, a bare keypad 7 injected through
+          XTEST put `7` in a QLineEdit while this answered `KP_Home`. Shift is
+          XORed rather than ignored, the protocol's rule too: Shift with Num
+          Lock on returns the unshifted member.
 
-        The *base* keysym -- the unshifted member of the same group's pair --
-        is returned alongside it, which is a second question with a different
-        consumer. The shifted keysym is what was typed and the only right
-        answer for text; it is also, for a shifted character, a key name no
-        chord can be built from: `plus` and `exclam` are refused by
-        `uinput`, `win32`, `macquartz` and the portal transport alike. So
-        both travel on the
-        event and the normalizer picks per path -- see `RawEvent.base_keysym`
-        and `analyzer/normalize.py`'s `_on_key_press`. Read in whichever
-        group the press was actually made in, for the same reason the keysym
-        itself is: group 1's unshifted keysym is a different character.
+        The *base* keysym -- the unshifted member of the same pair -- travels
+        alongside, a second question with a different consumer. The shifted
+        keysym is what was typed and the only right answer for text; it is
+        also, for a shifted character, a key name no chord can be built from
+        (`plus`, `exclam`, refused by `uinput`, `win32`, `macquartz` and the
+        portal transport alike). Both travel on the event and the normalizer
+        picks per path -- see `RawEvent.base_keysym` and
+        `analyzer/normalize.py`'s `_on_key_press`. Read in the pair the press
+        was actually made in, for the same reason the keysym is: another
+        group's or level's unshifted member is a different character.
 
         This answers the pair and nothing more. Whether the base is worth
-        *offering* is a separate question with a separate answer, because the
-        unshifted member of a pair is not always an unshifted spelling of the
-        same key -- the keypad's is its other legend -- and `_base_spelling`
-        is where that is decided.
+        *offering* is a separate question, because the unshifted member of a
+        pair is not always an unshifted spelling of the same key -- the
+        keypad's is its other legend -- and `_base_spelling` decides it.
         """
-        base_index = 2 if self._group_mask and (state & self._group_mask) else 0
-        unshifted = self._keymap.keycode_to_keysym(keycode, base_index)
-        shifted = self._keymap.keycode_to_keysym(keycode, base_index + 1)
+        group = (state >> _GROUP_STATE_SHIFT) & _GROUP_STATE_MASK
+        altgr = self._level3_mask is not None and bool(state & self._level3_mask)
+        low, high = self._level_pair(group, altgr)
+        # Core indices 4/5 are the active group's own AltGr pair only when
+        # that group is wide enough for this key; on a narrower active group
+        # XkbGetCoreMap fills 4/5 from a *later* group, and an AltGr press that
+        # group cannot reach produced its base level. So an index the active
+        # group does not own falls back to the group's base -- recording `q`,
+        # not de's `@`, for AltGr+q on `us,de` with `us` active. A server with
+        # no fetchable width keeps 4/5, exactly as before. See
+        # `_group_owns_index`.
+        base_low, base_high = self._level_pair(group, False)
+        if not self._group_owns_index(keycode, group, low):
+            low = base_low
+        if not self._group_owns_index(keycode, group, high):
+            high = base_high
+        unshifted = self._keymap.keycode_to_keysym(keycode, low)
+        shifted = self._keymap.keycode_to_keysym(keycode, high)
         if shifted == 0:
             shifted = unshifted
         lock_shifts = bool(state & _LOCK_MASK) and _is_case_pair(unshifted, shifted)
@@ -635,6 +721,105 @@ class X11CaptureBackend:
             # the same value twice rather than one name and one hex string.
             base = self._keymap.keycode_to_keysym(keycode, 0)
         return int(keysym), int(base)
+
+    @staticmethod
+    def _level_pair(group: int, altgr: bool) -> tuple[int, int]:
+        """Core keymap (unshifted, shifted) indices for a group and AltGr level.
+
+        The flattened-row positions pyguitest's `_group_levels` claims from the
+        other side -- but, like it, only an *assumption* until the per-key
+        width is checked:
+
+        - **Group 1** (the active group bits reading 0) owns index 0 and 1 at
+          its base, and **4 and 5** at AltGr *when group 1 is four levels wide*.
+          This is the common case: every single-layout `us(intl)`, German,
+          French or Nordic desktop types its accented characters here. Where
+          group 1 is only two wide, 4 and 5 are a later group's levels, not
+          its own AltGr -- `_resolve_keysym` checks the width through
+          `_group_owns_index` and falls them back to the base there, so this
+          method stays the pure position table and the width lives in one
+          place.
+        - **Group 2** (bits reading 1) owns **2 and 3** at its base -- always.
+
+        Everything else is not placeable from the flattened row. Group 2's
+        AltGr levels sit at `width(group 1) + 2`, and a third or later group is
+        appended at an offset that depends on every earlier group's width --
+        neither carried by the row, since an absent level and a trailing
+        NoSymbol look identical. Those fall back to the group's base (group 2
+        AltGr -> group 2 base) or, for a group past the second, to group 1's --
+        best-effort, because a recorder cannot refuse a keystroke the way
+        pyguitest refuses to synthesize one. A desktop with three or more
+        layouts, or a secondary layout's AltGr, is where this remaining limit
+        shows; the group-1 AltGr case it used to share with it is now closed by
+        the width check, matching playback's 0.35.0.
+        """
+        if group == 0:
+            return (4, 5) if altgr else (0, 1)
+        if group == 1:
+            return (2, 3)
+        return (0, 1)
+
+    def _refresh_level_counts(self) -> None:
+        """Re-read the per-key group widths from the control connection.
+
+        Called in the same breath as a live row read -- at start and in the
+        XKB branch of `_mapping_notified`, right after `load_keyboard` -- so a
+        key's row and its widths come from the same connection, back to back.
+        Not server-grabbed atomic: another client could, in principle, replace
+        the map in the microseconds between the `get_keyboard_mapping` and this
+        `XkbGetMap`, pairing a row with the next map's widths. That residual is
+        the same best-effort "a later remap can overtake a live read" limit
+        this branch already carries for the rows alone (see `_mapping_notified`);
+        a `GrabServer` to close it would freeze every client on the session for
+        two round trips on each layout switch -- too heavy for a recorder whose
+        whole contract is best-effort. Set straight onto `_level_counts`,
+        replacing rather than merging: a failed read (or no XKB) drops to None,
+        the width-blind layout, which for a *changed* row is the honest state --
+        keeping the previous map's widths would let them authorize an AltGr slot
+        in a row they no longer describe.
+        """
+        if self._xkb is None:
+            self._level_counts = None
+            return
+        opcode, get_map = self._xkb
+        self._level_counts = _read_group_widths(self._control, opcode, get_map)
+
+    def _group_owns_index(self, keycode: int, group: int, index: int) -> bool:
+        """Whether the active `group` really owns the keysym at core `index`.
+
+        The record-side of pyguitest's `_active_group_owns`. `_level_pair`
+        places core index 4/5 as group 1's AltGr pair on the assumption group
+        1 is four levels wide; where it is not, `XkbGetCoreMap` fills 4/5 with
+        a later group's levels and the assumption is wrong -- de's `@` sitting
+        exactly where us's AltGr+q would be, on `us,de` with `us` active. The
+        per-key width settles it: core index 4 is group-1 level 2 and index 5
+        is level 3, so the active group owns the index only if it has that
+        many levels. Group 1's base pair (0/1) and group 2's base pair (2/3,
+        the only thing `_level_pair` puts past index 1 for a non-zero group)
+        are always owned.
+
+        True where the width is unknown -- no XKB map to fetch -- which keeps
+        the flattened map's own layout: correct wherever the active group is
+        four wide, and exactly the behaviour before any width was read.
+
+        The limit stated rather than hidden: a width says the level *exists*,
+        not which modifiers reach it. A three-level key type that routed both
+        AltGr and Shift+AltGr to level 3 would have Shift+AltGr fall to the
+        shifted base here, since index 5 (level 3) exceeds a width of 3; the
+        chord-to-level map is in the key type's own entries, which this does
+        not read. No stock layout ships such a type; closing it is the same
+        record-side-of-pyguitest work left for when a real map needs it.
+        """
+        if group != 0 or index < 4:
+            return True
+        counts = self._level_counts
+        if not counts:
+            return True
+        width = counts.get((keycode, group))
+        if width is None:
+            return True
+        # index 4 -> level 2 (needs 3 levels), index 5 -> level 3 (needs 4).
+        return (index - 2) < width
 
     def events(self) -> Iterator[RawEvent]:
         """Yield captured events until `stop` is called."""
@@ -724,7 +909,7 @@ class _Keymap:
     cache is refreshed from the server *now*, and a key event has to be
     decoded by the mapping that was in force when it happened -- see
     `X11CaptureBackend._requested`. Answers the same two questions a display
-    does, so `_group_switch_mask` reads either.
+    does, so `_level3_modifier_mask` reads either.
     """
 
     def __init__(
@@ -809,7 +994,7 @@ def _connect(xlib: dict[str, Any], name: str | None) -> Any:
     """Open one display connection."""
     try:
         return xlib["display"].Display(name) if name else xlib["display"].Display()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise CaptureUnavailable(f"cannot open display {name or '$DISPLAY'}") from exc
 
 
@@ -870,13 +1055,250 @@ def _keysym_names(xlib: dict[str, Any]) -> dict[int, str]:
     return names
 
 
-def _group_switch_mask(display: Any, xlib: dict[str, Any]) -> int | None:
-    """The `event.state` bit that selects keyboard group 2 (AltGr), if any.
+def _xkb_map_requests() -> tuple[type, type] | None:
+    """`XkbUseExtension` and `XkbGetMap`, declared against `Xlib.protocol.rq`.
+
+    python-xlib 0.33 ships no XKB extension module, so the two requests the
+    per-key group widths need are declared here, the same way the shipped
+    extensions are. Field layouts are byte-for-byte from `XKBproto.h`'s
+    `xkbGetMapReq` (28 bytes) and `xkbGetMapReply` (40-byte header); the
+    variable sections after the header come back raw through `rq.Binary` and
+    are taken apart by `_parse_xkb_map_widths`, because their shape depends on
+    per-entry counts no `rq.Struct` can express. This is the record-side copy
+    of pyguitest's own `_xkb_map_requests`; the two read the same server the
+    same way, which is the whole point of reading widths from the server at
+    all rather than a library's reconstruction.
+    """
+    try:
+        from Xlib.protocol import rq
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here
+        return None
+
+    # python-xlib ships no type stubs, so `rq.ReplyRequest` is `Any` and strict
+    # mypy forbids subclassing it; declaring a request this way is the library's
+    # own documented pattern, so the subclass is kept and the rule silenced here.
+    class UseExtension(rq.ReplyRequest):  # type: ignore[misc]
+        _request = rq.Struct(
+            rq.Card8("opcode"),
+            rq.Opcode(0),
+            rq.RequestLength(),
+            rq.Card16("wanted_major"),
+            rq.Card16("wanted_minor"),
+        )
+        _reply = rq.Struct(
+            rq.ReplyCode(),
+            rq.Card8("supported"),
+            rq.Card16("sequence_number"),
+            rq.ReplyLength(),
+            rq.Card16("server_major"),
+            rq.Card16("server_minor"),
+            rq.Pad(20),
+        )
+
+    class GetMap(rq.ReplyRequest):  # type: ignore[misc]  # untyped rq base; see above
+        _request = rq.Struct(
+            rq.Card8("opcode"),
+            rq.Opcode(8),
+            rq.RequestLength(),
+            rq.Card16("device_spec"),
+            rq.Card16("full"),
+            rq.Card16("partial"),
+            rq.Card8("first_type"),
+            rq.Card8("n_types"),
+            rq.Card8("first_key_sym"),
+            rq.Card8("n_key_syms"),
+            rq.Card8("first_key_act"),
+            rq.Card8("n_key_acts"),
+            rq.Card8("first_key_behavior"),
+            rq.Card8("n_key_behaviors"),
+            rq.Card16("virtual_mods"),
+            rq.Card8("first_key_explicit"),
+            rq.Card8("n_key_explicit"),
+            rq.Card8("first_mod_map_key"),
+            rq.Card8("n_mod_map_keys"),
+            rq.Card8("first_vmod_map_key"),
+            rq.Card8("n_vmod_map_keys"),
+            rq.Pad(2),
+        )
+        _reply = rq.Struct(
+            rq.ReplyCode(),
+            rq.Card8("device_id"),
+            rq.Card16("sequence_number"),
+            rq.ReplyLength(),
+            rq.Pad(2),
+            rq.Card8("min_key_code"),
+            rq.Card8("max_key_code"),
+            rq.Card16("present"),
+            rq.Card8("first_type"),
+            rq.Card8("n_types"),
+            rq.Card8("total_types"),
+            rq.Card8("first_key_sym"),
+            rq.Card16("total_syms"),
+            rq.Card8("n_key_syms"),
+            rq.Card8("first_key_act"),
+            rq.Card16("total_acts"),
+            rq.Card8("n_key_acts"),
+            rq.Card8("first_key_behavior"),
+            rq.Card8("n_key_behaviors"),
+            rq.Card8("total_key_behaviors"),
+            rq.Card8("first_key_explicit"),
+            rq.Card8("n_key_explicit"),
+            rq.Card8("total_key_explicit"),
+            rq.Card8("first_mod_map_key"),
+            rq.Card8("n_mod_map_keys"),
+            rq.Card8("total_mod_map_keys"),
+            rq.Card8("first_vmod_map_key"),
+            rq.Card8("n_vmod_map_keys"),
+            rq.Card8("total_vmod_map_keys"),
+            rq.Pad(1),
+            rq.Card16("virtual_mods"),
+            rq.Binary("data"),
+        )
+
+    return UseExtension, GetMap
+
+
+def _parse_xkb_map_widths(
+    data: bytes, n_types: int, first_key_sym: int, n_key_syms: int
+) -> dict[tuple[int, int], int]:
+    """`{(keycode, group): levels}` out of an XkbGetMap reply's raw sections.
+
+    `data` is the bytes after the 40-byte reply header, for a request whose
+    `full` mask asked for exactly key types and key syms -- so the sections
+    arrive in mask-bit order: the types, then the sym maps. Per `XKBproto.h`:
+    a type is an 8-byte `xkbKeyTypeWireDesc` (its `numLevels` is the width
+    this whole exercise is for) followed by `nMapEntries` 8-byte map entries
+    and, when `preserve` is set, `nMapEntries` 4-byte mods descriptors; a sym
+    map is an 8-byte `xkbSymMapWireDesc` -- the four per-group key-type
+    indices, the group count in `groupInfo`'s low nibble -- followed by `nSyms`
+    4-byte keysyms, which are skipped: the widths are the point, the flattened
+    syms are already read through `get_keyboard_mapping`.
+
+    A key's group width is the `numLevels` of the type its `ktIndex[group]`
+    names. The byte layout and the cross-check against libxkbcommon are
+    pyguitest's, validated on Fedora 45 and GhostBSD 26.1 across `us`,
+    `us(intl)`, `us,de` and `us,ru`. Native byte order throughout: python-xlib
+    always connects in the client's own order, so the raw sections arrive in
+    it too.
+    """
+    offset = 0
+    type_levels = []
+    for _ in range(n_types):
+        (_mask, _real, _virtual, num_levels, n_map, preserve, _pad) = (
+            struct.unpack_from("=BBHBBBB", data, offset)
+        )
+        offset += 8 + n_map * 8 + (n_map * 4 if preserve else 0)
+        type_levels.append(num_levels)
+    widths = {}
+    for i in range(n_key_syms):
+        kt0, kt1, kt2, kt3, group_info, _width, n_syms = struct.unpack_from(
+            "=BBBBBBH", data, offset
+        )
+        offset += 8 + n_syms * 4
+        keycode = first_key_sym + i
+        for group, kt_index in enumerate((kt0, kt1, kt2, kt3)[: group_info & 0x0F]):
+            if kt_index < len(type_levels):
+                widths[(keycode, group)] = type_levels[kt_index]
+    return widths
+
+
+def _enable_xkb_extension(display: Any) -> tuple[int, type] | None:
+    """Mark `display` XKB-aware and return `(opcode, GetMap)`, or None.
+
+    `XkbUseExtension` has to be issued before any other XKB request, and it
+    marks the issuing connection XKB-aware -- which stops the core
+    MappingNotify arriving on it. That is why this runs on the **control**
+    connection and not the pump: the recorder reads its remaps from the
+    record stream, never from the control connection's own event queue (which
+    `_discard_events` throws away), so losing that connection's redundant
+    MappingNotify costs nothing -- while a *second* connection, queried
+    separately, could only ever read widths from a different instant than the
+    rows it has to be paired with. Reading both from this one connection, back
+    to back, is what keeps a key's row and its widths from the same map. (This
+    is where the record side departs from pyguitest's playback `_xkb_connection`,
+    which needs its own connection precisely *because* its primary must keep
+    receiving MappingNotify.)
+
+    None where there is no XKB request machinery, no XKEYBOARD, or the version
+    is declined -- the widths then stay unknown and the resolver keeps the
+    flattened map's own layout, exactly as before the width check existed.
+    """
+    built = _xkb_map_requests()
+    if built is None:
+        return None
+    use_extension, get_map = built
+    try:
+        info = display.query_extension("XKEYBOARD")
+        if info is None:
+            return None
+        opcode = info.major_opcode
+        accepted = use_extension(
+            display=display.display, opcode=opcode, wanted_major=1, wanted_minor=0
+        )
+        if not accepted.supported:
+            return None
+    except Exception:  # noqa: BLE001 - no XKB, no widths; the resolver degrades
+        return None
+    return opcode, get_map
+
+
+def _read_group_widths(
+    display: Any, opcode: int, get_map: type
+) -> dict[tuple[int, int], int] | None:
+    """`{(keycode, group): levels}` via `XkbGetMap` on an XKB-aware `display`.
+
+    The per-key group widths the flattened core map cannot carry -- see
+    `_parse_xkb_map_widths`, and `X11CaptureBackend._group_owns_index` for why
+    a width decides whether core index 4/5 is the active group's AltGr or a
+    later group's levels. Read from the same connection, and so the same map
+    instant, as the rows it will be paired with; the caller fetches the two
+    together. None on any failure, degrading to the width-blind layout.
+    """
+    try:
+        reply = get_map(
+            display=display.display,
+            opcode=opcode,
+            device_spec=_XKB_USE_CORE_KBD,
+            full=0x0003,  # XkbKeyTypesMask | XkbKeySymsMask
+            partial=0,
+            first_type=0,
+            n_types=0,
+            first_key_sym=0,
+            n_key_syms=0,
+            first_key_act=0,
+            n_key_acts=0,
+            first_key_behavior=0,
+            n_key_behaviors=0,
+            virtual_mods=0,
+            first_key_explicit=0,
+            n_key_explicit=0,
+            first_mod_map_key=0,
+            n_mod_map_keys=0,
+            first_vmod_map_key=0,
+            n_vmod_map_keys=0,
+        )
+    except Exception:  # noqa: BLE001 - any XKB failure degrades to the width-blind path
+        return None
+    return _parse_xkb_map_widths(
+        bytes(reply.data),
+        reply.n_types,
+        reply.first_key_sym,
+        reply.n_key_syms,
+    )
+
+
+def _level3_modifier_mask(display: Any, xlib: dict[str, Any]) -> int | None:
+    """The `event.state` bit that selects level 3 (AltGr) within a group, if any.
+
+    This is a *level* selector, not a group switch: it chooses AltGr/AltGr+Shift
+    within whatever group is active, leaving the group bits (13-14) alone. An
+    earlier version called it a group switch and read a second layout's indices
+    for it, which is the bug `_resolve_keysym` documents.
 
     Not assumed to be Mod5: `xmodmap` can bind Mode_switch/ISO_Level3_Shift to
     any of Mod1-Mod5, and a layout with no third level binds neither, in
-    which case group 2 is simply unreachable and this returns None -- the
-    caller then always reads group 1, unchanged from before this fix.
+    which case there is no AltGr to reach and this returns None -- the caller
+    then reads the base levels only, unchanged from before this existed.
     Requires `_keysym_names` to have already loaded the "xkb" keysym group:
     `ISO_Level3_Shift` lives there, not in the sets `XK` loads by default
     (see that function's own docstring).
@@ -942,7 +1364,7 @@ def _is_keypad(keysym: int) -> bool:
 def _numlock_mask(display: Any, xlib: dict[str, Any]) -> int | None:
     """The `event.state` bit bound to Num_Lock, if any.
 
-    Found the same way and for the same reason as `_group_switch_mask`:
+    Found the same way and for the same reason as `_level3_modifier_mask`:
     conventionally Mod2, but `xmodmap` can bind it anywhere, and a keyboard
     with no Num Lock at all binds it nowhere -- in which case this returns
     None and the keypad is read unshifted, which is what such a keyboard

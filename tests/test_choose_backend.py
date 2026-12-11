@@ -185,7 +185,7 @@ class TestAutoOnLinux:
                 "'input' group or a udev ACL"
             ),
         )
-        with pytest.raises(CaptureUnavailable, match="input.*group"):
+        with pytest.raises(CaptureUnavailable, match=r"input.*group"):
             choose_backend(_settings(backend="wayland"))
 
     def test_naming_wayland_says_pip_when_evdev_is_the_missing_piece(self, monkeypatch):
@@ -211,7 +211,7 @@ class TestAutoOnLinux:
         monkeypatch.setattr(
             "pyguitest_recorder.backends.wayland.available", lambda: True
         )
-        with pytest.raises(CaptureUnavailable, match="display.*cannot honour"):
+        with pytest.raises(CaptureUnavailable, match=r"display.*cannot honour"):
             choose_backend(_settings(backend="wayland", display=":1"))
 
     def test_wayland_carries_the_screen_tag_instead_of_refusing_it(self, monkeypatch):

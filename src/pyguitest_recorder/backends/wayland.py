@@ -128,7 +128,7 @@ def _evdev() -> ModuleType:
     # on a BSD box with no X server to fall back from.
     try:
         import evdev  # noqa: PLC0415
-    except Exception as exc:  # noqa: BLE001 - any import failure means no evdev
+    except Exception as exc:
         raise CaptureUnavailable(
             "python-evdev is not installed or not usable on this platform"
         ) from exc
@@ -862,7 +862,7 @@ class WaylandCaptureBackend:
         try:
             sel = selectors.DefaultSelector()
             self._reader_loop(sel)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - thread boundary, recorded
             self._failure = exc
             self.notes.append(
                 "capture stopped early: the reader failed with "

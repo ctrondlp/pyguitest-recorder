@@ -3,7 +3,7 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
-## [0.24.0] — 2026-12-07
+## [0.24.0] — 2026-12-10
 
 From a full cross-platform review of this generator and pyguitest, and a
 minor because what a generated script *contains* changes: a chord over a
@@ -71,6 +71,58 @@ not keep it.
   back. A keyboard with nothing bound to `Num_Lock` reads the keypad
   unshifted, as such a keyboard produces it.
 
+- **AltGr and secondary-layout characters were recorded as the plain key,
+  the accents and other-alphabet letters dropped.** Two selectors decide
+  which keysym a keycode produced, and this backend conflated them. The
+  *level* (plain / Shift / AltGr / Shift+AltGr) is chosen by modifiers; the
+  *group* (which layout, on a `us,ru,de` desktop) is switched by a group
+  toggle and rides in the event's own `state` bits 13-14. The code read the
+  AltGr modifier, called it a "group 2" switch, and looked up core keymap
+  index 2/3 for it — which is a *second layout's* base pair, not AltGr's
+  levels, which live at 4/5. So on `us(intl)` an AltGr+q recorded as plain
+  `q`, its `ä` lost; and because the group bits were never read at all, a
+  Cyrillic **й** typed with the Russian layout active also recorded as `q`.
+  The group now comes from the state bits and the level from the modifiers,
+  mapped to core indices by the same `XkbGetCoreMap` flattening pyguitest
+  0.35.0 reads from the other side — group 1's base at 0/1, its AltGr at 4/5
+  where group 1 is four levels wide (see the width entry below), group 2's
+  base at 2/3, the two backends agreeing position for position. A secondary
+  layout's AltGr and a third-or-later group sit at offsets the flattened row
+  does not carry, so those fall back to the group's base: a recorder cannot
+  refuse a past keystroke the way pyguitest refuses to synthesize one, so it
+  records the wrong *level* of the right key, and that remaining limit is the
+  record-side of the one 0.35.0 documents for playback. **Measured end to end
+  on GhostBSD 26.1 / Xorg with the application as oracle: before, an injected
+  AltGr+q generated `gui.type_text("q")`; after, `gui.type_text("ä")`, and a
+  Russian-group press records its Cyrillic letter rather than `q`.**
+
+- **Core index 4/5 was read as group 1's AltGr even when group 1 was not
+  four levels wide, recording a *different* group's legend.** The entry
+  above places group 1's AltGr at 4/5 — but `XkbGetCoreMap` only fills those
+  slots with group 1's own levels when group 1 is four wide; where it is
+  narrower, 4/5 carry a *later* group's levels, and an AltGr press group 1
+  cannot reach produced its base level. So on `us,de` with `us` (two levels)
+  active, an AltGr+q — which `us` has no third level for — was recorded as
+  German's `@` (core index 4), a confident wrong character from the other
+  layout, not the `q` the server actually produced. The per-key group width
+  now settles it: read from the server's own XKB map (`XkbGetMap`, the
+  record-side of pyguitest 0.35.0's server-width read, needing no
+  libxkbcommon), it falls a 4/5 the active group is too narrow for back to
+  the base. The widths are read over the **control connection** — the same
+  one the key rows load from, in the same breath — so a key's row and its
+  widths always come from one map, rather than a separately-timed query that
+  could pair a row with another mapping's widths. The control connection is
+  marked XKB-aware for this, which is safe where it would not be on the pump:
+  that connection's own `MappingNotify` is redundant (the record stream
+  carries it) and already discarded. A mid-recording layout switch re-reads
+  rows and widths together; a read that fails, or a server with no fetchable
+  XKB map, drops to the width-blind flattened layout, exactly as before.
+  **Live A/B on GhostBSD 26.1 / Xorg: on `us,de` with `us` active, AltGr+q
+  read `@` without the width and `q` with it (server widths 2 and 4 for the
+  two groups); on `us(intl)`, genuinely four wide, it still read `ä` — the
+  common accented case does not regress. A start → stop → restart cycle with
+  the XKB-aware control connection records and restarts cleanly.**
+
 - **A recording kept capturing after Ctrl-C, on Wayland.** The tail
   collection that salvages what arrived before an interrupt drained the
   queue until it was empty, where every other backend bounds the drain at
@@ -123,10 +175,13 @@ not keep it.
   that may be substituted are `PORTABLE_BASE_KEYS`, and `test_keysyms.py`
   is what holds each of them to all five backends. On the
   Wayland path the same rule gives German AltGr+q the base `q`, where it
-  used to generate the refused `at`. Not on X11: the third level is reached
-  there by switching keyboard *group*, so the base index in the group the
-  key was pressed in is the AltGr keysym itself, and an AltGr chord recorded
-  on X11 is unchanged. With pyguitest 0.35.0's portal fix beside this one,
+  used to generate the refused `at`. The X11 path now reads AltGr as the
+  level 3 it is (see the AltGr fix below, which landed in the same round),
+  so its base for that press is the AltGr keysym itself (`at`) — a character
+  offered and refused by the scancode backends, no better and no worse than
+  the `asciitilde` it sits beside, which is the limit `_base_spelling`
+  states rather than the group-versus-level confusion an earlier draft of
+  this line repeated. With pyguitest 0.35.0's portal fix beside this one,
   all four of the backends that refused `plus` accept the `equal` that
   replaces it.
 
@@ -316,6 +371,55 @@ not keep it.
   normalizer calls for every named key when it is there — the same optional
   seam `resolve_keyboard` and `resolve_hover` use, so a resolver without it
   behaves exactly as before.
+
+- **The failure mode this package keeps shipping is now gated rather than
+  commented.** Nearly every blind `except` in the capture backends already
+  carried a `# noqa: BLE001` naming its reason — a thread boundary that has
+  to record a failure rather than die with it, an accessible object that can
+  go stale mid-read — but the rule was never enabled, so each of those
+  directives was inert and a *new* swallowed exception sailed through beside
+  them, in a package whose whole design is probe-and-degrade. `BLE001` is on;
+  the directives now mean what they say; and `RUF100` keeps them honest, so a
+  directive that stops applying is a lint failure instead of a comment
+  claiming a decision nobody is making any more. Enabling `S102` alongside it
+  immediately found the thing the gate exists for: a second `exec` of
+  generated source, in `tests/test_replay.py`, with no directive and no
+  reason given. Rules this tree declines are declined in `pyproject.toml`
+  with the argument written out (`RUF022` would alphabetize `__all__` lists
+  that are ordered to carry information; `RUF005`'s rationale is a hot loop
+  this generator does not have), and the `# noqa` codes for rules
+  deliberately left off are listed in `lint.external` so `RUF100` cannot
+  delete the reasoning with them.
+
+- **Three gates the repository did not have: the shell, the workflow, and a
+  coverage floor.** `scripts/pre-commit-test.sh` and CI's `lint` job now run
+  shellcheck over `scripts/*.sh` and actionlint over the workflow, which is
+  where a workflow's shell actually lives — it found the `build` job's tag
+  check reading the sdist's filename through `ls | sed`, a line `bash -n`
+  accepts without complaint; it now uses the same glob-and-expansion form the
+  gate script already used for that check. The suite runs under `coverage` in
+  the `tests (evdev)` job, with a floor in `[tool.coverage.report]` set as a
+  ratchet below today's measurement rather than at it, so it catches a module
+  arriving untested instead of turning every refactor red. That job and not
+  another because the evdev reader is only executed where the `wayland` extra
+  is installed. `pytest` also runs with `error::DeprecationWarning`, which
+  this tree passes with no ignores at all on both of the Python versions to
+  hand — the only state a gate like that is worth starting in, since one
+  added over an existing backlog becomes a list of ignores nobody revisits.
+  shellcheck, actionlint and coverage report SKIP rather than failing where
+  the tool is absent, and the first two stay out of the `dev` extra that the
+  Windows, macOS and FreeBSD jobs install.
+
+- **The actions the publish job runs are watched rather than pinned.** A
+  `.github/dependabot.yml` scoped to `github-actions` makes a new major of an
+  action a reviewed pull request instead of a silent jump under a moving tag,
+  which is the posture that goes with version-tag refs rather than hash pins.
+  Its limits are written into the file so it is not read as more than it is:
+  a bare major ref already follows its own patch releases, so this fires on
+  majors, and a *branch* ref cannot be watched at all — which is to say the
+  most privileged action in the workflow,
+  `pypa/gh-action-pypi-publish@release/v1`, is the one entry no version
+  watcher can report on.
 
 ## [0.23.4] — 2026-12-04
 

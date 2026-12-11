@@ -34,14 +34,14 @@ if sys.platform != "win32":
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import pyguitest  # noqa: E402
-from pyguitest import Role  # noqa: E402
+import pyguitest
+from pyguitest import Role
 
-from pyguitest_recorder.backends.win32 import unavailable_reason  # noqa: E402
-from pyguitest_recorder.config import Settings  # noqa: E402
-from pyguitest_recorder.generator import GeneratorOptions, generate  # noqa: E402
-from pyguitest_recorder.model import Recording  # noqa: E402
-from pyguitest_recorder.recorder import Recorder  # noqa: E402
+from pyguitest_recorder.backends.win32 import unavailable_reason
+from pyguitest_recorder.config import Settings
+from pyguitest_recorder.generator import GeneratorOptions, generate
+from pyguitest_recorder.model import Recording
+from pyguitest_recorder.recorder import Recorder
 
 _spec = importlib.util.spec_from_file_location(
     "win32_live_capture_check",

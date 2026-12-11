@@ -3,6 +3,12 @@ __pycache__/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
+# Written into the repository root by the gate's coverage check and by CI's
+# `tests (evdev)` job. `.coverage.*` is the per-process form `--parallel` and
+# `coverage combine` use, should either ever be wanted here.
+.coverage
+.coverage.*
+htmlcov/
 *.egg-info/
 build/
 dist/

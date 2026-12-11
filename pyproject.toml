@@ -368,7 +368,17 @@ atspi = ["pyguitest[atspi]"]
 # group or a udev ACL on the device nodes at runtime, the same access
 # pyguitest's uinput replay needs; the dependency only provides the reader.
 wayland = ["evdev>=1.6.0"]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11"]
+# `coverage[toml]` is here rather than only in CI because the floor in
+# `[tool.coverage.report]` is part of the gate `scripts/pre-commit-test.sh`
+# runs, and a floor nobody can reproduce locally is a floor that gets raised
+# blind. The `[toml]` extra is what lets it read that config on 3.10.
+#
+# shellcheck and actionlint are deliberately *not* here, though the lint job
+# runs both: this extra is installed on the Windows, macOS and FreeBSD jobs
+# too, and a wheel missing for one of those platforms would break the suite
+# everywhere to gate two files that only Linux CI reads. They are pinned in
+# the `lint` job instead, the way ruff and mypy are.
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "coverage[toml]>=7.2"]
 
 [project.urls]
 homepage = "https://github.com/ctrondlp/pyguitest-recorder"
@@ -411,13 +421,63 @@ select = [
     "RET",      # return consistency
     "ARG",      # unused arguments
     "C901",     # cyclomatic complexity
+    # The failure mode this package has actually shipped: an exception
+    # swallowed into "the platform cannot do that". Every capture backend is
+    # probe-and-degrade, so a blind `except` is sometimes exactly right --
+    # at a thread boundary that must record the failure rather than die, or
+    # around an accessible object that can go stale mid-read. What was
+    # missing was the *decision*: most such catches already carried a
+    # `# noqa: BLE001 - <reason>`, and a new one sailed through ungated
+    # beside them. Now it has to be argued for in the same breath.
+    "BLE",      # blind except
+    # One site, `exec(compile(...))` over generated source in
+    # tests/test_generator.py, and it already carried the directive. Enabling
+    # the rule is what makes that directive mean something: a second `exec`
+    # in a package whose whole output is Python source is worth a sentence.
+    "S102",     # exec
+    "RUF",      # ruff-specific, including RUF100 below
 ]
 ignore = [
     "D203",    # incompatible with D211; keep no blank line before class docstring
     "D213",    # incompatible with D212; keep the summary on the first line
     "D401",    # properties read better as noun phrases than imperatives
     "D105",    # __enter__/__exit__ and friends document themselves
+    # Both of these are `RUF` rules this tree declines on the merits, named
+    # here rather than left to per-site directives, because the judgment is
+    # about the whole tree and not about ten particular lines.
+    #
+    # RUF022 wants `__all__` sorted. Every `__all__` here is ordered to carry
+    # information instead: `analyzer/__init__.py` groups exports by the
+    # module above that provides them, in the same order as the imports, and
+    # `model/events.py` runs in event-taxonomy order (Origin, the refs, the
+    # Target, then Event and its subclasses). Alphabetical order would be
+    # strictly less informative than what is there.
+    "RUF022",
+    # RUF005 prefers `[*a, x, *b]` over `a + [x] + b`. Its rationale is the
+    # intermediate list, which matters in a loop and not in a generator that
+    # emits each line once; `_require_lines(...) + [""] + body` says "these
+    # three, in this order" more plainly than the unpacked spelling.
+    "RUF005",
 ]
+# Rule codes whose `# noqa` directives RUF100 must leave alone, because the
+# rule is deliberately not enabled and the directive is still the honest
+# record of a decision. Without this, RUF100 deletes the comment and the
+# reason goes with it.
+#
+#   PLC0415  Every `import pyguitest` in this package is function-local on
+#            purpose -- a recorder slow to start is a recorder that misses
+#            input (see AGENTS.md). Enabling it would mean a finding on
+#            nearly every one of them, and a new directive on each, to say
+#            what the architecture already says; the directives that do
+#            exist mark the imports whose lateness is load-bearing rather
+#            than incidental.
+#   N801     Two test doubles spelled the way the libraries they stand in
+#   N802     for spell themselves -- `evdev.InputDevice`, python-xlib's
+#            `info` attribute. pep8-naming is not enabled -- almost every
+#            site is this same mirroring, in test_win32.py and
+#            test_macos.py -- so these two directives would otherwise read
+#            as dead.
+external = ["PLC0415", "N801", "N802"]
 
 [tool.ruff.lint.mccabe]
 # A ceiling on what gets added, not a claim the tree is already under it.
@@ -443,6 +503,12 @@ convention = "pep257"
     "ARG001", "ARG002", "ARG003", "ARG005",
     "B018",
     "D100", "D101", "D102", "D103", "D104", "D107",
+    # `[e for e in events if isinstance(e, TextInput)][0]` is the house
+    # idiom for "the one event of this kind that the normalizer produced",
+    # and the rule's objection -- allocating the whole list to take its
+    # first element -- is about hot paths, not about a ten-element list in
+    # an assertion. Left enabled under src/, where it would mean something.
+    "RUF015",
 ]
 
 [tool.mypy]
@@ -480,3 +546,43 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+# A deprecation this package is given is a removal it will be given later,
+# and the interpreter that removes it is the one a user already has. This
+# tree is clean under the gate today with no ignores at all, on both 3.13
+# and 3.14 -- so the gate starts honest, which is the only state
+# it is worth starting in: an `error` filter added over an existing backlog
+# becomes a list of ignores nobody revisits.
+#
+# When a dependency starts warning (pyguitest carries one such ignore today,
+# for PyGObject's use of asyncio APIs that 3.16 removes), the ignore to add
+# is module-scoped, dated, and carries the condition for taking it out --
+# `"default::DeprecationWarning:the.module"` -- never a bare
+# `ignore::DeprecationWarning`, which would hide this package's own.
+filterwarnings = ["error::DeprecationWarning"]
+
+# Statement coverage over src/, as the `tests (evdev)` CI job measures it --
+# that job and not one of the others because the evdev reader is one of the
+# larger modules here and a run without the `wayland` extra executes none of
+# it: the same suite counts `backends/wayland.py` as entirely uncovered
+# without that extra, and well covered with it.
+#
+# The floor is a ratchet with real headroom, not today's number: it exists
+# to catch a module arriving with no tests at all, and a floor set at the
+# current measurement turns every ordinary refactor into a red run. Raise it
+# when the gap has been comfortable for a while.
+[tool.coverage.run]
+source = ["src"]
+
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
+# `if TYPE_CHECKING:` bodies never execute at run time, so counting them as
+# missed measures nothing. One site today (`backends/wayland.py`); it is here
+# so the next one is not a silent dip.
+#
+# Deliberately *not* excluded: the `if sys.platform` guards. Excluding a
+# matched `if` takes its `else` with it, so a pattern meant to drop the
+# Windows half would have dropped the Linux half beside it -- and the
+# untested-on-Linux platform branches are exactly what the gap between
+# today's measurement and the floor is for.
+exclude_also = ["if TYPE_CHECKING:"]

@@ -30,18 +30,18 @@ import pytest
 # Linux-only -- so skip the module on *any* evdev failure, including the import
 # of `_evdev_keysyms`, which does its own module-scope `from evdev import`.
 try:
-    import evdev  # noqa: F401
+    import evdev
     from evdev import ecodes as e
 
     from pyguitest_recorder.backends._evdev_keysyms import keysym_and_text
 except Exception as exc:  # noqa: BLE001
     pytest.skip(f"evdev is not usable here: {exc}", allow_module_level=True)
 
-from pyguitest_recorder.analyzer import Normalizer  # noqa: E402
-from pyguitest_recorder.backends import wayland as wayland_module  # noqa: E402
-from pyguitest_recorder.backends._xkb import XkbTranslator  # noqa: E402
-from pyguitest_recorder.backends.base import CaptureBackend, RawEvent  # noqa: E402
-from pyguitest_recorder.backends.wayland import WaylandCaptureBackend  # noqa: E402
+from pyguitest_recorder.analyzer import Normalizer
+from pyguitest_recorder.backends import wayland as wayland_module
+from pyguitest_recorder.backends._xkb import XkbTranslator
+from pyguitest_recorder.backends.base import CaptureBackend, RawEvent
+from pyguitest_recorder.backends.wayland import WaylandCaptureBackend
 
 
 class _FakeEvent:
@@ -83,7 +83,7 @@ class TestKeyDecode:
     def test_release_has_no_text(self):
         b = WaylandCaptureBackend([])
         _feed(b, _FakeEvent(e.EV_KEY, e.KEY_H, 1), _FakeEvent(e.EV_KEY, e.KEY_H, 0))
-        press, release = _drain(b)
+        _press, release = _drain(b)
         assert release.kind == "key_release"
         assert release.keysym == "h"
         assert release.text == ""

@@ -1670,7 +1670,7 @@ class TestTheHookHealthHeartbeat:
         # The system's last input and this backend's last callback are the same
         # instant: a hook that is working trails by microseconds, so this is 0
         # whatever the sampling rate happens to be.
-        made, fake, kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
+        made, fake, _kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
         self._both_hooks_last_ran(made, 100.0)
         fake.last_input_at = 10_000.0  # input arrived just now, and was seen
         assert made._unseen_input_seconds() == pytest.approx(0.0, abs=0.01)
@@ -1679,7 +1679,7 @@ class TestTheHookHealthHeartbeat:
         # The hook stopped being called six seconds ago and input has gone on
         # arriving, so six seconds of it is missing -- which is the number the
         # note on the recording carries.
-        made, fake, kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
+        made, fake, _kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
         # now is 100.0, so the last callback of either hook was 6.5s ago
         self._both_hooks_last_ran(made, 93.5)
         fake.last_input_at = 9_500.0  # the system saw input 0.5s ago
@@ -1690,7 +1690,7 @@ class TestTheHookHealthHeartbeat:
         # the same and there is nothing to report. A recorder asked to sit and
         # wait is the ordinary case, and reporting a gap here would make the
         # note worthless.
-        made, fake, kernel, _clock = self._patched(monkeypatch, ticks=90_000.0)
+        made, fake, _kernel, _clock = self._patched(monkeypatch, ticks=90_000.0)
         # 60s ago, the same instant as the input below
         self._both_hooks_last_ran(made, 40.0)
         fake.last_input_at = 30_000.0
@@ -1700,7 +1700,7 @@ class TestTheHookHealthHeartbeat:
         # `GetTickCount` is 32-bit and wraps after 49.7 days of uptime. Both
         # sides wrap together, so a machine that has been up that long must not
         # be reported as having lost forty-nine days of input.
-        made, fake, kernel, _clock = self._patched(monkeypatch, ticks=200.0)
+        made, fake, _kernel, _clock = self._patched(monkeypatch, ticks=200.0)
         self._both_hooks_last_ran(made, 99.75)  # a quarter of a second ago
         fake.last_input_at = 2**32 - 50  # 50ms before that wrap
         assert made._unseen_input_seconds() == pytest.approx(0.0, abs=0.01)
@@ -1725,7 +1725,7 @@ class TestTheHookHealthHeartbeat:
         # What the reading can prove is input that *neither* hook saw, so the
         # more recent of the two stamps is the one the system's last input is
         # held against -- see `_unseen_input_seconds`.
-        made, fake, kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
+        made, fake, _kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
         made._last_key_event = 90.0  # 10s ago
         made._last_mouse_event = 96.0  # 4s ago, so this is the live one
         fake.last_input_at = 10_000.0  # input is arriving now
@@ -1743,14 +1743,14 @@ class TestTheHookHealthHeartbeat:
         real recording, which is the same noise trade this package refuses for
         injected pointer motion.
         """
-        made, fake, kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
+        made, fake, _kernel, _clock = self._patched(monkeypatch, ticks=10_000.0)
         made._last_key_event = 40.0  # a minute of mousing with nothing typed
         made._last_mouse_event = 100.0  # the mouse hook is firing now
         fake.last_input_at = 10_000.0
         assert made._unseen_input_seconds() == pytest.approx(0.0, abs=0.01)
 
     def test_a_refused_query_is_no_answer_rather_than_a_healthy_hook(self, monkeypatch):
-        made, fake, kernel, _clock = self._patched(monkeypatch)
+        made, fake, _kernel, _clock = self._patched(monkeypatch)
         fake.last_input_fails = True
         assert made._unseen_input_seconds() is None
 

@@ -105,8 +105,16 @@ jobs:
         run: |
           python -c 'import evdev.ecodes, importlib.metadata as m; print("evdev", m.version("evdev"), "KEY_A", evdev.ecodes.KEY_A)'
 
-      - name: Run the test suite
-        run: python -m pytest -q
+      # Under coverage, and this job rather than one of the others: the evdev
+      # reader is one of the larger modules here and a run without the
+      # `wayland` extra executes none of it, so the floor in
+      # `[tool.coverage.report]` is only meaningful where that extra is
+      # installed -- without it `backends/wayland.py` counts as entirely
+      # uncovered and the floor would be measuring the runner, not the tree.
+      - name: Run the test suite, and hold the coverage floor
+        run: |
+          python -m coverage run -m pytest -q
+          python -m coverage report
 
       # The suite's skip is silent by design, so the thing this job exists to
       # guarantee is asserted directly: these are the tests that ran nowhere
@@ -241,6 +249,20 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy
+
+      # The shell and the workflow get a syntax gate too, pinned for the same
+      # reason as ruff and mypy above. Both are installed here rather than in
+      # the `dev` extra, which the Windows, macOS and FreeBSD jobs also
+      # install: a wheel missing on one of those platforms would break the
+      # suite everywhere to gate two files only this job reads.
+      #
+      # Not a hypothetical: the tag check in the `build` job below used to
+      # read its filename through `ls | sed`, and `bash -n` passes that
+      # happily. actionlint runs shellcheck over every embedded `run:` block,
+      # which is where a workflow's shell actually lives.
+      - run: pip install 'shellcheck-py==0.11.0.1' 'actionlint-py==1.7.12.25'
+      - run: shellcheck scripts/*.sh
+      - run: actionlint
 
   lint-next:
     # The same checks against the newest ruff and mypy, allowed to fail. This
@@ -619,7 +641,13 @@ jobs:
         run: |
           set -eu
           tag="${GITHUB_REF_NAME#v}"
-          built=$(ls dist/*.tar.gz | sed -E 's|.*/pyguitest_recorder-(.+)\.tar\.gz|\1|')
+          # A glob and two parameter expansions rather than `ls | sed`: the
+          # same shape `scripts/pre-commit-test.sh` uses for this check, and
+          # it keeps shellcheck (via actionlint, over this very block) quiet
+          # about parsing `ls` output.
+          built="$(printf '%s' dist/pyguitest_recorder-*.tar.gz)"
+          built="${built#dist/pyguitest_recorder-}"
+          built="${built%.tar.gz}"
           echo "tag=$tag packaged=$built"
           if [ "$tag" != "$built" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match the packaged"

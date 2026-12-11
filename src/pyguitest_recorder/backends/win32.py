@@ -1233,7 +1233,7 @@ class Win32CaptureBackend:
         try:
             try:
                 self._install_and_pump(lib)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - thread boundary, recorded
                 # A *raise* from any of these calls -- a ctypes.ArgumentError,
                 # an OSError out of SetWindowsHookExW/GetMessageW/
                 # GetCurrentThreadId -- used to end this thread silently.
