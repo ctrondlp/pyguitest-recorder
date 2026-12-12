@@ -65,6 +65,72 @@ jobs:
       - name: Run the test suite
         run: python -m pytest -q
 
+  # The `tests` job above installs `.[x11,dev]` and never the `wayland` extra,
+  # so until this job existed `tests/test_wayland.py` skipped at module level
+  # in every run of this workflow -- the evdev capture backend's whole parse
+  # path, its bounded `drain`, its xkb decoding and its coordinate conversion,
+  # reported as one line of "1 skipped" under a green check. The evdev half of
+  # `tests/test_keysyms.py` went with it, including
+  # `test_the_evdev_table_emits_exactly_these_names`, which is the only thing
+  # keeping that file's literal name list honest against the real table, and
+  # `test_every_name_resolves_to_an_evdev_key_code`, which is the cross-repo
+  # contract against pyguitest's uinput resolver.
+  #
+  # A job of its own rather than another leg of the matrix above: evdev builds
+  # a C extension against kernel headers, so it belongs on Linux alone, and
+  # one Python is enough -- what is being covered here is a dependency's
+  # presence, not an interpreter axis. The live-input tests in that file stay
+  # skipped: they create real uinput devices, which `PGT_LIVE_INPUT_TESTS`
+  # gates and a shared runner is no place for.
+  tests-evdev:
+    name: tests (evdev, the Wayland capture backend)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install, with the wayland extra this time
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[x11,wayland,dev]'
+
+      # Fails the job rather than skipping it, for the reason the suite's own
+      # skip is not good enough: a build failure in evdev would otherwise put
+      # this job's whole point back where it started, green and empty.
+      - name: Check evdev actually imports
+        run: |
+          python -c 'import evdev.ecodes, importlib.metadata as m; print("evdev", m.version("evdev"), "KEY_A", evdev.ecodes.KEY_A)'
+
+      # Under coverage, and this job rather than one of the others: the evdev
+      # reader is one of the larger modules here and a run without the
+      # `wayland` extra executes none of it, so the floor in
+      # `[tool.coverage.report]` is only meaningful where that extra is
+      # installed -- without it `backends/wayland.py` counts as entirely
+      # uncovered and the floor would be measuring the runner, not the tree.
+      - name: Run the test suite, and hold the coverage floor
+        run: |
+          python -m coverage run -m pytest -q
+          python -m coverage report
+
+      # The suite's skip is silent by design, so the thing this job exists to
+      # guarantee is asserted directly: these are the tests that ran nowhere
+      # before it, and a future refactor that quietly skips them again should
+      # turn this job red rather than leave it passing.
+      - name: Check the evdev-dependent tests actually ran
+        run: |
+          python -m pytest tests/test_wayland.py tests/test_keysyms.py \
+            -q -rs --no-header > evdev-tests.log 2>&1 || true
+          cat evdev-tests.log
+          if grep -q "evdev is not usable here\|evdev is not installed" evdev-tests.log; then
+            echo "::error::evdev-dependent tests skipped despite the wayland extra"
+            exit 1
+          fi
+          python -m pytest tests/test_keysyms.py::TestEvdevTable -q
+
   # Every other job installs whatever pyguitest PyPI resolves today, so all
   # of them together test exactly one point of the compatibility range this
   # package claims: its newest edge. The floor in pyproject.toml -- the
@@ -183,6 +249,20 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy
+
+      # The shell and the workflow get a syntax gate too, pinned for the same
+      # reason as ruff and mypy above. Both are installed here rather than in
+      # the `dev` extra, which the Windows, macOS and FreeBSD jobs also
+      # install: a wheel missing on one of those platforms would break the
+      # suite everywhere to gate two files only this job reads.
+      #
+      # Not a hypothetical: the tag check in the `build` job below used to
+      # read its filename through `ls | sed`, and `bash -n` passes that
+      # happily. actionlint runs shellcheck over every embedded `run:` block,
+      # which is where a workflow's shell actually lives.
+      - run: pip install 'shellcheck-py==0.11.0.1' 'actionlint-py==1.7.12.25'
+      - run: shellcheck scripts/*.sh
+      - run: actionlint
 
   lint-next:
     # The same checks against the newest ruff and mypy, allowed to fail. This
@@ -561,7 +641,13 @@ jobs:
         run: |
           set -eu
           tag="${GITHUB_REF_NAME#v}"
-          built=$(ls dist/*.tar.gz | sed -E 's|.*/pyguitest_recorder-(.+)\.tar\.gz|\1|')
+          # A glob and two parameter expansions rather than `ls | sed`: the
+          # same shape `scripts/pre-commit-test.sh` uses for this check, and
+          # it keeps shellcheck (via actionlint, over this very block) quiet
+          # about parsing `ls` output.
+          built="$(printf '%s' dist/pyguitest_recorder-*.tar.gz)"
+          built="${built#dist/pyguitest_recorder-}"
+          built="${built%.tar.gz}"
           echo "tag=$tag packaged=$built"
           if [ "$tag" != "$built" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match the packaged"
@@ -576,7 +662,7 @@ jobs:
 
       # Handed to the publish job below rather than rebuilt there, so what
       # reaches PyPI is byte-for-byte what twine just checked.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -597,7 +683,12 @@ jobs:
     # re-uploaded, so a release whose declared floor demonstrably fails must
     # not ship. pyguitest-main is deliberately absent -- its red can be
     # upstream churn that no release here should have to wait out.
-    needs: [tests, lint, live, build, pyguitest-floor]
+    #
+    # tests-evdev gates too, and for the first reason rather than the second:
+    # it covers this repository's own Wayland capture backend, so its red is a
+    # defect here. Before it existed those tests ran in no job at all, which
+    # means every release so far shipped them unexecuted.
+    needs: [tests, tests-evdev, lint, live, build, pyguitest-floor]
     runs-on: ubuntu-latest
     # Must match the environment named in the PyPI publisher config. A
     # required reviewer on it makes each publish a deliberate approval
@@ -608,7 +699,13 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      # v8 fails the job on a hash mismatch rather than carrying on, which
+      # is the behavior a publish path wants: the point of handing the
+      # artifact over instead of rebuilding it is that what reaches PyPI is
+      # what twine checked, and a silently corrupted download would defeat
+      # exactly that. Downloads by `name` are unaffected by v5's path
+      # change, which was about `artifact-ids`.
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/

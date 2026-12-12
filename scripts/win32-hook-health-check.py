@@ -194,7 +194,7 @@ def check(*, do_inject: bool, timeout: float) -> int:
     try:
         origin = tuple(gui.pointer_position())[:2]
         width = int(gui.screens()[0].width)
-    except Exception as exc:  # noqa: BLE001 - reported as "cannot run" below
+    except Exception as exc:
         gui.close()
         raise Failure(f"this backend cannot read the pointer here: {exc}") from exc
     say(f"pointer starts at {origin}, screen {width} wide")

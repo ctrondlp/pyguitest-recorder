@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from typing import Any
+from typing import Any, ClassVar
 from unittest import mock
 
 import pytest
@@ -426,7 +426,9 @@ class NotingBackend(_SilentBackend):
     own.
     """
 
-    notes = ["the kernel dropped input events while recording (SYN_DROPPED)"]
+    notes: ClassVar[list[str]] = [
+        "the kernel dropped input events while recording (SYN_DROPPED)"
+    ]
 
 
 def test_what_a_backend_admits_to_reaches_the_recording() -> None:
@@ -437,6 +439,35 @@ def test_what_a_backend_admits_to_reaches_the_recording() -> None:
     # capture even started.
     recording = _run(NotingBackend())
     assert [n for n in recording.environment.notes if "SYN_DROPPED" in n]
+
+
+def test_the_injected_keys_note_reaches_the_recording_by_name() -> None:
+    # `_injected_note` has its own tests for what the line may and may not
+    # say; this is the other half, and the half those cannot see: that a run
+    # which saw injected presses actually attaches it. A note nobody appends
+    # is as absent as one that was never written, and the keep-awake case is
+    # the one a reader is meant to recognise instantly.
+    recording = _run(_SilentBackend(_key_injected("key_press", 1.0, "F15")))
+    notes = [n for n in recording.environment.notes if "injected" in n]
+    assert notes, recording.environment.notes
+    assert "F15" in " ".join(notes)
+
+
+def test_an_injected_run_that_typed_text_is_noted_without_naming_it() -> None:
+    # The same attachment on the path that matters most: an auto-typed
+    # password is marked injected too, and the note still has to arrive --
+    # saying that a macro tool was typing while naming none of what it typed.
+    recording = _run(
+        _SilentBackend(
+            RawEvent(
+                kind="key_press", timestamp=1.0, keysym="s", injected=True, text="s"
+            )
+        )
+    )
+    notes = [n for n in recording.environment.notes if "injected" in n]
+    assert notes, recording.environment.notes
+    assert "names and number withheld" in " ".join(notes)
+    assert not any(character.isdigit() for character in " ".join(notes))
 
 
 class LateNotingBackend(_SilentBackend):
@@ -1280,10 +1311,10 @@ class TestInjectedInputIsReported:
     case: a keep-awake script sending `{F15}` once a minute.
     """
 
-    def _note_for(self, keysyms):
+    def _note_for(self, keysyms, withheld=0):
         from pyguitest_recorder.recorder import _injected_note
 
-        return _injected_note(keysyms)
+        return _injected_note(keysyms, withheld)
 
     def test_the_note_names_the_key_and_the_count(self):
         note = self._note_for(["F15", "F15", "F15"])
@@ -1297,6 +1328,105 @@ class TestInjectedInputIsReported:
     def test_many_distinct_keys_are_truncated(self):
         note = self._note_for(["F13", "F14", "F15", "F16", "F17", "F18", "F19"])
         assert "..." in note
+
+    def test_text_producing_keysyms_are_neither_named_nor_counted(self):
+        """The auto-typed password, which is what this rule exists for.
+
+        Naming the keysyms printed the secret a character at a time, and that
+        was fixed first -- but *counting* them published its length, which for
+        a password is a leak of its own: it narrows a guess, it is exactly the
+        fact a redacted field is supposed to withhold, and the note travels
+        with the script. So a withheld press is reported as having happened
+        and in no other way. The reader still learns that a macro tool was
+        typing, which is the whole of what the note is for.
+        """
+        secret = ["Q", "Z", "%", "~", "@", "Q", "1", "!"]
+        note = self._note_for(secret)
+        for character in set(secret):
+            assert character not in note
+        # Not the exact figure, and not by any spelling of it.
+        assert str(len(secret)) not in note
+        assert "8" not in note
+        assert "names and number withheld" in note
+        assert "injected" in note
+
+    def test_no_number_at_all_appears_where_every_press_was_withheld(self):
+        # Belt and braces on the rule above, across lengths: whatever the
+        # length of the injected run, the note must carry no digit that could
+        # be read as one. A note with no number in it cannot leak a length.
+        for length in (1, 2, 5, 9, 10, 17, 128):
+            note = self._note_for(["a"] * length)
+            assert not any(character.isdigit() for character in note), (
+                f"a run of {length} injected characters put a digit in the note"
+            )
+
+    def test_unicode_auto_type_keysyms_are_text_despite_their_length(self):
+        # `KEYEVENTF_UNICODE` arrives as VK_PACKET, whose keysym is the
+        # character itself spelled `U+XXXX` -- multi-character, but each one
+        # IS a character of the injected text, so neither the names nor how
+        # many there were may be said.
+        note = self._note_for(["U+0068", "U+0075", "U+006E"])
+        assert "U+" not in note
+        assert "3" not in note
+        assert "names and number withheld" in note
+
+    def test_a_key_that_cannot_be_text_is_named_beside_withheld_ones(self):
+        # The keep-awake reading survives the redaction: F15 cannot be a
+        # character of anything, so it is still said by name.
+        note = self._note_for(["F15", "Q"])
+        assert "F15" in note
+        assert "Q" not in note
+
+    def test_the_note_does_not_claim_the_keystrokes_are_in_the_script(self):
+        # A sensitive field's injected text is withheld from the script by
+        # redaction, so a note asserting "they are in the script" would be
+        # false exactly when it matters most.
+        note = self._note_for(["Q"])
+        assert "they are in the script" not in note
+
+    def test_withheld_keys_are_reported_without_a_number_beside_named_ones(self):
+        """The mixed case: an exact count for what can be named, none for the rest.
+
+        A keep-awake tool and a password manager can both be running, and the
+        two halves of the note are owed different things. `F15` can be named
+        and counted -- the number is the useful part of "something pressed this
+        twice a minute" -- while the withheld half gets no figure, because the
+        figure is the password's length. The headline count is therefore the
+        count of *named* presses, not the total.
+        """
+        note = self._note_for(["F15", "F15"], withheld=9)
+        assert "2 named keystroke" in note
+        assert "F15" in note
+        # Neither the withheld count nor a total that would reveal it.
+        assert "9" not in note
+        assert "11" not in note
+        assert "further keystrokes" in note
+
+    def test_a_press_that_produced_text_is_never_collected_by_name(self):
+        # The hole a key-name shape test cannot close: X11 names punctuation
+        # with multi-character keysyms -- `comma`, `period`, `minus`, `space`
+        # -- which look like key names and ARE characters of the text. The
+        # backend already says which presses produced text, so that is what
+        # decides, and the shape test is only the backstop for a backend that
+        # does not fill it in.
+        from pyguitest_recorder.backends.base import RawEvent
+        from pyguitest_recorder.config import Settings
+        from pyguitest_recorder.recorder import Recorder
+
+        made = Recorder(Settings())
+        for raw in (
+            RawEvent(
+                kind="key_press",
+                timestamp=1.0,
+                keysym="comma",
+                text=",",
+                injected=True,
+            ),
+            RawEvent(kind="key_press", timestamp=2.0, keysym="F15", injected=True),
+        ):
+            made._note_injected(raw)
+        assert made._injected_keys == ["F15"]
+        assert made._injected_text_keys == 1
 
     def test_only_injected_key_presses_are_counted(self):
         # An injected pointer move is what a screen-sharing or remote-control

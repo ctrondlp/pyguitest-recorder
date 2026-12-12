@@ -8,8 +8,11 @@ with real `Xlib.protocol.event` structures and stand-in connections, which is
 the difference between this file being written and being known to work.
 """
 
+import contextlib
+import struct
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,10 +27,10 @@ from pyguitest_recorder.backends.base import (  # noqa: E402
 )
 from pyguitest_recorder.backends.x11 import (  # noqa: E402
     X11CaptureBackend,
-    _group_switch_mask,
     _is_case_pair,
     _Keymap,
     _keysym_names,
+    _level3_modifier_mask,
     _printable,
 )
 from pyguitest_recorder.stopkey import StopKey  # noqa: E402
@@ -173,14 +176,26 @@ def motion(x=7, y=8):
     )
 
 
-def backend(keymap=None, screen=0, group_mask=None, stop_key=None):
+def backend(keymap=None, screen=0, level3_mask=None, stop_key=None, numlock_mask=None):
     made = X11CaptureBackend(screen=screen, stop_key=stop_key)
     made._control = FakeConnection(keymap)
     made._pump = FakeConnection(keymap)
     made._keymap = _keymap_of(keymap)
     made._keysyms = _keysym_names({"XK": __import__("Xlib.XK", fromlist=["XK"])})
-    made._group_mask = group_mask
+    made._level3_mask = level3_mask
+    made._numlock_mask = numlock_mask
+    # `_level_counts` left None: the width-blind layout, as in production
+    # against a server with no fetchable XKB map. The width-exercising tests
+    # set it themselves; `_group_owns_index` reads it directly.
     return made
+
+
+# The core keymap index XKB's flattening puts the active group's active level
+# at (`XkbGetCoreMap`), measured live on GhostBSD 26.1 / Xorg -- see
+# `X11CaptureBackend._level_pair`. Group 1 is 0/1 and 4/5, group 2 base is
+# 2/3, and the group rides in state bits 13-14.
+_GROUP_STATE = {0: 0x0000, 1: 0x2000, 2: 0x4000}
+_LEVEL3_BIT = 1 << 7  # a real ISO_Level3_Shift modifier bit (mod7), as measured
 
 
 def _keymap_of(keymap):
@@ -356,6 +371,70 @@ def test_a_restart_does_not_inherit_the_previous_run_held_keys(monkeypatch):
     assert made._down == set()
 
 
+def test_a_restart_delivers_the_new_runs_events_instead_of_ending_at_once(monkeypatch):
+    """A second run on the same backend is a recording, not an empty stream.
+
+    `start()`'s docstring has always promised the instance is startable
+    again, and three pieces of per-run state said otherwise: `_finished`,
+    set when the stop chord completed, made the restarted pump drop
+    everything it parsed; and the end-of-stream markers `stop()` and
+    `_run`'s finally had put on the reused queue made `events()` return
+    before reaching anything the new run captured. The recorder's win32
+    backend fixed exactly this class (its `start()` takes a fresh queue and
+    resets the rest), and there is nothing different about this one.
+    """
+    from Xlib import XK
+
+    gates = []
+
+    class Fake(FakeConnection):
+        """A connection whose record context can be enabled once per run."""
+
+        def __init__(self):
+            super().__init__(keymap={(9, 0): XK.XK_Escape})
+
+        def query_extension(self, name):
+            return True
+
+        def record_create_context(self, *args):
+            # One gate per run, created before that run's pump starts, so a
+            # stop() in the first run cannot let the second run's pump
+            # straight back out again.
+            gates.append(threading.Event())
+            return object()
+
+        def record_enable_context(self, context, callback):
+            gates[-1].wait(timeout=5)
+
+        def record_free_context(self, context):
+            pass
+
+        def record_disable_context(self, context):
+            for gate in gates:
+                gate.set()
+
+    monkeypatch.setattr(x11_module, "_connect", lambda xlib, name: Fake())
+    made = X11CaptureBackend(stop_key=StopKey())
+
+    made.start()
+    made._handle(FakeReply(key(9), key(9, kind=xevent.KeyRelease), key(9)))
+    assert made.stop_pressed_at is not None
+    assert [e.kind for e in made.events()] == [
+        "key_press",
+        "key_release",
+        "key_press",
+    ]
+    made.stop()
+
+    made.start()
+    assert made.stop_pressed_at is None, (
+        "the previous run's stop press is not this one's"
+    )
+    made._handle(FakeReply(key(9)))
+    made.stop()
+    assert [e.kind for e in made.events()] == ["key_press"]
+
+
 def test_two_different_keys_held_at_once_are_both_reported():
     """The held set is per keycode, not a single flag."""
     from Xlib import XK
@@ -376,6 +455,149 @@ def test_the_shift_state_picks_the_shifted_keysym():
     assert (got.keysym, got.text) == ("A", "A")
 
 
+def test_a_shifted_character_also_records_the_base_keysym():
+    """The keysym that was typed, and the one a chord over it has to name.
+
+    `plus` is right for text and unreplayable as a key name: `uinput`,
+    `win32`, `macquartz` and the portal transport all refuse a
+    shifted-character keysym, so the base spelling travels beside it for
+    the chord path to use. See
+    `analyzer/normalize.py`'s `_on_key_press`.
+    """
+    from Xlib import XK
+
+    made = backend(keymap={(21, 0): XK.XK_equal, (21, 1): XK.XK_plus})
+    made._handle(FakeReply(key(21, state=x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert (got.keysym, got.text) == ("plus", "+")
+    assert got.base_keysym == "equal"
+
+
+def test_a_key_that_is_its_own_base_records_no_second_spelling():
+    # None rather than a copy of `keysym`: the field says "the chord wants a
+    # different name than the text did", and for most keys it does not.
+    from Xlib import XK
+
+    made = backend(keymap={(38, 0): XK.XK_a, (38, 1): XK.XK_A})
+    made._handle(FakeReply(key(38)))
+    assert drain(made)[0].base_keysym is None
+
+
+def test_the_keypad_is_not_renamed_to_its_level_zero_legend():
+    """Shift moves the keypad's level, and its unshifted member is another key.
+
+    The guard, and the measurement that makes it one. A keypad keycode carries
+    `[KP_Home, KP_7]`, so Shift+KP_7 resolves to `KP_7` -- correct -- while the
+    unshifted member of that pair is `KP_Home`: the key's *other legend*, not an
+    unshifted spelling of this one. Offered as a base it renamed a recorded
+    Ctrl+KP_7 to a key neither pyguitest's uinput backend nor its win32 one has
+    a name for at all (there is no `KEY_KP_HOME`, and no virtual key either),
+    turning a chord that replayed everywhere into one that replays on X11 alone.
+    `KP_Home` names no character, which is exactly what the guard tests -- the
+    same rule `_xkb._base_spelling` applies on the other capture path.
+    """
+    from Xlib import XK
+
+    made = backend(keymap={(79, 0): XK.XK_KP_Home, (79, 1): XK.XK_KP_7})
+    made._handle(FakeReply(key(79, state=x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert got.keysym == "KP_7"
+    assert got.base_keysym is None
+
+
+@pytest.mark.parametrize(
+    ("unshifted", "shifted", "resolved", "base"),
+    [
+        ("XK_Tab", "XK_ISO_Left_Tab", "ISO_Left_Tab", "Tab"),
+        ("XK_Print", "XK_Sys_Req", "Sys_Req", "Print"),
+        ("XK_Pause", "XK_Break", "Break", "Pause"),
+    ],
+)
+def test_a_shift_pair_of_named_keys_offers_the_base_it_can_press(
+    unshifted, shifted, resolved, base
+):
+    """The pairs whose members are both keys, and which of them can be pressed.
+
+    Neither member of these three is a character, so the character rule
+    declined them and the chord kept `ISO_Left_Tab`/`Sys_Req`/`Break` --
+    measured against pyguitest 0.35.0, refused by uinput, win32 and macquartz
+    (`Break` by uinput and macquartz, `Sys_Req` by win32 and macquartz). A
+    recorded Ctrl+Shift+Tab therefore generated
+    `gui.send_keys("^(+({ISO_Left_Tab}))")` and raised on replay anywhere but
+    X11 and the portal, for the commonest "previous tab" chord there is.
+
+    What separates these from the keypad is not readable in the keysyms, so it
+    is not read there: the base is offered when it is a name every replay
+    backend accepts -- `PORTABLE_BASE_KEYS`, held to that claim by
+    `tests/test_keysyms.py`. `Tab`, `Print` and `Pause` are; `KP_Home` and
+    `KP_Delete` are not, which is `test_the_keypad_is_not_renamed_*` below.
+    """
+    from Xlib import XK
+
+    made = backend(
+        keymap={(23, 0): getattr(XK, unshifted), (23, 1): getattr(XK, shifted)}
+    )
+    made._handle(FakeReply(key(23, state=x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert got.keysym == resolved
+    assert got.base_keysym == base
+
+
+def test_a_shift_pair_whose_base_no_backend_can_press_still_offers_none():
+    """The keypad's decimal key, which is the guard's shape without the digit.
+
+    `[KP_Delete, KP_Decimal]` is a real pair on a real keymap, and both
+    members are named keys -- so the character rule is no help and the only
+    thing that declines it is `KP_Delete` not being pressable: measured,
+    pyguitest's uinput, win32 and macquartz backends all refuse that name,
+    while `KP_Decimal` is accepted by every one of them. Renaming the key
+    would have taken a working chord and broken it on three backends.
+    """
+    from Xlib import XK
+
+    made = backend(keymap={(91, 0): XK.XK_KP_Delete, (91, 1): XK.XK_KP_Decimal})
+    made._handle(FakeReply(key(91, state=x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert got.keysym == "KP_Decimal"
+    assert got.base_keysym is None
+
+
+def test_an_altgr_level_base_is_offered_and_is_not_a_portable_name():
+    """A stated limit of the X11 path, not a case the base spelling fixes.
+
+    AltGr is level 3 of the *active group*, and the unshifted member of that
+    level's pair is the AltGr keysym itself -- `at` here, `asciitilde`'s
+    partner. Both names are characters, so the guard offers `at`, which
+    pyguitest's uinput and win32 backends both refuse: the chord is no worse
+    than the `asciitilde` it replaces, and no better. The limit is a property
+    of AltGr levels, not of reading the wrong index -- which is why it stands
+    unchanged now that the index is right (4/5, group 1's AltGr pair, not 2/3
+    which is a second layout's base).
+    """
+    from Xlib import XK
+
+    made = backend(
+        keymap={
+            (10, 0): XK.XK_1,
+            (10, 1): XK.XK_exclam,
+            (10, 4): XK.XK_at,
+            (10, 5): XK.XK_asciitilde,
+        },
+        level3_mask=_LEVEL3_BIT,
+    )
+    made._handle(FakeReply(key(10, state=_LEVEL3_BIT | x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert (got.keysym, got.base_keysym) == ("asciitilde", "at")
+
+
+def test_the_base_keysym_reaches_the_raw_diagnostic_log():
+    from Xlib import XK
+
+    made = backend(keymap={(21, 0): XK.XK_equal, (21, 1): XK.XK_plus})
+    made._handle(FakeReply(key(21, state=x11_module._SHIFT_MASK)))
+    assert drain(made)[0].to_dict()["base_keysym"] == "equal"
+
+
 def test_a_key_with_no_shifted_mapping_falls_back_to_the_unshifted_one():
     from Xlib import XK
 
@@ -387,34 +609,277 @@ def test_a_key_with_no_shifted_mapping_falls_back_to_the_unshifted_one():
     assert (got.keysym, got.text) == ("Return", "")
 
 
-def test_altgr_picks_the_group_2_keysym():
+def test_altgr_reads_the_level_three_keysym_at_index_four():
+    """The AltGr fix, in the shape the live bug had.
+
+    On `us(intl)` keycode 24 is `q Q q Q adiaeresis Adiaeresis` -- level 3
+    (AltGr) at index 4. The old code read index 2 for AltGr, which is a copy
+    of index 0 on a single layout, so AltGr+q recorded as plain `q` and the
+    accented character was dropped. Measured end to end on GhostBSD 26.1 /
+    Xorg: before, the generated script typed `q`; after, `ä`.
+    """
     from Xlib import XK
 
-    # keycode 10 as a German "1" key: group 1 is 1/!, group 2 (AltGr) is a
-    # currency sign with no shifted form of its own.
     made = backend(
-        keymap={(10, 0): XK.XK_1, (10, 1): XK.XK_exclam, (10, 2): XK.XK_at},
-        group_mask=1 << 4,  # Mod2, arbitrarily -- any Mod bit but the fixed ones
+        keymap={
+            (24, 0): XK.XK_q,
+            (24, 1): XK.XK_Q,
+            (24, 2): XK.XK_q,
+            (24, 3): XK.XK_Q,
+            (24, 4): XK.XK_adiaeresis,
+            (24, 5): XK.XK_Adiaeresis,
+        },
+        level3_mask=_LEVEL3_BIT,
     )
-    made._handle(FakeReply(key(10, state=1 << 4)))
+    made._handle(FakeReply(key(24, state=_LEVEL3_BIT)))
     got = drain(made)[0]
-    assert (got.keysym, got.text) == ("at", "@")
+    assert (got.keysym, got.text) == ("adiaeresis", "ä")
 
 
-def test_no_group_switch_bound_always_reads_group_1():
+def test_a_second_layout_group_reads_its_own_base_from_the_state():
+    """The group fix: the active group rides in state bits 13-14.
+
+    `us,ru` keycode 24 flattens to `q Q Cyrillic_shorti Cyrillic_SHORTI`, and
+    with the Russian group active the event's state carries 0x2000. The old
+    code ignored those bits entirely and always read group 1, recording `q`
+    for a Cyrillic й; reading the group puts it at index 2. Measured live.
+    """
     from Xlib import XK
 
-    # Same keymap as above, but this backend never found a Mode_switch/
-    # ISO_Level3_Shift key (group_mask=None, the default for every layout
-    # with no third level) -- group 2 must stay unreachable even if the
-    # state bit that would have selected it happens to be set for some
-    # other reason.
     made = backend(
-        keymap={(10, 0): XK.XK_1, (10, 1): XK.XK_exclam, (10, 2): XK.XK_at},
+        keymap={
+            (24, 0): XK.XK_q,
+            (24, 1): XK.XK_Q,
+            (24, 2): XK.XK_Cyrillic_shorti,
+            (24, 3): XK.XK_Cyrillic_SHORTI,
+        },
     )
-    made._handle(FakeReply(key(10, state=1 << 4)))
+    made._handle(FakeReply(key(24, state=_GROUP_STATE[1])))
+    got = drain(made)[0]
+    assert got.keysym == "Cyrillic_shorti"
+
+
+def test_no_level3_bound_reads_the_base_level():
+    from Xlib import XK
+
+    # This backend never found a Mode_switch/ISO_Level3_Shift key
+    # (level3_mask=None, the default for every layout with no third level),
+    # so AltGr is unreachable and the base level is read even if a stray
+    # modifier bit is set. The group bits here are still zero.
+    made = backend(
+        keymap={(10, 0): XK.XK_1, (10, 1): XK.XK_exclam, (10, 4): XK.XK_at},
+    )
+    made._handle(FakeReply(key(10, state=_LEVEL3_BIT)))
     got = drain(made)[0]
     assert got.keysym == "1"
+
+
+def test_group_two_altgr_falls_back_to_its_base_level():
+    """A secondary layout's AltGr is not placeable, so it reads that group's base.
+
+    Group 2's level-3 index is `width(group 1) + 2`, which the flattened core
+    row does not carry, so `_level_pair` returns group 2's base pair (2/3)
+    rather than guess. Right group, wrong level -- bounded, not a confident
+    wrong character -- and the record-side of the limit pyguitest documents
+    for playback.
+    """
+    from Xlib import XK
+
+    made = backend(
+        keymap={
+            (24, 0): XK.XK_q,
+            (24, 1): XK.XK_Q,
+            (24, 2): XK.XK_Cyrillic_shorti,
+            (24, 3): XK.XK_Cyrillic_SHORTI,
+        },
+        level3_mask=_LEVEL3_BIT,
+    )
+    made._handle(FakeReply(key(24, state=_GROUP_STATE[1] | _LEVEL3_BIT)))
+    got = drain(made)[0]
+    assert got.keysym == "Cyrillic_shorti"
+
+
+def test_a_third_group_falls_back_to_the_base_level():
+    # A third-or-later group is appended at a width-dependent offset the core
+    # row does not carry, so it falls back to group 1's base (0/1). Best
+    # effort, documented at `_level_pair`.
+    from Xlib import XK
+
+    made = backend(
+        keymap={(24, 0): XK.XK_q, (24, 1): XK.XK_Q, (24, 2): XK.XK_a, (24, 6): XK.XK_z},
+    )
+    made._handle(FakeReply(key(24, state=_GROUP_STATE[2])))
+    got = drain(made)[0]
+    assert got.keysym == "q"
+
+
+def test_altgr_on_a_two_level_active_group_records_its_base_not_a_later_group():
+    """CodeRabbit: core index 4/5 is group 1's AltGr only if group 1 is 4 wide.
+
+    On `us,de` with `us` (two levels) active, keycode 24 flattens to
+    `q Q q Q at section` -- indices 4/5 are *de's* AltGr, not us's. An AltGr
+    press us cannot reach produced plain `q`; without the width check the
+    recorder read index 4 and recorded `@`, a confident wrong character from a
+    different group. The per-key width (us = 2) refuses 4/5 and falls back to
+    the base, the record-side of playback's `_active_group_owns`.
+    """
+    from Xlib import XK
+
+    made = backend(
+        keymap={
+            (24, 0): XK.XK_q,
+            (24, 1): XK.XK_Q,
+            (24, 2): XK.XK_q,
+            (24, 3): XK.XK_Q,
+            (24, 4): XK.XK_at,
+            (24, 5): XK.XK_section,
+        },
+        level3_mask=_LEVEL3_BIT,
+    )
+    made._level_counts = {(24, 0): 2, (24, 1): 4}
+    made._handle(FakeReply(key(24, state=_LEVEL3_BIT)))
+    got = drain(made)[0]
+    assert got.keysym == "q"
+
+
+def test_altgr_on_a_four_level_active_group_still_reads_its_own_altgr():
+    """The common us(intl) case must not regress when a width is present.
+
+    Group 1 IS four wide here, so the width check admits index 4 and AltGr+q
+    still records `ä`. This is the partner of the two-level case above: the
+    width is what tells them apart, and the accented-character path that the
+    whole AltGr fix exists for stays intact.
+    """
+    from Xlib import XK
+
+    made = backend(
+        keymap={
+            (24, 0): XK.XK_q,
+            (24, 1): XK.XK_Q,
+            (24, 2): XK.XK_q,
+            (24, 3): XK.XK_Q,
+            (24, 4): XK.XK_adiaeresis,
+            (24, 5): XK.XK_Adiaeresis,
+        },
+        level3_mask=_LEVEL3_BIT,
+    )
+    made._level_counts = {(24, 0): 4}
+    made._handle(FakeReply(key(24, state=_LEVEL3_BIT)))
+    got = drain(made)[0]
+    assert (got.keysym, got.text) == ("adiaeresis", "ä")
+
+
+def test_group_owns_index_decides_by_the_per_key_width():
+    # Core index 4 is level 2 (needs 3 levels), index 5 is level 3 (needs 4).
+    made = backend()
+    made._level_counts = {(24, 0): 3}
+    assert made._group_owns_index(24, 0, 4) is True  # a 3-wide group owns L2
+    assert made._group_owns_index(24, 0, 5) is False  # but not L3
+    # Base pairs and any non-active-group index are owned without a width.
+    assert made._group_owns_index(24, 0, 0) is True
+    assert made._group_owns_index(24, 1, 4) is True
+    # Width unknown -- no counts, empty counts, or this key absent -- is owned,
+    # so a server with no fetchable XKB map keeps the flattened layout.
+    for counts in (None, {}, {(99, 0): 2}):
+        made._level_counts = counts
+        assert made._group_owns_index(24, 0, 4) is True
+
+
+def test_the_xkb_map_wire_parse_reads_per_key_widths():
+    """`_parse_xkb_map_widths` over a hand-built reply, stride and all.
+
+    Two types -- a two-level with no map entries, and a four-level with two
+    map entries *and* a preserve block, the variable part whose stride would
+    skew every later offset if it were wrong. Then *two* keys, each carrying a
+    real (non-zero) symbol count and pointing at the two types in opposite
+    order: the second key is only reached, and its swapped widths only read,
+    if the parser advances past the first key's `nSyms * 4` symbols correctly
+    -- a one-key fixture would pass even if that stride were dropped. The byte
+    layout is `XKBproto.h`'s, shared with pyguitest's parser and live-validated
+    there.
+    """
+    type0 = struct.pack("=BBHBBBB", 0, 0, 0, 2, 0, 0, 0)  # 2 levels, no entries
+    type1 = struct.pack("=BBHBBBB", 0, 0, 0, 4, 2, 1, 0)  # 4 levels, 2 entries
+    type1 += b"\x00" * (2 * 8)  # two 8-byte map entries
+    type1 += b"\x00" * (2 * 4)  # preserve set -> two 4-byte mods descriptors
+    # Key 24: group 0 -> type 0 (width 2), group 1 -> type 1 (width 4), two
+    # groups, eight keysyms to skip. Key 25: the type indices swapped, four
+    # keysyms. The two differ, so a dropped sym stride misreads the second.
+    sym0 = struct.pack("=BBBBBBH", 0, 1, 0, 0, 2, 4, 8) + b"\x00" * (8 * 4)
+    sym1 = struct.pack("=BBBBBBH", 1, 0, 0, 0, 2, 4, 4) + b"\x00" * (4 * 4)
+    widths = x11_module._parse_xkb_map_widths(
+        type0 + type1 + sym0 + sym1, n_types=2, first_key_sym=24, n_key_syms=2
+    )
+    assert widths == {(24, 0): 2, (24, 1): 4, (25, 0): 4, (25, 1): 2}
+
+
+def test_refresh_level_counts_reads_from_the_control_connection(monkeypatch):
+    # The widths come from the control connection -- the one the rows load
+    # from -- so a row and its widths are one map instant. `_refresh_level_counts`
+    # replaces `_level_counts` with that read.
+    made = backend()
+    made._xkb = (135, object)  # opcode + GetMap, as `_enable_xkb_extension` returns
+    seen = []
+
+    def fake(display, opcode, get_map):
+        seen.append((display, opcode, get_map))
+        return {(24, 0): 4}
+
+    monkeypatch.setattr(x11_module, "_read_group_widths", fake)
+    made._control = "<control-connection>"
+    made._refresh_level_counts()
+    assert made._level_counts == {(24, 0): 4}
+    assert seen == [("<control-connection>", 135, object)]
+
+
+def test_a_failed_width_read_drops_to_width_blind(monkeypatch):
+    # A read that fails after a row change must NOT keep the previous map's
+    # widths -- they would authorize an AltGr slot in a row they no longer
+    # describe (the `@`-for-`q` bug). None is the honest width-blind state.
+    made = backend()
+    made._xkb = (135, object)
+    made._level_counts = {(24, 0): 4}
+    monkeypatch.setattr(x11_module, "_read_group_widths", lambda *a: None)
+    made._refresh_level_counts()
+    assert made._level_counts is None
+
+
+def test_no_xkb_leaves_the_widths_width_blind():
+    # No XKB on the control connection -> no widths -> the flattened layout.
+    made = backend()
+    made._xkb = None
+    made._level_counts = {(24, 0): 4}
+    made._refresh_level_counts()
+    assert made._level_counts is None
+
+
+def test_a_refreshed_width_lets_altgr_reach_the_new_level(monkeypatch):
+    """A refresh beside a row load lets a now-four-wide group reach its AltGr.
+
+    Widths start at 2 for keycode 24; a mapping change re-reads them and the
+    server now reports 4. After the refresh, AltGr+q resolves `ä`, not the
+    refused base -- the widths and the row read together from one connection.
+    """
+    from Xlib import XK
+
+    made = backend(
+        keymap={
+            (24, 0): XK.XK_q,
+            (24, 1): XK.XK_Q,
+            (24, 2): XK.XK_q,
+            (24, 3): XK.XK_Q,
+            (24, 4): XK.XK_adiaeresis,
+            (24, 5): XK.XK_Adiaeresis,
+        },
+        level3_mask=_LEVEL3_BIT,
+    )
+    made._level_counts = {(24, 0): 2}
+    made._xkb = (135, object)
+    monkeypatch.setattr(x11_module, "_read_group_widths", lambda *a: {(24, 0): 4})
+    made._refresh_level_counts()
+    made._handle(FakeReply(key(24, state=_LEVEL3_BIT)))
+    got = drain(made)[0]
+    assert got.keysym == "adiaeresis"
 
 
 def test_capslock_shifts_a_letter_like_a_second_shift():
@@ -446,6 +911,109 @@ def test_capslock_does_not_affect_digits_or_punctuation():
     # Lock has no case pair to latch onto here, so it is simply ignored --
     # a real CapsLock does not turn "1" into "!".
     assert (got.keysym, got.text) == ("1", "1")
+
+
+_NUMLOCK = 1 << 4  # Mod2, where every X server this was measured on binds it
+
+
+def _keypad_seven():
+    """The keypad 7 as a real X keymap carries it: KP_Home under KP_7."""
+    from Xlib import XK
+
+    return {(79, 0): XK.XK_KP_Home, (79, 1): XK.XK_KP_7}
+
+
+def test_a_pump_that_outlived_the_join_refuses_the_next_recording():
+    """CodeRabbit caught this: the stale pump writes into the new queue.
+
+    `stop()` joins the pump for a bounded 2s and clears `self._thread`
+    before joining, so a pump the X server never released is forgotten. Its
+    `finally` then puts `_SENTINEL` through `self._queue` -- which `start()`
+    has replaced -- ending the *next* recording the moment that thread
+    returns, under a clean exit. A recording that captures nothing and says
+    nothing is the worst available outcome, so starting is refused instead.
+    """
+    made = backend()
+    made._stale_pump = SimpleNamespace(is_alive=lambda: True)
+    with pytest.raises(CaptureUnavailable) as caught:
+        made.start()
+    message = str(caught.value)
+    assert "has not exited" in message
+    assert "new process" in message
+
+
+def test_a_stale_pump_that_has_since_finished_is_forgotten(monkeypatch):
+    # It wrote its sentinel into the queue it was started with, not the one
+    # `start()` is about to make, so there is nothing to refuse. The connect
+    # is stubbed out: this must not open the developer's own display.
+    monkeypatch.setattr(
+        x11_module,
+        "_connect",
+        lambda xlib, name: (_ for _ in ()).throw(CaptureUnavailable("no server")),
+    )
+    made = backend()
+    made._stale_pump = SimpleNamespace(is_alive=lambda: False)
+    with contextlib.suppress(CaptureUnavailable):
+        made.start()
+    assert made._stale_pump is None
+
+
+def test_numlock_resolves_the_keypad_to_its_numeric_legend():
+    """The defect a live run found, with the application as the oracle.
+
+    Measured on Mint 22.3 (Cinnamon/X11, 2026-12-07): Num Lock on, a bare
+    keypad 7 injected through XTEST put `7` in a QLineEdit while this backend
+    recorded `KP_Home` -- so the generated script pressed Home where the
+    recording had typed a digit. Num Lock is the keypad's Shift and had no
+    handling here at all; CapsLock's half of the same core-protocol rule was
+    implemented and this half was not.
+    """
+    made = backend(keymap=_keypad_seven(), numlock_mask=_NUMLOCK)
+    made._handle(FakeReply(key(79, state=_NUMLOCK)))
+    got = drain(made)[0]
+    assert got.keysym == "KP_7"
+
+
+def test_shift_cancels_numlock_on_the_keypad():
+    # The protocol XORs them, exactly as it does Shift and CapsLock: with
+    # Num Lock on, Shift returns the other legend.
+    made = backend(keymap=_keypad_seven(), numlock_mask=_NUMLOCK)
+    made._handle(FakeReply(key(79, state=_NUMLOCK | x11_module._SHIFT_MASK)))
+    got = drain(made)[0]
+    assert got.keysym == "KP_Home"
+
+
+def test_numlock_off_leaves_the_keypad_on_its_other_legend():
+    # Not a regression guard for the fix so much as the reason the fix needed
+    # measuring: `KP_Home` was the right answer all along for this state, and
+    # that is what made the wrong one look plausible.
+    made = backend(keymap=_keypad_seven(), numlock_mask=_NUMLOCK)
+    made._handle(FakeReply(key(79, state=0)))
+    got = drain(made)[0]
+    assert got.keysym == "KP_Home"
+
+
+def test_numlock_does_not_touch_a_key_outside_the_keypad():
+    # The condition is the shifted member being a keypad keysym, the way
+    # CapsLock's is the pair being a case pair. A real Num Lock does not turn
+    # "1" into "!" or "a" into "A".
+    from Xlib import XK
+
+    for code, pair, expected in (
+        (10, {(10, 0): XK.XK_1, (10, 1): XK.XK_exclam}, "1"),
+        (38, {(38, 0): XK.XK_a, (38, 1): XK.XK_A}, "a"),
+    ):
+        made = backend(keymap=pair, numlock_mask=_NUMLOCK)
+        made._handle(FakeReply(key(code, state=_NUMLOCK)))
+        assert drain(made)[0].keysym == expected
+
+
+def test_a_keyboard_with_no_numlock_bound_reads_the_keypad_unshifted():
+    # `_numlock_mask` is None when nothing is bound to Num_Lock, and the
+    # keypad then reads as the keyboard actually produces it.
+    made = backend(keymap=_keypad_seven(), numlock_mask=None)
+    made._handle(FakeReply(key(79, state=_NUMLOCK)))
+    assert drain(made)[0].keysym == "KP_Home"
 
 
 def test_an_unmapped_keycode_is_reported_rather_than_dropped():
@@ -524,9 +1092,10 @@ def test_a_byte_swapped_clients_remap_is_read_back_from_the_server():
 
 
 def test_a_modifier_remap_mid_recording_moves_altgr():
-    # Which modifier bit selects group 2 is found at start; a remap that
+    # Which modifier bit is AltGr (level 3) is found at start; a remap that
     # binds ISO_Level3_Shift afterwards has to be picked up, or every AltGr
-    # press after it reads as group 1.
+    # press after it reads at the base level. The AltGr keysym sits at index
+    # 4, as the real flattening puts a single layout's level 3.
     from Xlib import XK
 
     XK.load_keysym_group("xkb")
@@ -534,7 +1103,7 @@ def test_a_modifier_remap_mid_recording_moves_altgr():
         (108, 0): XK.XK_ISO_Level3_Shift,
         (10, 0): XK.XK_1,
         (10, 1): XK.XK_exclam,
-        (10, 2): XK.XK_at,
+        (10, 4): XK.XK_at,
     }
     made = backend(keymap=table)
     modifiers = [[] for _ in range(8)]
@@ -725,6 +1294,9 @@ def test_start_closes_both_connections_when_creating_the_context_fails(monkeypat
     made = X11CaptureBackend()
     with pytest.raises(RuntimeError, match="no context"):
         made.start()
+    # Two opens: control and pump. The widths are read over the control
+    # connection (XKB-enabled in place), not a connection of their own, so a
+    # late failure leaks neither -- both must end closed.
     assert len(opened) == 2
     assert all(conn.closed for conn in opened)
     assert made._control is None
@@ -953,7 +1525,7 @@ def test_multimedia_keysyms_are_named_too():
     assert keysym_names().get(0x1008FF12) == "XF86_AudioMute"
 
 
-def test_group_switch_mask_finds_iso_level3_shift_on_whichever_mod():
+def test_level3_mask_finds_iso_level3_shift_on_whichever_mod():
     from Xlib import XK
 
     XK.load_keysym_group("xkb")  # ISO_Level3_Shift lives there, not in the core set
@@ -966,10 +1538,10 @@ def test_group_switch_mask_finds_iso_level3_shift_on_whichever_mod():
         keymap={(108, 0): XK.XK_ISO_Level3_Shift},
         modifier_mapping=mapping,
     )
-    assert _group_switch_mask(display, xlib) == 1 << 5
+    assert _level3_modifier_mask(display, xlib) == 1 << 5
 
 
-def test_group_switch_mask_accepts_mode_switch_too():
+def test_level3_mask_accepts_mode_switch_too():
     from Xlib import XK
 
     xlib = {"XK": XK}
@@ -978,18 +1550,18 @@ def test_group_switch_mask_accepts_mode_switch_too():
     display = FakeConnection(
         keymap={(203, 0): XK.XK_Mode_switch}, modifier_mapping=mapping
     )
-    assert _group_switch_mask(display, xlib) == 1 << 7
+    assert _level3_modifier_mask(display, xlib) == 1 << 7
 
 
-def test_group_switch_mask_is_none_when_nothing_is_bound():
+def test_level3_mask_is_none_when_nothing_is_bound():
     from Xlib import XK
 
     xlib = {"XK": XK}
     display = FakeConnection(keymap={})
-    assert _group_switch_mask(display, xlib) is None
+    assert _level3_modifier_mask(display, xlib) is None
 
 
-def test_group_switch_mask_never_looks_at_shift_lock_or_control():
+def test_level3_mask_never_looks_at_shift_lock_or_control():
     from Xlib import XK
 
     xlib = {"XK": XK}
@@ -1001,7 +1573,7 @@ def test_group_switch_mask_never_looks_at_shift_lock_or_control():
     display = FakeConnection(
         keymap={(50, 0): XK.XK_Mode_switch}, modifier_mapping=mapping
     )
-    assert _group_switch_mask(display, xlib) is None
+    assert _level3_modifier_mask(display, xlib) is None
 
 
 def test_is_case_pair_recognizes_a_letters_two_cases():

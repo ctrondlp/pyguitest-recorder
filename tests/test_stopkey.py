@@ -236,3 +236,31 @@ def test_a_held_modifier_is_neither_registered_nor_counted_as_passed():
         "a",
     ]
     assert stop.passed == 1
+
+
+def test_a_stop_key_named_in_the_base_spelling_is_recognised():
+    """The same two-spellings problem as the check key.
+
+    A stop key configured the way the generator would write it -- the base
+    spelling under a shifted character -- was compared against the keysym the
+    server resolved, so it never fired.
+    """
+    from pyguitest_recorder.stopkey import StopKey
+
+    def press(keysym, base):
+        return RawEvent(
+            kind="key_press", timestamp=1.0, keysym=keysym, base_keysym=base
+        )
+
+    stop = StopKey(chord="ctrl+shift+equal", presses=1)
+    stop.feed(RawEvent(kind="key_press", timestamp=0.9, keysym="Control_L"))
+    stop.feed(RawEvent(kind="key_press", timestamp=0.95, keysym="Shift_L"))
+    assert stop.feed(press("plus", "equal")).stop, "the base spelling was not seen"
+
+
+def test_a_stop_key_with_no_base_spelling_is_unaffected():
+    from pyguitest_recorder.stopkey import StopKey
+
+    stop = StopKey(presses=1)  # Escape by default: no shifted variant
+    event = RawEvent(kind="key_press", timestamp=1.0, keysym="Escape")
+    assert stop.feed(event).stop

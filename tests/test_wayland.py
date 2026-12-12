@@ -30,16 +30,18 @@ import pytest
 # Linux-only -- so skip the module on *any* evdev failure, including the import
 # of `_evdev_keysyms`, which does its own module-scope `from evdev import`.
 try:
-    import evdev  # noqa: F401
+    import evdev
     from evdev import ecodes as e
 
     from pyguitest_recorder.backends._evdev_keysyms import keysym_and_text
 except Exception as exc:  # noqa: BLE001
     pytest.skip(f"evdev is not usable here: {exc}", allow_module_level=True)
 
-from pyguitest_recorder.backends import wayland as wayland_module  # noqa: E402
-from pyguitest_recorder.backends.base import CaptureBackend  # noqa: E402
-from pyguitest_recorder.backends.wayland import WaylandCaptureBackend  # noqa: E402
+from pyguitest_recorder.analyzer import Normalizer
+from pyguitest_recorder.backends import wayland as wayland_module
+from pyguitest_recorder.backends._xkb import XkbTranslator
+from pyguitest_recorder.backends.base import CaptureBackend, RawEvent
+from pyguitest_recorder.backends.wayland import WaylandCaptureBackend
 
 
 class _FakeEvent:
@@ -81,7 +83,7 @@ class TestKeyDecode:
     def test_release_has_no_text(self):
         b = WaylandCaptureBackend([])
         _feed(b, _FakeEvent(e.EV_KEY, e.KEY_H, 1), _FakeEvent(e.EV_KEY, e.KEY_H, 0))
-        press, release = _drain(b)
+        _press, release = _drain(b)
         assert release.kind == "key_release"
         assert release.keysym == "h"
         assert release.text == ""
@@ -878,47 +880,83 @@ class TestCoordinates:
         assert all(ev.screen == 3 for ev in _drain(b))
 
 
-class TestKeysymVocabulary:
-    """Key names this backend emits must be ones pyguitest can replay."""
+@pytest.mark.skipif(
+    XkbTranslator.create("us") is None, reason="libxkbcommon.so.0 not loadable"
+)
+class TestXkbBaseKeysym:
+    """A shifted character captured through libxkbcommon carries both names.
 
-    def test_named_keysyms_are_pressable_by_pyguitest_uinput(self):
-        pg = pytest.importorskip("pyguitest.backends.uinput")
-        # pyguitest resolves a keysym to an evdev code as
-        # KEY_<_KEYSYM_NAMES.get(name.lower(), name.upper())>; a keysym we emit
-        # for a non-text key is replayable iff that code exists. This is the
-        # cross-repo contract: recorded key names must be pressable.
-        names = pg._KEYSYM_NAMES
-        for code in (
-            e.KEY_ENTER,
-            e.KEY_TAB,
-            e.KEY_ESC,
-            e.KEY_BACKSPACE,
-            e.KEY_DELETE,
-            e.KEY_INSERT,
-            e.KEY_LEFT,
-            e.KEY_RIGHT,
-            e.KEY_UP,
-            e.KEY_DOWN,
-            e.KEY_HOME,
-            e.KEY_END,
-            e.KEY_PAGEUP,
-            e.KEY_PAGEDOWN,
-            e.KEY_LEFTCTRL,
-            e.KEY_RIGHTSHIFT,
-            e.KEY_LEFTALT,
-            e.KEY_LEFTMETA,
-            e.KEY_F1,
-            e.KEY_F12,
-        ):
-            keysym, _ = keysym_and_text(code, False)
-            suffix = names.get(keysym.lower(), keysym.upper())
-            assert hasattr(e, f"KEY_{suffix}"), (
-                f"keysym {keysym!r} -> KEY_{suffix} is not a real evdev code; "
-                "pyguitest could not press it"
-            )
+    The layout-aware path, which is the one a real Wayland session takes --
+    the fixed US table below it is the fallback. Measured before this worked:
+    `XkbTranslator.key(KEY_EQUAL, True)` with Shift held answered
+    `('plus', '+')`, so the chord the normalizer built from it named `plus`,
+    and the generated `gui.send_keys("^(+({plus}))")` raised `ValueError` on
+    uinput, win32 and macquartz alike. x11 had the same bug and was fixed
+    first; this is the same fix on the other capture path.
+    """
+
+    @staticmethod
+    def _backend():
+        b = WaylandCaptureBackend([])
+        b._xkb = XkbTranslator.create("us")
+        return b
+
+    def test_a_shifted_character_carries_the_base_spelling(self):
+        b = self._backend()
+        _feed(
+            b,
+            _FakeEvent(e.EV_KEY, e.KEY_LEFTCTRL, 1),
+            _FakeEvent(e.EV_KEY, e.KEY_LEFTSHIFT, 1),
+            _FakeEvent(e.EV_KEY, e.KEY_EQUAL, 1),
+        )
+        _ctrl, _shift, equal = _drain(b)
+        assert (equal.keysym, equal.text, equal.base_keysym) == ("plus", "+", "equal")
+
+    def test_a_key_that_is_its_own_base_carries_no_second_spelling(self):
+        b = self._backend()
+        _feed(b, _FakeEvent(e.EV_KEY, e.KEY_A, 1), _FakeEvent(e.EV_KEY, e.KEY_ENTER, 1))
+        letter, enter = _drain(b)
+        assert letter.base_keysym is None
+        assert enter.base_keysym is None
+
+    def test_the_chord_the_normalizer_builds_names_the_base_key(self):
+        # End to end, which is where the bug was visible: capture a real
+        # Ctrl+Shift+= through the xkb path and hand the raw events to the
+        # analyzer, exactly as the recorder does.
+        b = self._backend()
+        _feed(
+            b,
+            _FakeEvent(e.EV_KEY, e.KEY_LEFTCTRL, 1),
+            _FakeEvent(e.EV_KEY, e.KEY_LEFTSHIFT, 1),
+            _FakeEvent(e.EV_KEY, e.KEY_EQUAL, 1),
+            _FakeEvent(e.EV_KEY, e.KEY_EQUAL, 0),
+            _FakeEvent(e.EV_KEY, e.KEY_LEFTSHIFT, 0),
+            _FakeEvent(e.EV_KEY, e.KEY_LEFTCTRL, 0),
+        )
+        normalizer = Normalizer()
+        events = []
+        for raw in _drain(b):
+            events.extend(normalizer.feed(raw))
+        events.extend(normalizer.flush())
+        assert [type(event).__name__ for event in events] == ["HotKey"]
+        assert events[0].keys == ("ctrl", "shift", "equal")
+
+
+class TestKeysymVocabulary:
+    """Key names this backend emits must be ones pyguitest can replay.
+
+    The cross-repo contract itself lives in tests/test_keysyms.py, which
+    checks *every* name both of this repository's keysym tables can emit
+    against pyguitest's x11, uinput and win32 name tables. What stays here is
+    this backend's own fallback behavior, which is about the decoder rather
+    than the vocabulary.
+    """
 
     def test_unmapped_code_falls_back_to_evdev_name_not_crash(self):
-        keysym, text = keysym_and_text(e.KEY_KPPLUS, False)
+        # A media key, because the keypad is no longer an example of an
+        # unmapped code: `KEY_KPPLUS` used to reach this fallback and come
+        # out as `KPPLUS`, a name only uinput can press.
+        keysym, text = keysym_and_text(e.KEY_VOLUMEUP, False)
         assert keysym and text == ""
 
 
@@ -1484,6 +1522,54 @@ class TestReaderFailureContract:
         assert backend.failed is not None
 
 
+class TestDrainIsBoundedToTheCall:
+    """`drain` yields what was buffered at the call, never what arrives after.
+
+    On a Wayland recording `cooperative_interrupts` is False, so Ctrl-C
+    reaches the recorder's tail collection while the evdev reader thread is
+    still capturing -- `stop()` runs only in the command line's own finally. A
+    drain that loops until the queue is Empty therefore absorbs post-interrupt
+    input into the recording for as long as input keeps coming; every sibling
+    backend bounds the read at the call-time queue size for this reason (see
+    x11's `drain`), and this one has to match.
+    """
+
+    def _event(self, keysym):
+        return RawEvent(kind="key_press", timestamp=1.0, keysym=keysym)
+
+    def test_input_arriving_during_the_drain_is_not_absorbed(self):
+        b = WaylandCaptureBackend([])
+        for key in ("a", "b", "c"):
+            b._queue.put(self._event(key))
+        drained = []
+        for ev in b.drain():
+            if len(drained) < 3:
+                # The reader thread is still capturing: one more event lands
+                # while each buffered one is worked through.
+                b._queue.put(self._event("late"))
+            drained.append(ev.keysym)
+        assert drained == ["a", "b", "c"]
+
+    def test_the_end_of_stream_marker_is_put_back_not_swallowed(self):
+        # Mirrors x11's handling: a reader that calls `events` after the
+        # drain must still find the marker and terminate.
+        b = WaylandCaptureBackend([])
+        b._queue.put(self._event("a"))
+        b._queue.put(None)  # the sentinel `stop` posts
+        assert [ev.keysym for ev in b.drain()] == ["a"]
+        assert b._queue.get_nowait() is None
+
+    def test_nothing_past_the_marker_is_yielded(self):
+        # The drain stops at the marker; what landed behind it belongs to
+        # whoever reads the stream next, and the put-back marker still ends
+        # that read.
+        b = WaylandCaptureBackend([])
+        b._queue.put(None)
+        b._queue.put(self._event("late"))
+        assert list(b.drain()) == []
+        assert [ev.keysym for ev in b.events()] == ["late"]
+
+
 class TestStopLifecycle:
     """`stop` must not close descriptors the reader may still be reading."""
 
@@ -1715,21 +1801,26 @@ class TestLogicalCoordinateConversion:
         assert backend._scale == 1.0
         assert backend._stamp() == (200, 200)
 
-    def test_the_cursor_source_position_is_left_alone(self):
-        # Deliberately NOT converted. `_to_logical` divides by the compositor
-        # scale, which is right for the tracked position because that is
-        # built from DRM physical pixels -- but the cursor source reports
-        # `spa_meta_cursor.position` from a ScreenCast stream, in that
-        # stream's own space, and nothing has established whether that space
-        # is physical or logical. On a 200% session, dividing a position that
-        # was already logical would halve a correct answer, so the assumption
-        # is not made in either direction until the space is measured.
+    def test_the_cursor_source_position_is_converted_too(self):
+        """The screencast cursor goes through the same conversion.
+
+        Measured on Mutter, the one compositor whose ScreenCast stream this
+        opt-in has been run against: the stream's `spa_meta_cursor.position`
+        is in *physical* pixels, the same space the delta/absolute track
+        works in. Left unconverted, the opt-in stamped physical coordinates
+        into a recording whose every other coordinate was logical -- two
+        spaces in one session, which is worse than either -- and contradicted
+        the recorder's own scale note, which tells the reader that captured
+        coordinates were converted.
+        """
         backend = self._backend(scale=2.0)
-
-        class _Cursor:
-            def position(self):
-                return (400, 600)
-
-        backend._cursor = _Cursor()
-        assert backend._stamp() == (400, 600)
+        backend._cursor = _FakeCursor((400, 600))
+        assert backend._stamp() == (200, 300)
         assert backend._cursor_stamped is True
+
+    def test_an_unscaled_session_leaves_the_cursor_position_untouched(self):
+        # Every box in the test fleet is 1x: the conversion is a no-op there,
+        # so the opt-in's coordinates are exactly what the stream reported.
+        backend = self._backend()
+        backend._cursor = _FakeCursor((400, 600))
+        assert backend._stamp() == (400, 600)

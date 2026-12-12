@@ -1975,6 +1975,21 @@ def test_wayland_pidless_title_mismatch_stays_a_coordinate():
     assert ref is None
 
 
+def test_wayland_pidless_title_match_ignores_a_trailing_space():
+    # Measured on KDE: a caption carries a trailing space, `_identify` strips it
+    # out of `window.title`, and the ancestry name it is compared against is
+    # whatever the toolkit published -- so the two disagreed in form only and a
+    # correctly focused widget was refused, the click degrading to a bare
+    # coordinate. `_path_toplevel` already strips here for this reason.
+    frame = FakeElement("frame", "Target ")
+    focused = FakeElement("push button", "Primary Action", pid=77, parent=frame)
+    ref = _pidless_focus(
+        WindowRef(title="Target", pid=None, title_stable=True), focused=focused
+    )
+    assert ref is not None
+    assert ref.name == "Primary Action"
+
+
 def test_wayland_pidless_title_match_needs_a_stable_title():
     # `window.title` is the lookup's snapshot; a window seen renaming itself
     # makes that snapshot the one title the ancestry can no longer be trusted
@@ -2624,6 +2639,115 @@ def test_a_remembered_popup_expires(clock):
     made.resolve(30, 20)
     made.session.close_popup()
     clock.advance(resolver_module.POPUP_MEMORY_SECONDS + 1)
+    assert made.resolve(150, 212).element.name == "Open"
+
+
+def test_a_keystroke_inside_an_open_menu_does_not_use_the_popup_up():
+    # Only a press dismisses a popup, and a keystroke is not one. Choosing with
+    # the keyboard and then the mouse -- File, Down, click New -- is an ordinary
+    # way to use a menu, and the arrow key is consumed with the pointer still
+    # sitting over the popup: spending the layout there left the choosing click
+    # answered by the toolbar button underneath, named and wrong.
+    made = popup_resolver()
+    made.resolve(30, 20)
+    made.session.close_popup()
+    made.resolve_keyboard(150, 212)
+    assert made._menu_owner is not None, "the menu is still open"
+    assert made.resolve(150, 212).element.name == "New"
+
+
+def test_a_keystroke_outside_an_open_menu_does_not_dismiss_it_either():
+    # The same rule on the other side of the popup's rectangle: type-ahead with
+    # the pointer left out over the toolbar is still not a press.
+    made = popup_resolver()
+    made.resolve(30, 20)
+    made.session.close_popup()
+    made.resolve_keyboard(350, 210)
+    assert made._menu_owner is not None, "the menu is still open"
+    assert made.resolve(150, 212).element.name == "New"
+
+
+def test_an_observation_resolve_can_decline_to_spend_the_popup():
+    # The door the non-press pointer paths go through: a scroll over a long menu
+    # and a typed run's pointer fallback both resolve a point without anything
+    # having been pressed there, so they ask not to spend -- the same answer
+    # `resolve_hover` gets, from the entry point they already call.
+    made = popup_resolver()
+    made.resolve(30, 20)
+    made.session.close_popup()
+    assert made.resolve(150, 212, spend=False).element.name == "New"
+    assert made._menu_owner is not None, "the menu is still open"
+    assert made.resolve(350, 210, spend=False).element.name == "Open"
+    assert made._menu_owner is not None, "a point outside it is no press either"
+    assert made.resolve(150, 212).element.name == "New"
+
+
+def test_a_press_still_spends_the_popup_through_the_same_entry_point():
+    # The invariants the non-spending door must not have loosened: a press on an
+    # item uses the layout up, and a press outside dismisses the menu.
+    made = popup_resolver()
+    made.resolve(30, 20)
+    made.session.close_popup()
+    assert made.resolve(150, 212, spend=True).element.name == "New"
+    assert made._menu_owner is None
+    made.session.popup_open = True
+    made.session._place_popup()
+    made.resolve(30, 20)
+    made.resolve(350, 210)
+    assert made._menu_owner is None
+
+
+def test_escape_dismisses_the_popup_a_later_click_must_not_be_named_from():
+    """The fourth case neither of the first three rules covered.
+
+    A press outside dismisses, a press on an item spends, an observation does
+    neither -- and a keystroke was filed under the third, which is right for
+    every key that works a menu and wrong for the one that closes it. Escape
+    closes a popup in every toolkit, so the layout outlived its popup and a
+    click on the toolbar button that was underneath, inside the same
+    rectangle and inside `POPUP_MEMORY_SECONDS`, came back named for a menu
+    item that no longer existed.
+    """
+    made = popup_resolver()
+    made.resolve(30, 20)
+    made.session.close_popup()
+    made.popup_dismissed_by("Escape")
+    made.resolve_keyboard(150, 212)
+    target = made.resolve(150, 212)
+    assert (target.element.role, target.element.name) == ("button", "Open")
+    assert made._menu_owner is None
+
+
+def test_escape_that_left_a_parent_menu_open_keeps_the_layout():
+    # Escape on an open submenu closes that submenu and leaves the menu it came
+    # from on screen, so the dismissal is checked against the popup rather than
+    # assumed: the items are still showing, and the click that then chooses from
+    # them is consumed once they have closed in their turn.
+    made = popup_resolver()
+    made.resolve(30, 20)
+    made.popup_dismissed_by("Escape")
+    assert made._menu_owner is not None, "the menu it came from is still open"
+    made.session.close_popup()
+    assert made.resolve(150, 212).element.name == "New"
+
+
+def test_a_key_that_works_a_menu_rather_than_closing_one_dismisses_nothing():
+    # The rule the non-spending keystroke exists for, unchanged: File, Down,
+    # click New. An arrow key is consumed with the popup already closed under
+    # a recorder running behind live input, and it must not be read as a
+    # dismissal on that account.
+    made = popup_resolver()
+    made.resolve(30, 20)
+    made.session.close_popup()
+    for key in ("Down", "Up", "Home", "a", "Return"):
+        made.popup_dismissed_by(key)
+    assert made._menu_owner is not None, "the menu is still open"
+    assert made.resolve(150, 212).element.name == "New"
+
+
+def test_a_dismissal_with_no_popup_remembered_is_harmless():
+    made = popup_resolver(popup_open=False)
+    made.popup_dismissed_by("Escape")
     assert made.resolve(150, 212).element.name == "Open"
 
 
@@ -3330,6 +3454,40 @@ def test_focus_on_a_pidless_window_backend_is_owned_by_ancestry_title():
     assert target is not None
     assert target.element.name == "Search"
     assert target.window.title == "Target"
+
+
+def test_pidless_title_ownership_ignores_a_trailing_space_on_either_side():
+    # The same KDE caption, on the window side this time: `session.windows()`
+    # hands over the title as the compositor published it, so the ancestry name
+    # and the window title can differ by whitespace alone. Both sides are
+    # stripped before they are compared, the way `_path_toplevel` does it.
+    frame = FakeElement("frame", "Target", pid=77)
+    element = FakeElement("entry", "Search", pid=77, parent=frame)
+    windows = [
+        FakeWindow(title="Other", pid=None),
+        FakeWindow(title="Target ", pid=None),
+    ]
+    target = focus_resolver(element, windows=windows, wayland=True).focused()
+    assert target is not None
+    assert target.element.name == "Search"
+    assert target.window.title == "Target"
+
+
+def test_focus_picks_the_right_window_though_its_caption_has_a_trailing_space():
+    # `_best_owner`'s own comparison, which decides between the windows of one
+    # process: zenity's dialog and its "zenity" window both answer by pid, and a
+    # trailing space in the caption sent the answer back to "whichever came
+    # first" -- the exact failure that comparison was written to end.
+    entry = FakeElement("entry", "Name", pid=77)
+    entry.parent = FakeElement("dialog", "Recorder Check", pid=77)
+    made = focus_resolver(
+        entry,
+        windows=[
+            FakeWindow(title="zenity", pid=77),
+            FakeWindow(title="Recorder Check ", pid=77),
+        ],
+    )
+    assert made.focused().window.title == "Recorder Check"
 
 
 def test_pidless_title_ownership_is_wayland_only():

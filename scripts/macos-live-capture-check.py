@@ -48,15 +48,15 @@ if sys.platform != "darwin":
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import pyguitest  # noqa: E402
-from pyguitest import Role  # noqa: E402
+import pyguitest
+from pyguitest import Role
 
-from pyguitest_recorder.analyzer import infer_synchronization  # noqa: E402
-from pyguitest_recorder.backends.macos import unavailable_reason  # noqa: E402
-from pyguitest_recorder.config import Settings  # noqa: E402
-from pyguitest_recorder.generator import generate, validate  # noqa: E402
-from pyguitest_recorder.model import Origin, Recording  # noqa: E402
-from pyguitest_recorder.recorder import Recorder  # noqa: E402
+from pyguitest_recorder.analyzer import infer_synchronization
+from pyguitest_recorder.backends.macos import unavailable_reason
+from pyguitest_recorder.config import Settings
+from pyguitest_recorder.generator import generate, validate
+from pyguitest_recorder.model import Origin, Recording
+from pyguitest_recorder.recorder import Recorder
 
 PROBE_SCRIPT = Path(__file__).resolve().with_name("macos_probe_window.py")
 

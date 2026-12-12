@@ -128,7 +128,7 @@ def _evdev() -> ModuleType:
     # on a BSD box with no X server to fall back from.
     try:
         import evdev  # noqa: PLC0415
-    except Exception as exc:  # noqa: BLE001 - any import failure means no evdev
+    except Exception as exc:
         raise CaptureUnavailable(
             "python-evdev is not installed or not usable on this platform"
         ) from exc
@@ -721,14 +721,38 @@ class WaylandCaptureBackend:
         return pending_from(self._queue)
 
     def drain(self) -> Iterator[RawEvent]:
-        """Yield what is already buffered, without blocking."""
-        while True:
+        """Yield what is already buffered, without blocking.
+
+        The queue is read once, up to the size it had when the first event
+        was asked for -- this is a generator, so `qsize()` runs at the first
+        `next()` rather than at the call, the same laziness
+        `cosmic.window_events` spells out on pyguitest's side. Microseconds
+        apart in practice, and measured: a 400-event backlog handed over as
+        402.
+
+        That bound is the one every sibling backend keeps (see x11's `drain`
+        for the full rationale), and here it is also what ends an interrupted
+        run at the interrupt: on Wayland `cooperative_interrupts` is False,
+        so Ctrl-C reaches the recorder's tail collection while the reader
+        thread is still capturing -- `stop` runs only in the command line's
+        own finally -- and draining until Empty absorbed post-interrupt input
+        for as long as input kept coming. Measured against live evdev with a
+        producer still typing: bounded, 402 events in 1.49s and the rest left
+        in the queue; unbounded, 5043 events and still going at a 16s safety
+        cutoff.
+
+        The end-of-stream marker is put back rather than swallowed, so a
+        reader that calls `events` afterwards still terminates.
+        """
+        for _ in range(self._queue.qsize()):
             try:
                 item = self._queue.get_nowait()
-            except queue.Empty:
+            except queue.Empty:  # pragma: no cover - qsize raced a consumer
                 return
-            if item is not None:
-                yield item
+            if item is None:
+                self._queue.put(None)
+                return
+            yield item
 
     def stop(self) -> None:
         """Stop the reader and release the devices. Safe to call more than once.
@@ -838,7 +862,7 @@ class WaylandCaptureBackend:
         try:
             sel = selectors.DefaultSelector()
             self._reader_loop(sel)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - thread boundary, recorded
             self._failure = exc
             self.notes.append(
                 "capture stopped early: the reader failed with "
@@ -1150,27 +1174,30 @@ class WaylandCaptureBackend:
         wins over the delta-tracked `_pos`; otherwise the tracked position, or
         (0, 0) before anything is known.
 
-        Converted to logical coordinates on the way out -- see `set_scale`.
-        The tracking itself stays physical, because that is the space the
-        devices and the DRM mode speak and the space `_scale_abs` and the
-        delta clamp have to work in; this is the one boundary where events
-        leave for consumers that speak the other one.
+        Both sources are converted to logical coordinates on the way out --
+        see `set_scale`. The tracking itself stays physical, because that is
+        the space the devices and the DRM mode speak and the space
+        `_scale_abs` and the delta clamp have to work in; this is the one
+        boundary where events leave for consumers that speak the other one.
+
+        The cursor source goes through the same conversion, and what that
+        rests on is a measurement rather than a symmetry: on Mutter -- the
+        one compositor whose ScreenCast stream this opt-in has been run
+        against -- `spa_meta_cursor.position` arrives in *physical* pixels,
+        the same space the track works in. Other portals' stream spaces are
+        unmeasured, so this is the right default for the case that has been
+        checked rather than a settled fact about every compositor. The
+        alternative was worse in a way nothing downstream could see: leaving
+        this path alone stamped physical coordinates into a recording whose
+        every other coordinate was logical -- two spaces in one session --
+        and the recorder's own scale note tells the reader that captured
+        coordinates were converted.
         """
         if self._cursor is not None:
             pos = self._cursor.position()
             if pos is not None:
                 self._cursor_stamped = True
-                # NOT converted. `_to_logical` divides by the compositor
-                # scale, which is right for the delta/absolute track below
-                # because that is built from DRM physical pixels -- but this
-                # comes from `spa_meta_cursor.position` on a ScreenCast
-                # stream, in that stream's own space, and nothing here has
-                # established whether that space is physical or logical. On
-                # a 200% session, dividing a position that was already
-                # logical would halve a correct answer. Left alone until the
-                # space is measured: the cursor path's own origin/scale
-                # mapping is an open question either way.
-                return pos
+                return self._to_logical(*pos)
         if self._pos is None:
             return 0, 0
         return self._to_logical(*self._pos)
@@ -1207,7 +1234,7 @@ class WaylandCaptureBackend:
         if self._xkb is not None:
             # xkb tracks every modifier itself (Shift, AltGr/level3, Caps) and
             # decodes under the session's real layout; feed it every key.
-            keysym, text = self._xkb.key(code, pressed)
+            keysym, text, base = self._xkb.key(code, pressed)
         else:
             from ._evdev_keysyms import keysym_and_text  # noqa: PLC0415
 
@@ -1215,6 +1242,10 @@ class WaylandCaptureBackend:
                 self._held_shift = pressed
             keysym, text = keysym_and_text(code, self._held_shift)
             text = text if pressed else ""
+            # No second spelling from the fixed table: its keysym column is
+            # the unshifted name already -- the shift pair only moves the
+            # *text*, which is the opposite of what xkb does above.
+            base = ""
         # Stamped with the pointer, exactly as the button branch above is, and
         # for a reason that is not about this backend: three decisions in the
         # analyzer read a *key* event's coordinates. `inspect(raw.x, raw.y,
@@ -1235,6 +1266,10 @@ class WaylandCaptureBackend:
                 y=y,
                 screen=self._screen,
                 keysym=keysym,
+                # Only where the two differ, which is a shifted character and
+                # nothing else -- the same shape the x11 backend's `_key`
+                # uses, and see `RawEvent.base_keysym` for who wants which.
+                base_keysym=None if not base or base == keysym else base,
                 text=text,
             )
         )

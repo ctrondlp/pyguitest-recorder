@@ -196,7 +196,7 @@ _CE_BOUNDP = _CB(None, C.c_void_p, C.c_uint32, C.c_uint32, C.c_void_p)
 
 
 class _StreamEvents(C.Structure):
-    _fields_ = [  # noqa: RUF012 - a fixed C ABI layout, not mutable state
+    _fields_ = [
         ("version", C.c_uint32),
         ("destroy", _EV_VOID),
         ("state_changed", _EV_STATE),
@@ -213,7 +213,7 @@ class _StreamEvents(C.Structure):
 
 
 class _CoreEvents(C.Structure):
-    _fields_ = [  # noqa: RUF012 - a fixed C ABI layout, not mutable state
+    _fields_ = [
         ("version", C.c_uint32),
         ("info", _EV_PTR),
         ("done", _CE_DONE),

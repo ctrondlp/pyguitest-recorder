@@ -26,8 +26,11 @@ from pyguitest_recorder.model import (
     Assertion,
     Click,
     ElementRef,
+    MouseMove,
+    Pause,
     Recording,
     Target,
+    TextInput,
     WindowRef,
     describe_assertion,
 )
@@ -882,6 +885,217 @@ def test_no_trim_arguments_returns_every_event_unchanged():
     assert _trimmed_events(events, trim_from=None, trim_to=None, drop=None) == events
 
 
+class TestTrimmingARunOfTyping:
+    """`--to` is advertised as the remedy for a tail recorded by accident.
+
+    A run of typing is stored as one coalesced `TextInput` stamped at its
+    *first* character, and nothing in the session file says when it ended --
+    the normalizer tracks that while the run is open and does not carry it
+    onto the event, and the raw stream that would have the per-key timing is
+    refused outright alongside a trim. So a run that began before the cut
+    compared as "before the cut" and kept every character typed after it: the
+    exact tail the flag exists to remove, in the script, in clear.
+    """
+
+    def _events(self, typed_at=5.0, then_at=20.0):
+        window = WindowRef(
+            title="Example", app_id="org.example.App", geometry=(0, 0, 800, 600)
+        )
+        target = Target(x=10, y=20, window=window)
+        recording = Recording()
+        recording.add(Click(timestamp=0.0, target=target))
+        recording.add(TextInput(timestamp=typed_at, text="hunter2", target=target))
+        recording.add(Click(timestamp=then_at, target=target))
+        return recording.events
+
+    def test_a_run_that_may_have_outlived_the_cut_is_dropped_whole(self):
+        notes = []
+        kept = _trimmed_events(
+            self._events(), trim_from=None, trim_to=10.0, drop=None, warn=notes.append
+        )
+        assert not [e for e in kept if isinstance(e, TextInput)]
+        assert [e.timestamp for e in kept] == [0.0]
+        assert notes and "run of typing" in notes[0]
+        assert "--to" in notes[0]
+        # The note must not carry what it withheld.
+        assert "hunter2" not in notes[0]
+
+    def test_a_run_the_recording_proves_was_over_is_kept(self):
+        # The next event that is not a pointer rest is stamped at or after the
+        # run's last character -- the normalizer flushes pending text before
+        # emitting one -- so a later event inside the window is proof the whole
+        # run is inside it too.
+        notes = []
+        kept = _trimmed_events(
+            self._events(typed_at=5.0, then_at=7.0),
+            trim_from=None,
+            trim_to=10.0,
+            drop=None,
+            warn=notes.append,
+        )
+        assert [e.timestamp for e in kept] == [0.0, 5.0, 7.0]
+        assert notes == []
+
+    def test_a_rest_is_no_proof_that_the_typing_stopped(self):
+        # A hover is deliberately not ended by typing, so it is emitted with a
+        # timestamp that can precede the run it follows in the list -- which
+        # makes it the one event kind that says nothing about when the run
+        # ended.
+        window = WindowRef(title="Example", app_id="org.example.App")
+        events = self._events()
+        events.insert(
+            2,
+            MouseMove(
+                timestamp=6.0,
+                dwell=1.0,
+                target=Target(x=1, y=2, window=window),
+            ),
+        )
+        kept = _trimmed_events(events, trim_from=None, trim_to=10.0, drop=None)
+        assert not [e for e in kept if isinstance(e, TextInput)]
+
+    def test_from_says_what_it_cut_in_half(self):
+        # The same impossibility from the other side: the characters typed
+        # after `--from` cannot be separated from the ones before it, so the
+        # run goes whole -- which is a loss of the kept window, and is said.
+        notes = []
+        kept = _trimmed_events(
+            self._events(), trim_from=10.0, trim_to=None, drop=None, warn=notes.append
+        )
+        assert not [e for e in kept if isinstance(e, TextInput)]
+        assert notes and "run of typing" in notes[0]
+        assert "--from" in notes[0]
+
+    def test_the_two_flags_give_different_reasons_for_the_same_drop(self):
+        """One sentence cannot carry both reasons, because they are opposites.
+
+        Dropping a straddling run under `--to` is a *withholding*: the
+        characters are past the cut and must not survive it. Dropping the same
+        run under `--from` is a *loss*: those characters are inside the window
+        the user asked to keep, and they go only because they cannot be
+        separated from the ones before it. The shared message gave the `--to`
+        reason for both, so a `--from` note told the reader the opposite of why
+        their text had gone.
+        """
+        to_notes: list[str] = []
+        from_notes: list[str] = []
+        _trimmed_events(
+            self._events(),
+            trim_from=None,
+            trim_to=10.0,
+            drop=None,
+            warn=to_notes.append,
+        )
+        _trimmed_events(
+            self._events(),
+            trim_from=10.0,
+            trim_to=None,
+            drop=None,
+            warn=from_notes.append,
+        )
+        assert "must not leave behind" in to_notes[0]
+        assert "must not leave behind" not in from_notes[0]
+        assert "asked to keep" in from_notes[0]
+        assert "asked to keep" not in to_notes[0]
+        # Neither reason may quote what it dropped, whichever flag cut it.
+        for note in (*to_notes, *from_notes):
+            assert "hunter2" not in note
+
+    def test_from_says_nothing_about_a_run_that_was_over_before_it(self):
+        notes = []
+        _trimmed_events(
+            self._events(typed_at=5.0, then_at=7.0),
+            trim_from=10.0,
+            trim_to=None,
+            drop=None,
+            warn=notes.append,
+        )
+        assert notes == []
+
+    def test_regenerating_with_to_leaves_the_tail_out_of_the_script(
+        self, tmp_path, capsys
+    ):
+        recording = Recording(events=self._events())
+        path = tmp_path / "typed.json"
+        recording.save(path)
+        out = tmp_path / "s.py"
+        code = main(
+            [
+                "--regenerate",
+                str(path),
+                "--to",
+                "10",
+                "-o",
+                str(out),
+                "--config",
+                str(_empty(tmp_path)),
+            ]
+        )
+        assert code == 0
+        assert "hunter2" not in out.read_text()
+        assert "run of typing" in capsys.readouterr().err
+
+
+class TestTrimmingAPauseThatStraddlesTheCut:
+    """A pause is a span, and `--to` cuts across it.
+
+    Its `seconds` is how long the recording waited there, so a pause that
+    began before the cut and ended after it kept its whole wait -- the script
+    sleeping through time the trim was asked to remove.
+    """
+
+    def _events(self):
+        window = WindowRef(title="Example", app_id="org.example.App")
+        recording = Recording()
+        recording.add(Click(timestamp=0.0, target=Target(x=1, y=2, window=window)))
+        recording.add(Pause(timestamp=5.0, seconds=30.0))
+        recording.add(Click(timestamp=35.0, target=Target(x=3, y=4, window=window)))
+        return recording.events
+
+    def test_its_wait_is_clamped_to_the_cut(self):
+        notes = []
+        events = self._events()
+        kept = _trimmed_events(
+            events, trim_from=None, trim_to=10.0, drop=None, warn=notes.append
+        )
+        pause = next(e for e in kept if isinstance(e, Pause))
+        assert pause.seconds == 5.0
+        assert notes and "pause" in notes[0]
+        # Clamped on a copy: the recording handed in is not rewritten.
+        assert next(e for e in events if isinstance(e, Pause)).seconds == 30.0
+
+    def test_a_pause_the_cut_barely_entered_is_dropped_not_zeroed(self):
+        """A wait of under a millisecond is no wait, and must not be emitted as one.
+
+        `seconds` is rounded to three places, so a cut falling less than half a
+        millisecond into a pause clamped it to `0.0` -- and the generator
+        renders a Pause unconditionally, so the script got
+        `gui.wait(0.00)` under a comment saying there was nothing to
+        synchronize on. Nothing waits, the line is noise, and the note read
+        "the script waits 0s there rather than the 30s recorded". A pause with
+        nothing left inside the window is dropped, and the note says so.
+        """
+        notes: list[str] = []
+        kept = _trimmed_events(
+            self._events(),
+            trim_from=None,
+            trim_to=5.0004,
+            drop=None,
+            warn=notes.append,
+        )
+        assert not [event for event in kept if isinstance(event, Pause)]
+        assert notes and "dropped" in notes[0]
+        assert "waits 0" not in notes[0]
+
+    def test_a_pause_inside_the_window_is_untouched(self):
+        notes = []
+        kept = _trimmed_events(
+            self._events(), trim_from=None, trim_to=40.0, drop=None, warn=notes.append
+        )
+        assert next(e for e in kept if isinstance(e, Pause)).seconds == 30.0
+        assert notes == []
+
+
 def test_regenerate_with_from_drops_the_early_fumbling(multi_saved, tmp_path):
     out = tmp_path / "s.py"
     main(
@@ -940,6 +1154,96 @@ def test_an_invalid_drop_index_is_reported_not_a_traceback(
     )
     assert code == 2
     assert "out of range" in capsys.readouterr().err
+
+
+def _recorder_holding(recording):
+    """A `Recorder` stand-in whose `run()` hands back a recording already made.
+
+    For the questions about what `_record` does with a recording *after* the
+    capture has finished, which is where nothing may be thrown away.
+    """
+
+    class FakeRecorder:
+        unstopped_presses = 0
+
+        def __init__(self, settings):
+            self.settings = settings
+            self.on_stop_progress = None
+            self.on_check = None
+            self.on_lag = None
+            self.recording = recording
+
+        def start(self):
+            pass
+
+        def run(self):
+            return recording
+
+        def stop(self):
+            pass
+
+    return FakeRecorder
+
+
+class TestAnOutOfRangeDropIndexOnTheRecordPath:
+    """A just-captured recording is not thrown away over a bad index.
+
+    `--drop` indexes the event list, and nobody can know how long that list is
+    until the recording has ended -- so an index that turns out to be past the
+    end is an ordinary mistake, made before the fact. Raised on the record
+    path it cost the whole session: exit 2 with the script unwritten and the
+    session file unsaved, from a recording that had already been performed.
+    """
+
+    def _run(self, tmp_path, capsys, drop):
+        from pyguitest_recorder import cli
+
+        out = tmp_path / "s.py"
+        session = tmp_path / "s.json"
+        code = cli.main(
+            [
+                "--drop",
+                drop,
+                "-o",
+                str(out),
+                "--save-session",
+                str(session),
+                "--absolute-coordinates",
+                "--config",
+                str(_empty(tmp_path)),
+            ]
+        )
+        return code, out, session, capsys.readouterr().err
+
+    def test_the_index_is_warned_about_and_everything_is_kept(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        from pyguitest_recorder import cli
+
+        recording = _clicks(((10, 20), 0.0), ((30, 40), 5.0))
+        monkeypatch.setattr(cli, "Recorder", _recorder_holding(recording))
+        code, out, session, err = self._run(tmp_path, capsys, "99")
+        assert code == 0
+        assert "out of range" in err
+        assert "99" in err
+        source = out.read_text()
+        assert "gui.move_mouse(10, 20)" in source
+        assert "gui.move_mouse(30, 40)" in source
+        assert Recording.load(session).events
+
+    def test_the_valid_indices_in_the_same_list_still_drop(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        from pyguitest_recorder import cli
+
+        recording = _clicks(((10, 20), 0.0), ((30, 40), 5.0))
+        monkeypatch.setattr(cli, "Recorder", _recorder_holding(recording))
+        code, out, _, err = self._run(tmp_path, capsys, "0,99")
+        assert code == 0
+        assert "out of range" in err
+        source = out.read_text()
+        assert "gui.move_mouse(10, 20)" not in source
+        assert "gui.move_mouse(30, 40)" in source
 
 
 def test_drop_parses_a_comma_separated_list():
@@ -1736,3 +2040,31 @@ class TestWhatEmitSaysAboutExclusionAndMotion:
         err = capsys.readouterr().err
         assert "no route to render" in err
         assert "--record-motion" in err
+
+    def test_a_recording_of_hovers_alone_still_has_no_route(self, capsys):
+        # The common case this note exists for, and the one it stayed silent
+        # in: hovers are recorded by default, they are MouseMoves, and the
+        # generator folds only *dwell-less* runs into a drawn route -- so a
+        # session whose every move is a rest renders every move as a teleport
+        # while the recording looks, to a test for any MouseMove at all, like
+        # it holds a route.
+        recording = self._recording()
+        window = WindowRef(title="Editor", app_id="org.x.Editor", pid=9)
+        recording.add(
+            MouseMove(
+                timestamp=3.0,
+                dwell=1.5,
+                target=Target(x=30, y=40, window=window),
+            )
+        )
+        self._emit(Settings(motion="recorded", record_motion=False), recording)
+        assert "no route to render" in capsys.readouterr().err
+
+    def test_a_recording_that_really_holds_a_route_says_nothing(self, capsys):
+        recording = self._recording()
+        window = WindowRef(title="Editor", app_id="org.x.Editor", pid=9)
+        recording.add(
+            MouseMove(timestamp=3.0, target=Target(x=30, y=40, window=window))
+        )
+        self._emit(Settings(motion="recorded", record_motion=False), recording)
+        assert "no route to render" not in capsys.readouterr().err

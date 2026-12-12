@@ -20,7 +20,7 @@ import stat
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -35,7 +35,9 @@ from .model import (
     Event,
     MouseMove,
     Origin,
+    Pause,
     Recording,
+    TextInput,
     describe_assertion,
     excluded,
 )
@@ -802,7 +804,16 @@ def _record(
             f"{'them' if presses > 1 else 'it'} if that was a missed attempt.",
             file=sys.stderr,
         )
-    return _emit(recording, settings, trim_from=trim_from, trim_to=trim_to, drop=drop)
+    return _emit(
+        recording,
+        settings,
+        trim_from=trim_from,
+        trim_to=trim_to,
+        drop=drop,
+        # The recording has already been made: a bad `--drop` index must not
+        # be allowed to refuse the run and take it with it. See `_emit`.
+        strict_drop=False,
+    )
 
 
 def _regenerate(
@@ -921,10 +932,20 @@ def _warn_motion_without_waypoints(recording: Recording, settings: Settings) -> 
     a capture that recorded no pointer movement at all, because the
     interaction was clicks on already-hovered controls -- names a flag
     already in effect and leaves them with no next step.
+
+    What counts as a route is a *dwell-less* move, which is the generator's own
+    rule: `_group_motion` folds runs of those into one drawn movement and never
+    a move that is a rest (a hover carries a dwell and stands on its own). A
+    test for any `MouseMove` at all was therefore satisfied by hovers, which
+    are recorded by default -- so the warning stayed silent in exactly the
+    common case it exists for: a session of clicks and rests, every move
+    rendering as a teleport, under a `motion` setting that promised otherwise.
     """
     if settings.motion not in ("recorded", "verbatim"):
         return
-    if any(isinstance(event, MouseMove) for event in recording.events):
+    if any(
+        isinstance(event, MouseMove) and not event.dwell for event in recording.events
+    ):
         return
     remedy = (
         "This recording holds no pointer movement to draw a route from."
@@ -940,23 +961,144 @@ def _warn_motion_without_waypoints(recording: Recording, settings: Settings) -> 
     )
 
 
+_RUN_CUT = (
+    "the run of typing that began at {began:g}s crossed {flag} and was dropped "
+    "whole, characters and all: a run is stored as one event stamped at its "
+    "first character, with no record of when it ended, so the part on either "
+    "side of the cut cannot be told apart. {why}"
+)
+"""What is said about a run of typing a trim could not cut exactly.
+
+Names when the run began and which flag cut it, and never a character of what
+it held -- nor how many there were: the point of dropping it is that the text
+does not survive the trim, and a note quoting it, or counting it, would carry
+it out by the other hand. See `_trimmed_events`.
+
+`why` is `_RUN_CUT_TO` or `_RUN_CUT_FROM`, because the two flags drop the same
+run for opposite reasons and one sentence cannot be honest about both.
+"""
+
+_RUN_CUT_TO = "A trim must not leave behind text that was typed past --to."
+"""Why a straddling run goes under `--to`: it is a withholding.
+
+The characters in question were typed after the cut, which is exactly what the
+flag is advertised to remove, so losing the ones before it as well is the
+cheaper of the two mistakes. See `_typing_ended_before`.
+"""
+
+_RUN_CUT_FROM = (
+    "Dropping it also loses characters the window asked to keep, which is a "
+    "loss rather than a withholding -- nothing on this side of the cut had to "
+    "go, it simply cannot be placed."
+)
+"""Why a straddling run goes under `--from`: it is a loss, and says so.
+
+The shared message used to give `--to`'s reason for both, so a `--from` note
+told the reader a trim "must not leave behind text that was typed past it" --
+the opposite of the truth there, where the text past the cut is the text they
+asked for. The drop is the same and the reason is not.
+"""
+
+
+def _typing_ended_before(events: list[Event], index: int, cut: float) -> bool:
+    """Whether the run of typing at `index` provably finished before `cut`.
+
+    The session file stores a coalesced run stamped at its *first* character
+    and nothing else: the normalizer knows when the run ended while it is
+    still open (`_Typed.last`) and does not carry that onto the event, and the
+    raw per-key stream that would answer it is refused outright alongside a
+    trim (see `_validate_trim`). So the end has to be bounded from the
+    recording's own shape instead of read.
+
+    Any later event that is not a pointer rest does bound it. The normalizer
+    flushes pending text before emitting a click, a key, a hotkey, a scroll, a
+    check or a pause, so each of those is stamped at or after the last
+    character of a run ahead of it in the list. A rest is the exception, and
+    deliberately so -- typing does not end a hover, so a hover is emitted with
+    the timestamp it *began* at, which can be before the typing it follows --
+    so a rest proves nothing and is not read as proof.
+
+    No such event inside the window means the run may have outlived the cut,
+    and this answers False: the caller then drops it whole rather than keep
+    characters it cannot place. That is pessimistic by design -- a run whose
+    last character really was before the cut is dropped too, where the
+    recording offers nothing to prove it -- because the cost of the two
+    mistakes is not symmetric. Keeping text typed after the cut is the leak
+    `--to` is advertised to prevent.
+    """
+    return any(
+        not isinstance(later, MouseMove) and later.timestamp < cut
+        for later in events[index + 1 :]
+    )
+
+
+def _note(what: str) -> None:
+    """Say something about the run on stderr, in the `note:` voice the rest uses.
+
+    A function rather than a `print` inline because the trim passes it down as
+    `warn`: the filter decides what had to be said, the caller decides where it
+    goes, and a test can read the notes without reading the terminal.
+    """
+    print(f"note: {what}", file=sys.stderr)
+
+
 def _trimmed_events(
     events: list[Event],
     trim_from: float | None,
     trim_to: float | None,
     drop: frozenset[int] | None,
     exclude: tuple[str, ...] = (),
+    *,
+    strict_drop: bool = True,
+    warn: Callable[[str], None] | None = None,
 ) -> list[Event]:
     """Keep only events inside [trim_from, trim_to), not in `drop`, not excluded.
+
+    Two events are spans rather than instants, and a bound that compares one
+    timestamp cuts both of them wrongly:
+
+    - A run of typing is one coalesced `TextInput` stamped at its first
+      character, so a run that began before `trim_to` compared as inside the
+      window and kept every character typed after it -- the exact tail
+      `--regenerate --to` is advertised to remove, left in the script in
+      clear. It cannot be split (see `_typing_ended_before` for why the
+      timing is not in the file at all), so a run that may have outlived the
+      cut is dropped whole and said out loud. `trim_from` gets the same
+      treatment where it has the same shape -- the run goes, and what went with
+      it is named -- but not the same *reason*, which is why the note is
+      assembled from `_RUN_CUT_TO` or `_RUN_CUT_FROM` rather than being one
+      sentence: under `--to` the drop withholds text, and under `--from` it
+      loses text the window asked to keep.
+    - A pause's `seconds` is how long the recording waited there, so a pause
+      straddling `trim_to` kept its whole wait and the script slept through
+      time the trim removed. Its wait is clamped to the cut rather than
+      dropped, since the part inside the window really was waited for.
+      `trim_from` is the one place the symmetry stops: the surviving part of a
+      pause the *start* of the window falls inside is a sleep at the very head
+      of the script, which is the spurious leading sleep `_trimmed_recording`
+      recomputes its delays to be rid of -- so that one is dropped, as it
+      always was, rather than clamped back in.
 
     `drop` indexes the *original* list, before any of this runs -- so
     `--from 8 --drop 0` always means "the very first event", not "whatever
     is first among the survivors of --from", which would make the meaning
     of one flag depend on whether another happened to run first.
 
-    An out-of-range index raises rather than being silently ignored: a
+    An out-of-range index raises where the input survives the refusal, which
+    is the `--regenerate` path: the session file is still on disk, so a
     recording that turned out to have fewer events than expected is worth
-    noticing, not trimming around quietly.
+    noticing rather than trimming around quietly, and the run can be repeated
+    with a better index. `strict_drop=False` is the capture path, where it
+    cannot raise: the length of the event list is not knowable until the
+    recording has ended, so a `--drop` given before it started is an ordinary
+    mistake -- and raising there exited 2 with the script unwritten and the
+    session unsaved, losing a recording that had already been performed to a
+    number nobody could have got right. The index is reported and ignored
+    instead; the valid ones in the same list still drop.
+
+    `warn` is where a note about what this had to do goes -- an ignored index,
+    a run of typing it could not trim exactly. None discards them, which suits
+    a caller testing the filter rather than running it.
 
     `exclude` is `Settings.exclude_windows`, applied in this same pass rather
     than in a filter of its own precisely so `drop` keeps indexing the
@@ -967,25 +1109,123 @@ def _trimmed_events(
     silently a no-op: a recording that caught a password manager's window
     rendered it into the script however the flag was spelled.
     """
-    if drop:
-        invalid = sorted(i for i in drop if i < 0 or i >= len(events))
-        if invalid:
-            raise ValueError(
-                f"--drop index out of range for a {len(events)}-event "
-                f"recording: {', '.join(map(str, invalid))}"
-            )
+    say = warn if warn is not None else _discard
+    drop = _droppable(events, drop, strict_drop=strict_drop, warn=say)
     kept = []
     for index, event in enumerate(events):
         if drop and index in drop:
             continue
         if trim_from is not None and event.timestamp < trim_from:
+            if _crosses_the_cut(events, index, trim_from):
+                # Dropped by the bound already; what is said here is that the
+                # drop took characters the window asked to keep with it -- a
+                # loss, which is why the reason differs from --to's.
+                say(
+                    _RUN_CUT.format(
+                        flag="--from", began=event.timestamp, why=_RUN_CUT_FROM
+                    )
+                )
             continue
         if trim_to is not None and event.timestamp >= trim_to:
             continue
         if excluded(event, exclude):
             continue
+        if trim_to is not None:
+            if _crosses_the_cut(events, index, trim_to):
+                # The privacy rule: nothing typed at or after the cut may
+                # survive it, and this run cannot be split, so it goes.
+                say(
+                    _RUN_CUT.format(flag="--to", began=event.timestamp, why=_RUN_CUT_TO)
+                )
+                continue
+            clamped = _clamped_to(event, trim_to, say)
+            if clamped is None:
+                continue
+            event = clamped
         kept.append(event)
     return kept
+
+
+def _discard(what: str) -> None:
+    """Say nothing. What `_trimmed_events` does with its notes given no `warn`."""
+
+
+def _droppable(
+    events: list[Event],
+    drop: frozenset[int] | None,
+    *,
+    strict_drop: bool,
+    warn: Callable[[str], None],
+) -> frozenset[int] | None:
+    """`drop` with the out-of-range indices answered for -- see `_trimmed_events`."""
+    if not drop:
+        return drop
+    invalid = sorted(i for i in drop if i < 0 or i >= len(events))
+    if not invalid:
+        return drop
+    trouble = (
+        f"--drop index out of range for a {len(events)}-event "
+        f"recording: {', '.join(map(str, invalid))}"
+    )
+    if strict_drop:
+        raise ValueError(trouble)
+    warn(
+        f"{trouble} -- ignored, since the length of a recording is not knowable "
+        "before it ends. The rest of the trim was applied and nothing else was "
+        "lost."
+    )
+    return frozenset(drop - set(invalid))
+
+
+def _crosses_the_cut(events: list[Event], index: int, cut: float) -> bool:
+    """Whether the event at `index` is a run of typing a cut falls inside.
+
+    True only for a run the recording cannot place on one side of `cut` --
+    which is the case the caller drops whole. An empty run is nothing to cut.
+    """
+    event = events[index]
+    if not isinstance(event, TextInput) or not event.text:
+        return False
+    return not _typing_ended_before(events, index, cut)
+
+
+def _clamped_to(event: Event, cut: float, warn: Callable[[str], None]) -> Event | None:
+    """`event` with a wait that ran past `cut` shortened to end there.
+
+    Only a pause has a wait of its own to shorten. A pause is a span, so the
+    cut falls *inside* it rather than before or after it: the part of the wait
+    within the window was really waited for and is kept, and the rest goes,
+    which is what trimming a tail means for a wait. Answered as a replacement
+    rather than adjusted in place, because a filter must not rewrite the
+    recording it was handed.
+
+    None where the surviving wait rounds away to nothing, which the caller
+    reads as "drop this event". `seconds` carries three decimal places, so a
+    cut falling less than half a millisecond into a pause clamped it to `0.0`
+    -- and `_emit_pause` renders a Pause unconditionally, so the script got
+    `gui.wait(0.00)` beneath a comment explaining there was nothing to
+    synchronize on. A wait that waits for nothing is not a shorter wait, it is
+    no wait: dropping it says the same thing in no lines instead of two, and
+    `_trimmed_recording` recomputes the delays afterwards, so nothing downstream
+    depends on it having been there.
+    """
+    if not isinstance(event, Pause) or event.timestamp + event.seconds <= cut:
+        return event
+    waited = round(cut - event.timestamp, 3)
+    if not waited:
+        warn(
+            f"the pause at {event.timestamp:g}s ran past --to {cut:g} with "
+            "less than a millisecond of its wait inside the window, so it is "
+            f"dropped rather than kept as a {waited:g}s wait that waits for "
+            "nothing"
+        )
+        return None
+    warn(
+        f"the pause at {event.timestamp:g}s ran past --to {cut:g}, so the "
+        f"script waits {waited:g}s there rather than the {event.seconds:g}s "
+        "recorded"
+    )
+    return dataclasses.replace(event, seconds=waited)
 
 
 def _trimmed_recording(
@@ -994,6 +1234,9 @@ def _trimmed_recording(
     trim_to: float | None,
     drop: frozenset[int] | None,
     exclude: tuple[str, ...] = (),
+    *,
+    strict_drop: bool = True,
+    warn: Callable[[str], None] | None = None,
 ) -> Recording:
     """A copy of `recording` with the trim applied and its delays recomputed.
 
@@ -1005,14 +1248,22 @@ def _trimmed_recording(
     first is zero.
     """
     # Copy each kept event before the delays are recomputed: `_trimmed_events`
-    # hands back the *same* Event objects, and `_fill_delay(force=True)`
-    # mutates `delay` in place, so without the copy the recomputation would
-    # silently rewrite the delays on the original recording's events too. The
-    # copy mirrors `from_dict`, which builds fresh events.
+    # hands back the *same* Event objects (a pause whose wait it clamped is the
+    # one exception, and copying a copy costs nothing), and
+    # `_fill_delay(force=True)` mutates `delay` in place, so without the copy
+    # the recomputation would silently rewrite the delays on the original
+    # recording's events too. The copy mirrors `from_dict`, which builds fresh
+    # events.
     kept = [
         dataclasses.replace(event)
         for event in _trimmed_events(
-            recording.events, trim_from, trim_to, drop, exclude
+            recording.events,
+            trim_from,
+            trim_to,
+            drop,
+            exclude,
+            strict_drop=strict_drop,
+            warn=warn,
         )
     ]
     trimmed = Recording(
@@ -1175,6 +1426,7 @@ def _emit(
     trim_from: float | None = None,
     trim_to: float | None = None,
     drop: frozenset[int] | None = None,
+    strict_drop: bool = True,
 ) -> int:
     """Generate, validate and write the script; report what was produced.
 
@@ -1196,6 +1448,11 @@ def _emit(
     `save_session=False`, so a regenerate never rewrites a session file and an
     already-captured recording still cannot be scrubbed in place. That is a
     deliberate refusal to overwrite the input, not an oversight here.
+
+    `strict_drop` says whether a bad `--drop` index may refuse the run -- see
+    `_trimmed_events`. The capture path passes False, because by the time this
+    runs the recording has already been performed and there is nothing to
+    repeat the run from.
     """
     trimming = trim_from is not None or trim_to is not None or bool(drop)
     # `exclude_windows` joins the trim here rather than being left to capture
@@ -1205,7 +1462,13 @@ def _emit(
     if trimming or excluding:
         before = len(recording.events)
         recording = _trimmed_recording(
-            recording, trim_from, trim_to, drop, settings.exclude_windows
+            recording,
+            trim_from,
+            trim_to,
+            drop,
+            settings.exclude_windows,
+            strict_drop=strict_drop,
+            warn=_note,
         )
         kept = len(recording.events)
         removed = before - kept

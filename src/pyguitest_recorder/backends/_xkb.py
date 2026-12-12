@@ -26,11 +26,19 @@ from __future__ import annotations
 import ctypes
 from typing import Any
 
+from .base import PORTABLE_BASE_KEYS
+
 __all__ = ["XkbTranslator", "keysym_text"]
 
 _XKB_KEY_UP = 0
 _XKB_KEY_DOWN = 1
 _EVDEV_OFFSET = 8  # xkb keycode = evdev code + 8
+
+_BASE_LEVEL = 0
+"""The shift level a key sits at with nothing held -- see `XkbTranslator.key`."""
+
+_XKB_LAYOUT_INVALID = 0xFFFFFFFF
+"""What `xkb_state_key_get_layout` answers for a key with no layout at all."""
 
 
 class _RuleNames(ctypes.Structure):
@@ -94,6 +102,35 @@ def _declare(lib: Any) -> None:
     ]
     for unref in ("xkb_state_unref", "xkb_keymap_unref", "xkb_context_unref"):
         getattr(lib, unref).argtypes = [ctypes.c_void_p]
+
+
+def _declare_levels(lib: Any) -> bool:
+    """Declare the two calls the base-level lookup needs. False if either is absent.
+
+    Deliberately not part of `_declare`, which is the set a translator cannot
+    work without: a library that lacks one of those can read no text and is
+    rightly refused outright (see `_bind`). These two are different. Without
+    them every keysym and every character still decodes exactly as before --
+    only the base spelling is unavailable -- and giving up layout-aware
+    decoding over that would trade a capability the recording needs for one
+    the chord path merely prefers. So a missing symbol answers False here and
+    `key` reports no second spelling, which is the same thing it reports for
+    the many keys that have none.
+    """
+    try:
+        lib.xkb_state_key_get_layout.restype = ctypes.c_uint32
+        lib.xkb_state_key_get_layout.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.xkb_keymap_key_get_syms_by_level.restype = ctypes.c_int
+        lib.xkb_keymap_key_get_syms_by_level.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
+        ]
+    except AttributeError:
+        return False
+    return True
 
 
 _DEAD_KEYSYM_FIRST = 0xFE50
@@ -172,8 +209,23 @@ def keysym_text(keysym: int) -> str:
     return buf.value.decode("utf-8", "replace")
 
 
+def _is_character(keysym: int) -> bool:
+    """Whether this keysym is a character rather than a key.
+
+    Asked through `keysym_text`, so a library with no keysym table answers no
+    for everything and the base-spelling guard that reads this simply never
+    fires. Control characters are not characters here, for the reason
+    `XkbTranslator.key` drops them from its own text: `Return` reports a
+    carriage return, which is a command rather than something typed.
+    """
+    text = keysym_text(keysym)
+    if not text:
+        return False
+    return not (len(text) == 1 and (ord(text) < 0x20 or ord(text) == 0x7F))
+
+
 class XkbTranslator:
-    """Translate (evdev code, pressed) to (X keysym name, typed text)."""
+    """Translate (evdev code, pressed) to (X keysym name, typed text, base name)."""
 
     def __init__(self, layout: str | None = None) -> None:
         """Build a keymap from `layout`, or from the session's XKB env if None.
@@ -182,6 +234,7 @@ class XkbTranslator:
         cannot be built, so `create` can turn either into a clean fallback.
         """
         self._lib = _bind()
+        self._levels = _declare_levels(self._lib)
         self._ctx = self._lib.xkb_context_new(0)
         if not self._ctx:
             raise ValueError("xkb_context_new failed")
@@ -204,30 +257,47 @@ class XkbTranslator:
         except (OSError, ValueError):
             return None
 
-    def key(self, evdev_code: int, pressed: bool) -> tuple[str, str]:
-        """Return (keysym name, text) for a key event, tracking modifiers.
+    def key(self, evdev_code: int, pressed: bool) -> tuple[str, str, str]:
+        """Return (keysym name, text, base keysym name) for a key event.
 
         Queried against the current modifier state and only then does the
         state advance, so a letter pressed while Shift is held reads shifted.
         A release carries no text. Modifier keys pass through like any other
         (their keysym is `Shift_L` etc.) so the caller still sees them.
+
+        The third name is the key's *base* spelling -- what this physical key
+        is called with nothing held -- and it is empty wherever there is no
+        second name worth carrying. It exists because the first two names
+        answer different questions and a chord needs the other one: Shift+=
+        resolves to the keysym `plus`, which is right for the text and is a
+        name `uinput`, `win32`, `macquartz` and the portal transport all
+        refuse, so a recorded Ctrl+Shift+= generated a `send_keys` that raised
+        on every one of them. `equal` with `shift` named beside it presses the
+        same combination on the first three. The portal is unimproved rather
+        than fixed: it takes single characters and a short table of named keys,
+        so it refuses `equal` as well -- measured, along with the whole keypad
+        and every punctuation keysym either capture table emits. See
+        `_base_spelling` for when a base is offered, and `RawEvent.base_keysym`
+        for what the caller does with it.
         """
         kc = evdev_code + _EVDEV_OFFSET
         sym = self._lib.xkb_state_key_get_one_sym(self._state, kc)
         if sym == 0:
             # NoSymbol: the active keymap has nothing on this code (a key the
             # layout does not map, a vendor extra). The US table's name -- an
-            # honest evdev-derived one -- beats emitting "0x0".
+            # honest evdev-derived one -- beats emitting "0x0". No base
+            # spelling either: that name is already an unshifted one.
             from ._evdev_keysyms import keysym_and_text  # noqa: PLC0415
 
             keysym, _ = keysym_and_text(evdev_code, False)
             self._lib.xkb_state_update_key(
                 self._state, kc, _XKB_KEY_DOWN if pressed else _XKB_KEY_UP
             )
-            return keysym, ""
-        name_buf = ctypes.create_string_buffer(64)
-        self._lib.xkb_keysym_get_name(sym, name_buf, 64)
-        keysym = name_buf.value.decode("ascii", "replace") or f"0x{sym:x}"
+            return keysym, "", ""
+        keysym = self._name(sym)
+        # Both reads happen before the state advances, which is what makes
+        # them describe the press rather than what follows it.
+        base = self._base_spelling(kc, sym, keysym)
         text = ""
         if pressed:
             text_buf = ctypes.create_string_buffer(16)
@@ -241,7 +311,88 @@ class XkbTranslator:
         # the normalizer wants printable text only, so drop C0/C1 and DEL.
         if text and (len(text) == 1 and (ord(text) < 0x20 or ord(text) == 0x7F)):
             text = ""
-        return keysym, text
+        return keysym, text, base
+
+    def _name(self, keysym: int) -> str:
+        """One keysym's X11 name, or its hex value where the library has none."""
+        buf = ctypes.create_string_buffer(64)
+        self._lib.xkb_keysym_get_name(keysym, buf, 64)
+        return buf.value.decode("ascii", "replace") or f"0x{keysym:x}"
+
+    def _base_spelling(self, kc: int, sym: int, keysym: str) -> str:
+        """This key's unshifted name, where offering one is sound. "" otherwise.
+
+        Level 0 of the layout the key was pressed in -- the xkb analogue of
+        the x11 backend's "index 0 of the active group", and a more portable
+        answer than that one for AltGr: X11 switches *group* for the third
+        level, so its base there is the AltGr keysym itself (`at`), while xkb
+        keeps one layout and answers `q`, which is the name every replay
+        backend accepts.
+
+        Offered where both the resolved keysym and the base one name a
+        character, which is not fussiness -- it is what keeps a key whose
+        level was chosen by something other than Shift or AltGr from being
+        renamed to a different key. Num Lock is the case that proves it:
+        measured here, the keypad 7 with Num Lock on resolves to `KP_7` and
+        types '7', while level 0 of that key is `KP_Home` -- its other
+        legend, not an unshifted spelling of this one. Carried as a base it
+        would have renamed a recorded Ctrl+KP_7 to a key uinput and win32
+        have no name for at all. `KP_Home` names no character; `equal`, `2`
+        and `q` do.
+
+        And offered for a pair of *named* keys where the base is one every
+        replay backend accepts -- `PORTABLE_BASE_KEYS`. Shift+Tab is the case
+        that needs it: measured on a 'us' keymap it resolves to
+        `ISO_Left_Tab`, a name pyguitest's uinput, win32 and macquartz
+        backends all refuse, where `Tab` with `shift` named beside it presses
+        the same combination everywhere. Nothing in the keysyms separates that
+        pair from the keypad's, so what separates them is whether the base can
+        be pressed at all.
+
+        The level lookup is therefore paid on every key rather than on
+        characters alone -- two in-process libxkbcommon calls beside the three
+        `key` already makes.
+
+        The known limit of the character rule is a layout whose extra levels
+        are reached by a modifier this pipeline does not name -- Neo's
+        `ISO_Level5_Shift`, which `MODIFIERS` has no entry for. There the
+        base is a character too, so it is offered, and the chord then names
+        the base key without the level modifier that reached it. The
+        alternative is the level-5 keysym, which no scancode backend can
+        press either; neither answer replays, and this one at least presses
+        the right physical key.
+        """
+        if not self._levels:
+            return ""
+        base_sym = self._base_keysym(kc)
+        if base_sym in (0, sym):
+            return ""
+        base = self._name(base_sym)
+        if base == keysym:
+            return ""
+        if _is_character(sym) and _is_character(base_sym):
+            return base
+        return base if base in PORTABLE_BASE_KEYS else ""
+
+    def _base_keysym(self, kc: int) -> int:
+        """The keysym at level 0 of this key's active layout, or 0 if unanswerable.
+
+        Zero for every way the question can fail -- a key with no layout, a
+        level the keymap leaves empty, a library whose answer is a null
+        pointer -- because the caller treats "no base keysym" and "the base
+        keysym is this same key" identically, and neither is an error worth
+        failing a recording over.
+        """
+        layout = self._lib.xkb_state_key_get_layout(self._state, kc)
+        if layout == _XKB_LAYOUT_INVALID:
+            return 0
+        syms = ctypes.POINTER(ctypes.c_uint32)()
+        count = self._lib.xkb_keymap_key_get_syms_by_level(
+            self._keymap, kc, layout, _BASE_LEVEL, ctypes.byref(syms)
+        )
+        if count < 1 or not syms:
+            return 0
+        return int(syms[0])
 
     def close(self) -> None:
         """Release the keymap, state and context."""

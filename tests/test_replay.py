@@ -133,7 +133,11 @@ def _replay(source, backend, monkeypatch):
     session = pyguitest.Session(backend, pyguitest.detect())
     monkeypatch.setattr(pyguitest, "connect", lambda *a, **k: session)
     monkeypatch.setattr("time.sleep", lambda _seconds: None)
-    exec(compile(source, "<generated>", "exec"), {"__name__": "__main__"})
+    # Executing generated source *is* the test: `validate()` above checks
+    # what the script says, this checks what it does when run.
+    exec(  # noqa: S102
+        compile(source, "<generated>", "exec"), {"__name__": "__main__"}
+    )
     return session
 
 

@@ -22,7 +22,16 @@ class FakeResolver:
         self.focus = focus
         self.focus_calls = 0
 
-    def resolve(self, x, y, screen=0, when=None):
+    def resolve(self, x, y, screen=0, when=None, *, spend=True):
+        """The target at this point. `spend` is accepted and ignored.
+
+        Part of the protocol's signature rather than a convenience: `spend`
+        says whether a press happened here, and the real resolver answers it
+        by forgetting or keeping an open popup's remembered layout. This fake
+        remembers no layout, so there is nothing for it to spend -- but it
+        has to *accept* the argument, or every caller that correctly passes
+        it fails here instead of being checked.
+        """
         element = None
         for rect, ref in self.elements:
             ex, ey, ew, eh = rect

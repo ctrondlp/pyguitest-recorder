@@ -1,0 +1,29 @@
+# Watches the GitHub Actions this repo's workflow runs and opens a PR when one
+# of them releases a new major. The `publish` job can mint a PyPI credential
+# via OIDC (Trusted Publishing), so the actions it executes deserve the
+# scrutiny a dependency bump gets -- and these are deliberately version-tag
+# pins rather than hash pins, so this watcher is what keeps a bump a reviewed
+# event instead of a silent jump under a moving tag.
+#
+# What it does not cover, so nobody reads this file as more protection than it
+# is. The refs here are bare majors (`actions/checkout@v5`), and that ref
+# already follows v5.1 to v5.2, so Dependabot has nothing to open a PR about
+# until v6 exists -- this fires on majors, not on patch releases. And it
+# cannot touch a *branch* ref at all: `pypa/gh-action-pypi-publish@release/v1`
+# is a branch, which is to say the most privileged action in the workflow is
+# the one thing on this list no watcher can report a version change for.
+#
+# Scoped to Actions only: the one runtime dependency is pyguitest, whose floor
+# is pinned deliberately and moves with `PROFILE`/`FLOOR` as a five-file
+# decision (see AGENTS.md), and the `dev` extra is floor-pinned with the exact
+# versions living in CI's lint job. A bot proposing numbers for either would be
+# proposing to break the thing those pins exist to state.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      # Monday, like the nightly jobs' reasoning in ci.yml: a bump lands at
+      # the start of a week rather than in the middle of a release.
+      day: monday

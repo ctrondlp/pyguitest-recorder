@@ -40,7 +40,7 @@ def collect_atspi(effects: list, duration: int) -> None:
         try:
             name = src.get_name() if src else None
             role = src.get_role_name() if src else None
-        except Exception:
+        except Exception:  # noqa: BLE001 - a dead object mid-walk is ordinary
             name = role = None
         effects.append(
             # time.monotonic, not time.time: the backend rebases every input

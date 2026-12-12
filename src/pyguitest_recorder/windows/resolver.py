@@ -154,6 +154,17 @@ closes the popup, so by then it is usually gone. What this bounds is how long a
 layout can outlive the popup it described: a click on whatever was beneath the
 popup, later, must not be answered with a menu item."""
 
+POPUP_DISMISS_KEYS = frozenset({"Escape"})
+"""Keys whose whole job is to close an open popup -- see `popup_dismissed_by`.
+
+Escape alone, and deliberately: it cancels a menu in every toolkit, which is
+what makes "this key closed the popup" a fact about the key rather than a
+guess. Return also closes a menu, by *choosing* from it, and is left out --
+the item it chose is named by that keystroke and there is no later click for a
+stale layout to mislead, while a Return typed into an entry inside a drop-down
+closes nothing. A key not named here is still an observation and still leaves
+the layout in play, which is what keeps File, Down, click New working."""
+
 EXTENTS_SLACK = 8
 """Pixels an element may lie outside its window before it is disbelieved.
 
@@ -468,13 +479,26 @@ class ContextResolver(Protocol):
     """Answers what a screen coordinate points at."""
 
     def resolve(
-        self, x: int, y: int, screen: int = 0, when: float | None = None
+        self,
+        x: int,
+        y: int,
+        screen: int = 0,
+        when: float | None = None,
+        *,
+        spend: bool = True,
     ) -> Target:
         """Return the target at this point, with whatever context is available.
 
         `when` is the capture-clock timestamp of the event being resolved,
         used only by a resolver that reads a time-stamped side channel (the
         native-Wayland effect log) to name a click; ignored otherwise.
+
+        `spend` says whether this point was *pressed*. It is the one question
+        an open popup's remembered layout turns on -- see
+        `DesktopResolver._popup_at` -- and the default is the press this method
+        was written for. Every caller resolving a point nothing was pressed at
+        (a scroll, a typed run's pointer fallback) must pass False, or the menu
+        a later click chooses from is forgotten before that click arrives.
         """
 
     def resolve_window(self, x: int, y: int, screen: int = 0) -> Target:
@@ -510,6 +534,8 @@ class NullResolver:
         y: int,
         screen: int = 0,
         when: float | None = None,  # noqa: ARG002 - protocol arg; this floor has no use for it
+        *,
+        spend: bool = True,  # noqa: ARG002 - protocol arg; nothing here is spent
     ) -> Target:
         """Return the point with no context attached."""
         return Target(x=x, y=y, screen=screen)
@@ -985,7 +1011,13 @@ class DesktopResolver:
         return self._bridge_disabled
 
     def resolve(
-        self, x: int, y: int, screen: int = 0, when: float | None = None
+        self,
+        x: int,
+        y: int,
+        screen: int = 0,
+        when: float | None = None,
+        *,
+        spend: bool = True,
     ) -> Target:
         """Return the window and element under this point.
 
@@ -999,8 +1031,16 @@ class DesktopResolver:
 
         `when` is the press's capture timestamp, read only on native Wayland to
         consult the effect log for the widget the press acted on.
+
+        `spend` is whether a press happened here, and this is the entry point
+        that serves both kinds -- a press and the non-press pointer lookups
+        that have no door of their own (a scroll, a typed run's fallback to
+        the pointer). Spending is the default because a press is what this
+        answers for; the rest pass False, and get what `resolve_hover` gets:
+        the same answer, with an open popup's layout left in play for the
+        press that will choose from it. See `_popup_at`.
         """
-        return self._resolve(x, y, screen, spend=True, when=when)
+        return self._resolve(x, y, screen, spend=spend, when=when)
 
     def resolve_keyboard(
         self, x: int, y: int, screen: int = 0, when: float | None = None
@@ -1035,9 +1075,23 @@ class DesktopResolver:
         consequence is narrow and worth the trade: a key typed while the
         recorder's own terminal holds focus is attributed to that window
         rather than dropped, where a click in the same place would be dropped.
+
+        Never spends an open popup, on either path. A keystroke is not a press
+        at the pointer -- it is an input the pointer had nothing to do with --
+        and the pointer is usually sitting over the very menu being used:
+        choosing File, then Down, then clicking New is an ordinary way to work
+        a menu, and the arrow key is consumed with the popup still under the
+        coordinate it is being resolved at. Spent there, the layout was gone by
+        the time the choosing click arrived and the click came out named for
+        the toolbar button behind the menu -- confident, plausible and wrong,
+        which is the failure `_popup_at` exists to prevent.
+
+        Never spends it, and never keeps it unconditionally either: the one
+        key whose job is to cancel a popup is handled before this is called at
+        all, by `popup_dismissed_by`.
         """
         if not self.wayland:
-            return self._resolve(x, y, screen, spend=True, when=when)
+            return self._resolve(x, y, screen, spend=False, when=when)
         if self.session is None or not self.resolve_windows:
             return Target(x=x, y=y, screen=screen)
         active = self._active_window()
@@ -1057,6 +1111,57 @@ class DesktopResolver:
         normalizer falls back to `resolve` where there is none.
         """
         return self._resolve(x, y, screen, spend=False, when=when)
+
+    def popup_dismissed_by(self, key: str) -> None:
+        """Forget a remembered popup if this key is one that closes popups.
+
+        The fourth thing that can happen to an open popup, and the one neither
+        `_popup_at`'s rules covered: a press outside dismisses it, a press on
+        an item spends it and remembers any submenu, an observation does
+        neither -- and a keystroke was filed under the third. That is right for
+        every key that *works* a menu (an arrow, a letter typed ahead, a page
+        key) and wrong for the one that cancels it. Escape closes a popup in
+        every toolkit, so the layout outlived its popup: a click on the widget
+        that had been underneath, inside the same rectangle and inside
+        `POPUP_MEMORY_SECONDS`, came back named for a menu item that no longer
+        existed -- `gui.menu_item("New").click()` for a press on a toolbar
+        button, which is the same confident, plausible, wrong attribution
+        `_popup_at` exists to prevent, pointing the other way.
+
+        Checked against the popup rather than assumed, because Escape does not
+        always close the *whole* thing: on an open submenu it closes that
+        submenu and leaves the menu it came from on screen. So the items are
+        looked at, and the memory is only dropped when none of them is
+        showing; where they are, this is a refresh of what is open now, which
+        is what drops a gone submenu's items from the remembered rectangle.
+        A recorder consuming promptly sees exactly that distinction, because
+        the key is handed over as soon as the next event arrives and nothing
+        else has happened yet -- pointer motion alone is enough, and it always
+        comes before the next click.
+
+        Called by the normalizer for every named key it resolves, ahead of the
+        resolve itself and of the lag gate that can skip it: a single Escape is
+        held back by the stop key by default (`stop_key_presses` is 2), so by
+        the time it arrives the keyboard question is often no longer being
+        asked at all -- and the popup still has to be let go of.
+
+        The residual, which is the same race the other way up: a key consumed
+        *before* the toolkit has acted on it finds the popup still showing and
+        keeps the layout, so a click under the gone popup can still be named
+        from it. That needs the next event to arrive inside the application's
+        own close -- around ten milliseconds, since pointer motion is what
+        hands a held Escape over -- and the alternative is to remember the
+        dismissal and apply it later, which would read a submenu's Escape as
+        having closed the menu it came from. Keeping the layout is the side
+        that leaves the ordinary ways of working a menu intact.
+        """
+        if key not in POPUP_DISMISS_KEYS or self._menu_owner is None:
+            return
+        shown = self._visible_items(self._menu_owner)
+        if shown:
+            self._popup_layout, self._popup_seen = shown, _now()
+            return
+        self._forget_popup()
 
     def _resolve(
         self, x: int, y: int, screen: int, *, spend: bool, when: float | None = None
@@ -1440,13 +1545,10 @@ class DesktopResolver:
             # snapshot a title a sibling window could now hold. An unstable or
             # absent title leaves ownership unestablished, so the click keeps
             # its honest coordinates rather than risk a wrong name.
-            title = getattr(window, "title", "") or ""
+            title = (getattr(window, "title", "") or "").strip()
             if not title or not getattr(window, "title_stable", True):
                 return None
-            toplevel = next(
-                (name for role, name in reversed(ref.path) if role in WINDOW_ROLES),
-                "",
-            )
+            toplevel = _ancestry_toplevel(ref)
             return ref if toplevel and toplevel == title else None
         return ref if self._belongs(ref, window) else None
 
@@ -1806,12 +1908,11 @@ class DesktopResolver:
             # trusts to pick between one process's windows, so ownership is
             # matched on that title instead. The ignore_pids exclusion is kept
             # by asking the element's pid directly, which AT-SPI still knows.
-            toplevel = next(
-                (name for role, name in reversed(element.path) if role in WINDOW_ROLES),
-                "",
-            )
+            toplevel = _ancestry_toplevel(element)
             if toplevel:
-                owned = [window for window in windows if window.title == toplevel]
+                owned = [
+                    window for window in windows if _window_title(window) == toplevel
+                ]
         if owned:
             return self._describe(self._best_owner(owned, element))
         self._warn(
@@ -1836,12 +1937,9 @@ class DesktopResolver:
         keyboard is by definition in front, and to the first match only when
         neither answers.
         """
-        toplevel = next(
-            (name for role, name in reversed(element.path) if role in WINDOW_ROLES),
-            "",
-        )
+        toplevel = _ancestry_toplevel(element)
         if toplevel:
-            match = next((w for w in owned if w.title == toplevel), None)
+            match = next((w for w in owned if _window_title(w) == toplevel), None)
             if match is not None:
                 return match
         active = self._active_window()
@@ -2982,13 +3080,29 @@ class DesktopResolver:
 
         A kept layout must not outlive its popup, or a later click on the widget
         that was underneath would be answered with a menu item. It is spent by
-        the press that chooses an item -- `spend`, which a hover is not, since a
-        rest is consumed alongside the press that ended it and must not use the
-        popup up first -- and by any point outside the popup, and it expires
-        after `POPUP_MEMORY_SECONDS`. A press on an entry that opens a submenu
-        spends this layout too and remembers the submenu in its place: the entry
-        is an ordinary `menu item`, and the choice made from the submenu is
-        consumed after *that* has closed -- see `_remember_submenu`.
+        the press that chooses an item -- `spend` -- and by any press outside the
+        popup, and it expires after `POPUP_MEMORY_SECONDS`.
+
+        Nothing that is not a press spends it, and that is the whole list rather
+        than the hover it was first written for: a rest (consumed alongside the
+        press that ended it, so it must not use the popup up first), a check, a
+        keystroke while the menu is open, a scroll through a long menu, and the
+        pointer fallback a run of typing lands on when focus named no field.
+        Each resolves a coordinate the popup happens to be over without
+        anything having been pressed there, and each one that spent the layout
+        took the choosing click's name with it.
+
+        A keystroke is on that list because of the keys that *work* a menu,
+        and one key is not one of those: Escape cancels the popup, and a
+        layout kept past that named a later click for an item that had gone.
+        That is a fourth case rather than either rule -- not a press, and not
+        an observation either -- and it is `popup_dismissed_by`, which the
+        normalizer calls because the key is the only thing that knows.
+
+        A press on an entry that opens a submenu spends this layout too and
+        remembers the submenu in its place: the entry is an ordinary `menu
+        item`, and the choice made from the submenu is consumed after *that*
+        has closed -- see `_remember_submenu`.
 
         Inside the popup but on no item -- a separator, a gap -- is answered
         None, which is a coordinate, and never the hit test: whatever it would
@@ -3413,6 +3527,44 @@ def _ancestry(element: Any) -> tuple[tuple[str, str], ...]:
             break
         current = parent
     return tuple(reversed(path))
+
+
+def _ancestry_toplevel(element: ElementRef) -> str:
+    """The name of the nearest toplevel an element's ancestry names, stripped.
+
+    Nearest-to-element first, the order `_best_owner` and `_path_toplevel` both
+    read `path` in and for the reason the latter argues: the toplevel an element
+    is *inside* is the one that says which window it belongs to.
+
+    Stripped, because every caller compares this against a `WindowRef.title`,
+    and that side has already been through `_identify`'s own strip. Unstripped,
+    the two disagreed in form only: the measured case is a KDE caption carrying
+    a trailing space, where the pid-less ownership match (`_focus_element_in`,
+    `_owner_of`) refused a correctly focused widget and the click degraded to a
+    bare coordinate, while `_best_owner` fell back to "whichever window came
+    first" -- the answer that comparison exists to replace.
+
+    An unnamed nearest toplevel still answers the empty string, which every
+    caller reads as "ownership not established" rather than walking further
+    out. That is deliberately not `_path_toplevel`'s rule, which skips an
+    unnamed entry: this is a question about the window an element belongs to,
+    and a toolkit that publishes no name for the frame directly above it has
+    not answered it.
+    """
+    name = next(
+        (name for role, name in reversed(element.path) if role in WINDOW_ROLES),
+        "",
+    )
+    return (name or "").strip()
+
+
+def _window_title(window: Any) -> str:
+    """A live window's title, stripped for comparison -- see `_ancestry_toplevel`.
+
+    `session.windows()` hands over the caption as the compositor published it,
+    so this is the side `_identify` has not been through yet.
+    """
+    return (getattr(window, "title", "") or "").strip()
 
 
 def _now() -> float:

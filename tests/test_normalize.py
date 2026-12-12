@@ -36,6 +36,40 @@ def drain(normalizer, raws):
     return out
 
 
+def test_a_check_key_named_in_the_base_spelling_is_recognised():
+    """Cross-applied from the pyguitest PR review: two spellings, one key.
+
+    A shifted character resolves to a keysym no chord can name -- Ctrl+Shift+=
+    produces `plus`, which four of the five replay transports refuse -- so the
+    *generated* chord uses `base_keysym` instead. A check key configured in
+    that same spelling was compared against the resolved one and never fired,
+    while the identical press generated `^(+({equal}))` perfectly well:
+    recognition and generation disagreeing about one keystroke, which is the
+    class the pyguitest round found between a window's focus lookup and its
+    listing.
+    """
+    from pyguitest_recorder.analyzer.normalize import chord_matches
+
+    held = {"ctrl", "shift"}
+    assert chord_matches("ctrl+shift+equal", held, "plus", "equal")
+    # And the resolved spelling still matches, for anyone who named it that way.
+    assert chord_matches("ctrl+shift+plus", held, "plus", "equal")
+
+
+def test_a_chord_still_requires_exactly_its_own_modifiers():
+    # The guard the extra spelling must not relax.
+    from pyguitest_recorder.analyzer.normalize import chord_matches
+
+    assert not chord_matches("ctrl+equal", {"ctrl", "shift"}, "plus", "equal")
+    assert not chord_matches("ctrl+shift+equal", {"ctrl"}, "plus", "equal")
+
+
+def test_an_unrelated_key_matches_neither_spelling():
+    from pyguitest_recorder.analyzer.normalize import chord_matches
+
+    assert not chord_matches("ctrl+shift+equal", {"ctrl", "shift"}, "minus", "")
+
+
 def test_press_and_release_become_one_click(press, release):
     events = drain(Normalizer(), [press(1.0), release(1.05)])
     assert len(events) == 1
@@ -231,11 +265,236 @@ def test_shift_does_not_make_text_a_hotkey(key):
     assert events[0].text == "A"
 
 
+def _shifted_equal(t, keysym="plus", text="+", base_keysym="equal"):
+    """The `=` key with Shift held, as the X11 backend captures it.
+
+    Two names for one press: `plus` is the character, `equal` is the key.
+    See `RawEvent.base_keysym`.
+    """
+    return RawEvent(
+        kind="key_press",
+        timestamp=t,
+        keysym=keysym,
+        text=text,
+        base_keysym=base_keysym,
+    )
+
+
+def test_a_chord_over_a_shifted_character_names_the_base_key(key):
+    # Ctrl+Shift+= records the keysym `plus`, which is right for text and
+    # unreplayable as a key name: `uinput`, `win32`, `macquartz` and the
+    # portal transport all refuse a shifted-character keysym, so
+    # `gui.send_keys("^(+({plus}))")` raised ValueError on all four.
+    # Shift is already named in the chord, so the base key plus that
+    # modifier presses the same combination the user did.
+    events = drain(
+        Normalizer(),
+        [
+            key(1.0, "Control_L"),
+            key(1.05, "Shift_L"),
+            _shifted_equal(1.1),
+            key(1.2, "Shift_L", kind="key_release"),
+            key(1.3, "Control_L", kind="key_release"),
+        ],
+    )
+    assert [type(e).__name__ for e in events] == ["HotKey"]
+    assert events[0].keys == ("ctrl", "shift", "equal")
+
+
+def test_a_chord_over_shift_tab_names_the_tab_and_not_the_x11_only_keysym(key):
+    """The pair that is two *keys* rather than two characters, through to a chord.
+
+    Capture answers `ISO_Left_Tab` for Shift+Tab, which is correct for X11 and
+    which pyguitest's uinput, win32 and macquartz backends all refuse -- so
+    Ctrl+Shift+Tab, "previous tab" in every browser and editor, generated
+    `gui.send_keys("^(+({ISO_Left_Tab}))")` and raised on replay on three of
+    the five backends that resolve a name. See `PORTABLE_BASE_KEYS` for why
+    this pair is offered a base where the keypad's is not.
+    """
+    events = drain(
+        Normalizer(),
+        [
+            key(1.0, "Control_L"),
+            key(1.05, "Shift_L"),
+            RawEvent(
+                kind="key_press",
+                timestamp=1.1,
+                keysym="ISO_Left_Tab",
+                base_keysym="Tab",
+            ),
+            key(1.2, "Shift_L", kind="key_release"),
+            key(1.3, "Control_L", kind="key_release"),
+        ],
+    )
+    assert [type(e).__name__ for e in events] == ["HotKey"]
+    assert events[0].keys == ("ctrl", "shift", "Tab")
+
+
+def test_a_chord_over_a_key_with_one_spelling_is_unchanged(key):
+    # The field is None for every key that is not a shifted character, and
+    # for every backend that does not fill it in at all.
+    events = drain(
+        Normalizer(),
+        [
+            key(1.0, "Control_L"),
+            key(1.05, "s"),
+            key(1.1, "Control_L", kind="key_release"),
+        ],
+    )
+    assert events[0].keys == ("ctrl", "s")
+
+
+def test_typed_text_still_comes_from_the_shifted_keysym(key):
+    # The text path is the one the shifted keysym is right for, and it is
+    # deliberately untouched: `+` is what the key typed.
+    events = drain(
+        Normalizer(),
+        [
+            key(1.0, "Shift_L"),
+            _shifted_equal(1.05),
+            key(1.1, "Shift_L", kind="key_release"),
+        ],
+    )
+    assert [type(e).__name__ for e in events] == ["TextInput"]
+    assert events[0].text == "+"
+
+
 def test_scroll_passes_through_in_detents():
     raw = RawEvent(kind="scroll", timestamp=1.0, x=5, y=5, dy=1)
     events = drain(Normalizer(), [raw])
     assert isinstance(events[0], Scroll)
     assert events[0].dy == 1
+
+
+class _SpendRecordingResolver(FakeResolver):
+    """Records, per point lookup, whether the caller claimed a press there.
+
+    An open popup's remembered layout turns on that one question -- see
+    `DesktopResolver._popup_at`. A fake has no layout to forget, so what these
+    tests pin is the flag the analyzer passed, which is the half of the
+    contract this module owns.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.spends = []
+
+    def resolve(self, x, y, screen=0, when=None, *, spend=True):
+        self.spends.append(spend)
+        return super().resolve(x, y, screen, when, spend=spend)
+
+
+class TestWhatSpendsAnOpenPopupsLayout:
+    """A press chooses from a menu; an observation only looks at one.
+
+    The failure this draws the line against, in full: click "File", then
+    wheel-scroll or type ahead inside the open menu, then click "New" -- and
+    the choosing click came out attributed to the toolbar widget drawn
+    *behind* the menu, because the scroll or the typed run had already spent
+    the layout the popup's own hit test depends on. A keystroke already says
+    so through `resolve_keyboard`; these two reach the resolver through
+    `_target`, which had no way to say it at all.
+    """
+
+    def test_a_scroll_does_not_spend_it(self):
+        resolver = _SpendRecordingResolver()
+        raw = RawEvent(kind="scroll", timestamp=1.0, x=5, y=5, dy=1)
+        drain(Normalizer(resolver=resolver), [raw])
+        assert resolver.spends == [False]
+
+    def test_a_typed_runs_pointer_fallback_does_not_spend_it(self, key):
+        # Nothing focused and nothing clicked, so `_text_target` falls all the
+        # way back to the pointer: where the pointer happens to be while
+        # someone types is an observation, never a press.
+        resolver = _SpendRecordingResolver()
+        drain(Normalizer(resolver=resolver), [key(1.0, "a", "a")])
+        assert resolver.spends == [False]
+
+    def test_a_press_still_spends_it(self, press, release):
+        # The other half of the invariant, and the reason the default stays
+        # True: a press on an item is what chooses from the menu, and a press
+        # outside one is what dismisses it.
+        resolver = _SpendRecordingResolver()
+        drain(Normalizer(resolver=resolver), [press(1.0), release(1.05)])
+        assert resolver.spends == [True]
+
+    def test_both_ends_of_a_drag_still_spend_it(self, press, release):
+        resolver = _SpendRecordingResolver()
+        drain(
+            Normalizer(resolver=resolver),
+            [press(1.0, x=100, y=100), release(1.2, x=400, y=400)],
+        )
+        assert resolver.spends == [True, True]
+
+
+class _DismissRecordingResolver(FakeResolver):
+    """Records the keys the analyzer offered the popup memory, in order.
+
+    The resolver's own half -- whether a key really closed the popup -- is
+    `DesktopResolver.popup_dismissed_by`'s and is tested there. What this file
+    owns is that every named key is offered at all, including the ones whose
+    target the lag gate declines to resolve.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.offered = []
+
+    def popup_dismissed_by(self, key):
+        self.offered.append(key)
+
+    def resolve_keyboard(self, x, y, screen=0, when=None):
+        return Target(x=x, y=y, screen=screen, window=self.window)
+
+
+class TestWhatTellsThePopupMemoryAKeyClosedIt:
+    """A keystroke does not spend an open popup -- but one of them cancels it.
+
+    See `DesktopResolver.popup_dismissed_by`. The analyzer is the only thing
+    that knows which key was pressed, so every named key it resolves is
+    offered and the resolver decides.
+    """
+
+    def test_a_keystroke_is_offered_to_the_popup_memory(self, key, window):
+        resolver = _DismissRecordingResolver(window=window)
+        drain(Normalizer(resolver=resolver), [key(1.0, "Escape")])
+        assert resolver.offered == ["Escape"]
+
+    def test_a_hotkey_is_offered_too(self, key, window):
+        resolver = _DismissRecordingResolver(window=window)
+        drain(
+            Normalizer(resolver=resolver),
+            [key(1.0, "Control_L"), key(1.1, "Escape")],
+        )
+        assert resolver.offered == ["Escape"]
+
+    def test_a_key_the_lag_gate_declines_to_resolve_is_still_offered(self, key, window):
+        # The case that makes the order matter: the default stop key is Escape
+        # held twice, so a single Escape is handed over late and `_key_target`
+        # returns before it asks the resolver anything. The popup still has to
+        # be let go of.
+        resolver = _DismissRecordingResolver(window=window)
+        events = drain(
+            Normalizer(resolver=resolver, lag=lambda raw: 1.5), [key(1.0, "Escape")]
+        )
+        assert events[0].target.window is None
+        assert resolver.offered == ["Escape"]
+
+    def test_typed_text_is_not_offered(self, key, window):
+        # A printable key accumulates into a run and never reaches the keyboard
+        # question, which is also the right answer: typing ahead inside a menu
+        # closes nothing.
+        resolver = _DismissRecordingResolver(window=window)
+        drain(Normalizer(resolver=resolver), [key(1.0, "a", "a")])
+        assert resolver.offered == []
+
+    def test_a_resolver_without_the_question_is_not_asked_it(self, key, window):
+        # The floor, and every other test double: nothing to tell, and the
+        # keystroke path has to go on working without it.
+        resolver = FakeResolver(window=window)
+        assert not hasattr(resolver, "popup_dismissed_by")
+        events = drain(Normalizer(resolver=resolver), [key(1.0, "Escape")])
+        assert events[0].target.window is window
 
 
 def test_motion_is_dropped_unless_asked_for():
@@ -389,7 +648,7 @@ class _DeferringResolver:
         self.live = live
         self.calls = []
 
-    def resolve(self, x, y, screen=0, when=None):
+    def resolve(self, x, y, screen=0, when=None, *, spend=True):
         return Target(x=x, y=y, screen=screen, window=self.window, element=self.live)
 
     def resolve_window(self, x, y, screen=0):
@@ -660,7 +919,7 @@ def test_a_merged_press_keeps_its_own_typing_fallback(press, release, key, windo
         def focused(self):
             return None
 
-        def resolve(self, x, y, screen=0, when=None):
+        def resolve(self, x, y, screen=0, when=None, *, spend=True):
             # Keyed on the position as well as the stamp: a key event
             # resolves at (0, 0), and a fake that named the entry there
             # too would answer the pointer fallback with the same element
@@ -709,7 +968,7 @@ def test_a_merge_does_not_let_the_first_press_correct_the_fallback(
         def focused(self):
             return None
 
-        def resolve(self, x, y, screen=0, when=None):
+        def resolve(self, x, y, screen=0, when=None, *, spend=True):
             here = {(200, 200): row, (205, 200): entry}.get((x, y))
             return Target(x=x, y=y, screen=screen, window=self.window, element=here)
 
@@ -756,7 +1015,7 @@ def test_a_new_click_keeps_its_own_typing_fallback(press, release, key, window):
         def focused(self):
             return None
 
-        def resolve(self, x, y, screen=0, when=None):
+        def resolve(self, x, y, screen=0, when=None, *, spend=True):
             here = entry if (x, y) == (500, 500) else row
             return Target(x=x, y=y, screen=screen, window=self.window, element=here)
 
@@ -874,7 +1133,7 @@ def test_a_revoked_click_name_is_dropped_from_the_typing_fallback(
         def focused(self):
             return None
 
-        def resolve(self, x, y, screen=0, when=None):
+        def resolve(self, x, y, screen=0, when=None, *, spend=True):
             here = self.live if (x, y) == (200, 200) else None
             return Target(x=x, y=y, screen=screen, window=self.window, element=here)
 
@@ -1324,7 +1583,7 @@ class KeyboardAwareResolver(FakeResolver):
         self.keyboard_calls = 0
         self.pointer_calls = 0
 
-    def resolve(self, x, y, screen=0, when=None):
+    def resolve(self, x, y, screen=0, when=None, *, spend=True):
         self.pointer_calls += 1
         return super().resolve(x, y, screen, when)
 

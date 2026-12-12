@@ -78,16 +78,30 @@ def parse_chord(spec: str) -> tuple[frozenset[str], str]:
     return (frozenset(part.lower() for part in parts[:-1]), parts[-1])
 
 
-def chord_matches(spec: str, held: set[str], keysym: str) -> bool:
-    """Whether `keysym`, with exactly `held` down, is the chord `spec` names.
+def chord_matches(spec: str, held: set[str], keysym: str, base: str = "") -> bool:
+    """Whether this key, with exactly `held` down, is the chord `spec` names.
 
     Exactly, not merely including: `ctrl+F1` must not fire on `ctrl+shift+F1`,
     so the combinations around a bound key stay usable in the application
     being recorded. An empty spec matches nothing, which is how a key is
     turned off.
+
+    **`base` is why one keystroke has two spellings to match against.** A
+    shifted character resolves to a keysym no chord can name -- Ctrl+Shift+=
+    produces `plus`, which `uinput`, `win32`, `macquartz` and the portal
+    transport all refuse -- so `RawEvent.base_keysym` carries the spelling
+    underneath it and the *generated* chord uses that one. A spec therefore
+    has to be matched against both, or recognition and generation disagree
+    about the same keystroke: `--check-key ctrl+shift+equal` was configured
+    in the spelling the generator emits and compared against the one the
+    server produced, so it never fired, while the same press generated
+    `^(+({equal}))` perfectly well. Same class as the pyguitest defect where
+    a window's focus lookup and its listing used two identities.
     """
     modifiers, key = parse_chord(spec)
-    return bool(key) and keysym == key and held == modifiers
+    if not key or held != modifiers:
+        return False
+    return key in (spelling for spelling in (keysym, base) if spelling)
 
 
 # AT-SPI roles that receive typed text. Used to decide which element a run of
@@ -906,12 +920,17 @@ class Normalizer:
         return _distance(held, (target.x, target.y)) < self.options.motion_threshold
 
     def _on_scroll(self, raw: RawEvent) -> list[Event]:
-        """Emit wheel movement, already in pyguitest's detent convention."""
+        """Emit wheel movement, already in pyguitest's detent convention.
+
+        Resolved without spending an open popup's layout: a wheel inside a
+        long menu scrolls it, it does not choose from it, and the press that
+        does choose comes afterwards and needs that layout -- see `_target`.
+        """
         out = self._flush_text()
         out.append(
             Scroll(
                 timestamp=self._at(raw),
-                target=self._target(raw),
+                target=self._target(raw, spend=False),
                 dx=raw.dx,
                 dy=raw.dy,
             )
@@ -922,7 +941,9 @@ class Normalizer:
 
     def _on_key_press(self, raw: RawEvent) -> list[Event]:
         """Record a check, accumulate text, or emit a hotkey or a named key."""
-        if chord_matches(self.options.check_key, self._mods, raw.keysym):
+        if chord_matches(
+            self.options.check_key, self._mods, raw.keysym, raw.base_keysym or ""
+        ):
             return self._check(raw)
         modifier = MODIFIERS.get(raw.keysym)
         if modifier is not None:
@@ -987,7 +1008,19 @@ class Normalizer:
             # Ctrl is down, Ctrl+Shift+S is a different shortcut from Ctrl+S,
             # and dropping the Shift turned a recorded "Save As" into "Save":
             # a script that runs cleanly and does the wrong thing.
-            keys = (*sorted(self._mods), raw.keysym)
+            #
+            # The *base* spelling of the key, where capture recorded one. A
+            # chord is a list of keys to press, and a shifted character is
+            # not a key: X11 reports Ctrl+Shift+= as the keysym `plus`, which
+            # is right for text and which `uinput`, `win32`, `macquartz` and
+            # the portal transport all refuse by name --
+            # `gui.send_keys("^(+({plus}))")` raised ValueError on every one
+            # of them. The base key is `equal`, and Shift is already
+            # named in the chord beside it, so pressing the two reproduces
+            # both the character and the combination. Only the key half is
+            # rewritten; `TextInput` goes on using the shifted keysym's text,
+            # which is the half that one is right for.
+            keys = (*sorted(self._mods), raw.base_keysym or raw.keysym)
             out.append(
                 HotKey(
                     timestamp=self._at(raw),
@@ -1143,7 +1176,12 @@ class Normalizer:
         # cannot tell a password field from an ordinary one, so using it here
         # would write passwords into the script in clear wherever `focused()`
         # also failed to name the field. Found in review of this change.
-        return self._target(raw)
+        #
+        # Asked without spending an open popup's layout: the pointer is
+        # wherever it was left while someone typed, which is an observation
+        # of that point and never a press on it. A menu with type-ahead is
+        # exactly where the two meet -- see `_target`.
+        return self._target(raw, spend=False)
 
     def _prior_text(self, target: Target) -> str | None:
         """What the field this run is going into holds, before it has anything.
@@ -1213,9 +1251,27 @@ class Normalizer:
             origin=Origin.INFERRED,
         )
 
-    def _target(self, raw: RawEvent) -> Target:
-        """Resolve what was under the pointer when this event happened."""
-        return self.resolver.resolve(raw.x, raw.y, raw.screen, when=raw.timestamp)
+    def _target(self, raw: RawEvent, *, spend: bool = True) -> Target:
+        """Resolve what was under the pointer when this event happened.
+
+        `spend` says whether a press happened here, and it is the one
+        question an open popup's remembered layout turns on -- see
+        `DesktopResolver._popup_at`. True by default because the two callers
+        this was written for are both presses: the press that chooses a menu
+        item, and the press that ends a drag. Everything else that arrives
+        here is an *observation* of a point nobody pressed, and passes False.
+
+        Why it matters, as a real recording showed it: click "File", then
+        wheel-scroll or type ahead inside the open menu, then click "New" --
+        and the choosing click came out named as the toolbar widget drawn
+        *behind* the menu, because the scroll or the typed run had already
+        spent the layout that menu's hit test depends on. A keystroke says
+        the same thing through `resolve_keyboard`; these paths have no door
+        of their own and had no way to say it at all.
+        """
+        return self.resolver.resolve(
+            raw.x, raw.y, raw.screen, when=raw.timestamp, spend=spend
+        )
 
     def _key_target(self, raw: RawEvent) -> Target:
         """Resolve the window a keyboard event went to.
@@ -1239,12 +1295,34 @@ class Normalizer:
         here, it accumulates into a text run, so everything that does is a
         command key (Tab, Return, Escape, an accelerator) -- exactly the kind
         that moves focus.
+
+        The popup question is asked first, and asked whatever the lag gate
+        below decides. A keystroke does not *spend* an open popup's remembered
+        layout -- see `_target` -- but one of them cancels the popup outright,
+        and a layout left behind by a menu Escape closed names a later click
+        for an item that is no longer there. The key is the only thing that
+        knows, so it is handed over before the resolve: see
+        `DesktopResolver.popup_dismissed_by`, which checks it against the live
+        popup rather than taking it on trust. Ahead of the gate because the
+        default stop key *is* Escape, held back waiting for a second press, so
+        the very key that matters most here is the one most likely to arrive
+        too late for the gate.
         """
+        dismissed: Callable[[str], None] | None = getattr(
+            self.resolver, "popup_dismissed_by", None
+        )
+        if dismissed is not None:
+            dismissed(raw.keysym)
         resolve: Callable[..., Target] | None = getattr(
             self.resolver, "resolve_keyboard", None
         )
         if resolve is None:
-            return self._target(raw)
+            # `spend=False` for the same reason `resolve_keyboard` passes it
+            # on the path that exists: a keystroke is not a press, whichever
+            # door it came through. No resolver here has both a popup memory
+            # and no `resolve_keyboard`, so this is consistency rather than a
+            # live bug -- but the rule is about what the event *is*.
+            return self._target(raw, spend=False)
         behind = self.lag(raw) if self.lag is not None else 0.0
         if behind > self.options.focus_max_lag:
             return Target(x=raw.x, y=raw.y, screen=raw.screen)

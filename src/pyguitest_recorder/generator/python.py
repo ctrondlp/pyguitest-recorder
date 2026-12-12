@@ -58,6 +58,7 @@ from dataclasses import dataclass, field, fields, replace
 from typing import Literal
 
 from ..model import (
+    CHECKS,
     Assertion,
     Click,
     Comment,
@@ -90,7 +91,7 @@ __all__ = [
     "ValidationError",
 ]
 
-PROFILE = "pyguitest-0.34"
+PROFILE = "pyguitest-0.35"
 """The API profile this generator targets, recorded in the output header.
 
 Bumped with the pyguitest whose surface the emitted calls were actually
@@ -227,7 +228,7 @@ nothing. And `Role.ALERT` / `Role.FILE_CHOOSER` are new as window roles
 there, which `_WINDOW_ROLES` below mirrors.
 """
 
-FLOOR = "0.34.0"
+FLOOR = "0.35.0"
 """The oldest pyguitest a generated script replays correctly on every platform.
 
 What `--require-version` writes into a script (`_require_version_line`), and
@@ -316,8 +317,31 @@ recording the members that place and scope windows (`kdotool`, `kwinevents`,
 `within=` scope and window naming -- which read those members through
 `window_at`/`windows` -- had nothing to work from. Nothing emitted here
 renders differently, and a generated script replays the same under 0.33.0 and
-0.34.0; the floor moves because `PROFILE` names the pyguitest the output was
-checked against, and that check now runs under 0.34.0.
+0.34.0; the floor moved because `PROFILE` names the pyguitest the output was
+checked against, and that check then ran under 0.34.0.
+
+0.35.0 breaks that run of pairing steps: it is a requirement of what this
+version emits. A tap of the context-menu key is emitted as `Menu`, and
+pyguitest's uinput backend held no name for it until 0.35.0 -- the name fell
+through to the kernel's `KEY_MENU`, a remote-control "show menu" key, where
+the physical key beside the right Ctrl is `KEY_COMPOSE`. So the script
+pressed a key no application reads as Menu, and nothing raised.
+
+The same release makes a second class of name refuse honestly rather than
+silently do nothing: uinput's virtual device declares the keyboard range
+alone, and 0.35.0 refuses a name resolving outside it instead of writing a
+code the kernel discards. The names that reach that refusal are `F13`-`F24`,
+`Cancel` and `Help` -- which the *Windows* capture table emits, since Windows
+has virtual keys for all of them -- and `F15` is the one worth knowing,
+because it is the canonical keep-awake key this package's own injected-key
+note is written around. (Not the keypad or lock keys: `KP_7` (71),
+`Num_Lock` (69) and `Print` (99) are all inside the declared range and always
+reached the kernel. Their fix in this version is a *spelling* one, on the
+recorder's side -- see `backends/_evdev_keysyms` -- and owes nothing to the
+floor.) `tests/test_keysyms.py` holds the fourteen as a named limit.
+
+Record-side besides: 0.35.0 fixes `element_at` over an open menu on macOS and
+typing on non-Latin-1 X11 layouts, both paths the resolver reads.
 """
 
 # AT-SPI roles pyguitest gives a dedicated accessor. Anything else is reached
@@ -363,9 +387,52 @@ def _opening_clicks(recording: Recording) -> set[int]:
     observation ("a new toplevel showed up because of this") read for a
     different purpose.
 
-    Only across events that cannot themselves have opened it: a pause, a
-    hover, an inferred wait. The search stops at the next *input*, so a window
-    that appeared after some later click is that click's, not this one's.
+    The read has to be narrower than the evidence, though, because that
+    analyzer mints a `WaitForWindow` in front of the recording's first *touch*
+    of any window it has not seen before -- a window that had been open the
+    whole time included, since all the wait decides there is where the
+    generator's lookup lands. So the wait alone does not say a click opened
+    anything, and two things narrow it.
+
+    The search stops at the next *input*, which owns whatever followed it, and
+    at anything saying time passed where the pointer was: a pause, or the idle
+    wait a pause becomes where the window was already known. Without those, a
+    click in one window, a long idle, and then a click into a long-open second
+    window credited the first click with opening it, and sent it down the
+    pointer route -- past the `select()`, `expand()` and `focus()` rungs that
+    are the right rendering for what it actually did.
+
+    And the window that appeared has to belong to the clicked window's
+    *process* -- `_opened_in_the_same_process`, which is what this credit is
+    about rather than a proxy for it.
+
+    **A pointer move is deliberately not on that list**, though it was for one
+    round. It cost more than it bought: measured through the real pipeline, a
+    genuine opener is *followed* by a move more often than not -- click
+    Confirm, look away while the dialog paints, click OK -- and the hover the
+    normalizer emits for that rest is then the only event between the click
+    and the dialog's wait, with the pause rule never firing because under a
+    second of idle is under `pause_threshold`. Clearing the opener there put
+    the measured GTK deadlock back on the commonest shape there is, to reject
+    a case the process check already rejects. Under `record_motion` it was
+    worse: every position is a `MouseMove`, so the route a click rendered
+    through became a property of that setting.
+
+    **The limit, stated because the reset list looks wider than it reaches.**
+    Where a long pause is followed directly by the first touch of an unseen
+    window, the analyzer does not leave the pause in front of that wait -- it
+    *converts* it into the wait (`sync._resolve`'s window rule, which consumes
+    the `Pause` and returns a `WaitForWindow` in its place). So nothing stands
+    between the click and the wait, and such a click is still credited with
+    opening a window that may have been open all along -- where that window is
+    another of the same application's. Separating a pause-derived wait for a
+    genuinely opening dialog from one for a window the person simply turned to
+    differs only by duration, and no threshold was invented for it here.
+    `Pause` stays in the list below for the shapes that do reach it -- a
+    recording with sync inference off, a hand-edited session, a pause the
+    window rule declined -- and
+    `test_a_wait_derived_from_the_pause_still_credits_the_click` pins the
+    limit so it is a known cost rather than a surprise.
     """
     found: set[int] = set()
     opener: Click | None = None
@@ -374,13 +441,47 @@ def _opening_clicks(recording: Recording) -> set[int]:
             opener = event
             continue
         if isinstance(event, WaitForWindow):
-            if opener is not None:
+            if opener is not None and _opened_in_the_same_process(opener, event.window):
                 found.add(id(opener))
-                opener = None
+            # Either way the recording has moved on to another window, so the
+            # next wait is not this click's to be credited with either.
+            opener = None
             continue
-        if isinstance(event, (KeyStroke, HotKey, TextInput, Drag, Scroll)):
+        if isinstance(
+            event, (KeyStroke, HotKey, TextInput, Drag, Scroll, Pause, WaitForIdle)
+        ):
             opener = None
     return found
+
+
+def _opened_in_the_same_process(opener: Click, appeared: WindowRef | None) -> bool:
+    """Whether this window can be the one the click left a handler running for.
+
+    The credit exists for one measured failure and nothing else: an accessible
+    action that opens a modal leaves a nested loop inside its handler, and
+    every *later action in that application* then waits behind it -- see
+    `_effective_click_via`. A toplevel belonging to another process cannot be
+    that loop, and the clicks that follow it are answered over a different
+    bridge connection, so the opener there has no reason to leave the ladder.
+
+    Which also happens to be the evidence that separates a genuine opener from
+    the recording simply turning to a window that was open all along: a
+    dialog is its application's, and the window somebody turns to usually is
+    not. Not always -- a second document window of the same application is the
+    residual, and the pause and idle rules are what cover that one.
+
+    Unknown is read as yes. A window backend that publishes no pid (COSMIC's
+    toplevel protocol, kdotool on KWin) leaves this unanswerable, and the two
+    ways of being wrong are not symmetric: a wrong rejection is a script that
+    opens a dialog and then silently does nothing, a wrong credit is a
+    `click(via="pointer")` where a `select()` would have read better.
+    """
+    clicked = opener.target.window
+    if clicked is None or appeared is None:
+        return True
+    if clicked.pid is None or appeared.pid is None:
+        return True
+    return clicked.pid == appeared.pid
 
 
 def _caret_clicks(recording: Recording) -> set[int]:
@@ -2476,14 +2577,23 @@ class PythonGenerator:
         fall back to. The element is located first and its *live* extents drive
         the move, so the locator stays an element -- the point is read at
         replay, not baked in -- while the gesture stays one gesture.
+
+        Every reason to refuse is checked before the locator is asked for, the
+        rule `_element_call` states and for the same reason: `_element_expr`
+        records the element capability and can emit a disambiguating `within=`
+        binding, and a refusal that had already called it left both behind on a
+        script that renders the gesture as coordinates -- a `gui.require(...,
+        ELEMENT_TREE)` preamble refusing the whole run on an element-less
+        desktop, for a capability the file never uses, plus a bound variable
+        nothing reads.
         """
         element = event.target.element
-        locator = self._element_expr(element, state)
-        if locator is None or element is None:
-            return False
-        if element.extents is None:
+        if element is None or element.extents is None:
             # Nothing said this element has a position worth trusting, and a
             # move to a rectangle that does not exist is worse than two clicks.
+            return False
+        locator = self._element_expr(element, state)
+        if locator is None:
             return False
         state.capabilities.update(
             {"ELEMENT_TREE", "ELEMENT_GEOMETRY", "POINTER_MOVE", "POINTER_BUTTON"}
@@ -2654,8 +2764,24 @@ class PythonGenerator:
         Dispatched by name the same way events are, so an unknown check from a
         recording made by a later version degrades to a comment rather than
         being dropped without trace.
+
+        The name is checked against the model's own `CHECKS` before anything is
+        looked up, because `_check_<name>` is not a namespace of renderers
+        alone: `_check_comment(what, state)` labels a check in the words of the
+        person who will read it, and a recording asking for `"check":
+        "comment"` -- a hand-edited session, which `--regenerate` invites --
+        reached it with the `Assertion` itself in place of `what` and printed
+        the dataclass repr into the script, the `expected` value and all. A
+        sensitive check's value went in with it, in clear, past the redaction
+        the rest of this generator applies and with no warning anywhere. An
+        allowed name whose renderer is somehow missing is reported the same
+        way, so the degrade-to-a-warning path covers both.
         """
-        renderer = getattr(self, f"_check_{event.check}", None)
+        renderer = (
+            getattr(self, f"_check_{event.check}", None)
+            if event.check in CHECKS
+            else None
+        )
         if renderer is None:
             state.warnings.append(f"unknown check {event.check!r} was not generated")
             return
