@@ -3099,10 +3099,14 @@ class DesktopResolver:
         an observation either -- and it is `popup_dismissed_by`, which the
         normalizer calls because the key is the only thing that knows.
 
-        A press on an entry that opens a submenu spends this layout too and
-        remembers the submenu in its place: the entry is an ordinary `menu
-        item`, and the choice made from the submenu is consumed after *that*
-        has closed -- see `_remember_submenu`.
+        A press on an entry that opens a submenu is handled either way, and
+        which way depends on the role that platform gives such an entry. Over
+        UI Automation it is an ordinary `menu item`, so the press spends this
+        layout and remembers the submenu in its place (`_remember_submenu`).
+        Over AT-SPI it is itself a `menu`, so the layout stands -- the parent's
+        entries are still reachable -- and the submenu's items are appended to
+        it (`_extend_with_submenu`). Both exist because the choice made from
+        the submenu is consumed after *that* has closed.
 
         Inside the popup but on no item -- a separator, a gap -- is answered
         None, which is a coordinate, and never the hit test: whatever it would
@@ -3142,9 +3146,12 @@ class DesktopResolver:
         if not under:
             return None
         item, rect, role = min(under, key=lambda entry: entry[1][2] * entry[1][3])
-        if spend and role not in MENU_OWNER_ROLES:
-            self._forget_popup()
-            self._remember_submenu(x, y, item)
+        if spend:
+            if role in MENU_OWNER_ROLES:
+                self._extend_with_submenu(item, shown)
+            else:
+                self._forget_popup()
+                self._remember_submenu(x, y, item)
         return item, rect
 
     def _visible_items(
@@ -3226,6 +3233,52 @@ class DesktopResolver:
             return next(iter(items), None)
         except Exception:  # noqa: BLE001 - a popup closing mid-read is ordinary
             return None
+
+    def _extend_with_submenu(
+        self,
+        entry: Any,
+        shown: list[tuple[Any, tuple[int, int, int, int], str]],
+    ) -> None:
+        """Add the submenu this entry has just opened to the kept layout.
+
+        The AT-SPI counterpart of `_remember_submenu`, and it is a separate
+        method because the two platforms put a submenu's entry under a
+        *different role*. Over UI Automation it is an ordinary `menu item`
+        that reports `expandable`, so the press that chose it spends the
+        layout and the submenu is remembered in its place. Over AT-SPI the
+        entry is itself a `menu` -- `POPUP_ITEM_ROLES`' own comment says so --
+        which is in `MENU_OWNER_ROLES`, so it took the branch that spends
+        nothing and remembers nothing, and the submenu was never snapshotted
+        at all. Measured on Qt and GTK: the submenu leaf was then named for
+        whatever lay under the closed submenu, which is the shape
+        `_popup_at`'s own opening paragraph describes one level up.
+
+        **Why the existing snapshot does not already cover it.** A submenu's
+        items are descendants of the top-level menu, so `_visible_items` would
+        find them -- but only once they are placed, and the press being
+        described here is the one that opens them. The layout kept a moment
+        ago holds the parent's items and the submenu's entry, not the
+        submenu's own leaves, and by the time the leaf is chosen the whole
+        menu has closed and there is nothing live left to read.
+
+        So the submenu is waited for, through the same `_await_popup` a
+        menu-bar press uses, and its items are *appended* rather than read
+        afresh from the owner: the parent's entries are still wanted (the
+        pointer can slide back up to them), and appending costs no second
+        subtree walk. An entry whose submenu never opens -- a disabled one --
+        costs `POPUP_WAIT_SECONDS` once and leaves the layout as it was.
+
+        Nothing is done on Windows, where the `menu item`/`expandable` path
+        above has it, and where appending to a layout of `_Frozen` snapshots
+        would mix the two kinds.
+        """
+        if self._on_windows():
+            return
+        opened = self._await_popup(entry)
+        if not opened:
+            return
+        self._popup_layout = shown + opened
+        self._popup_seen = _now()
 
     def _remember_submenu(self, x: int, y: int, item: Any) -> None:
         """Remember the popup a submenu's own entry has just opened.

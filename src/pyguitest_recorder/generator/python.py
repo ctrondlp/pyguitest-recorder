@@ -91,7 +91,7 @@ __all__ = [
     "ValidationError",
 ]
 
-PROFILE = "pyguitest-0.35"
+PROFILE = "pyguitest-0.37"
 """The API profile this generator targets, recorded in the output header.
 
 Bumped with the pyguitest whose surface the emitted calls were actually
@@ -228,7 +228,7 @@ nothing. And `Role.ALERT` / `Role.FILE_CHOOSER` are new as window roles
 there, which `_WINDOW_ROLES` below mirrors.
 """
 
-FLOOR = "0.35.0"
+FLOOR = "0.37.0"
 """The oldest pyguitest a generated script replays correctly on every platform.
 
 What `--require-version` writes into a script (`_require_version_line`), and
@@ -342,6 +342,40 @@ floor.) `tests/test_keysyms.py` holds the fourteen as a named limit.
 
 Record-side besides: 0.35.0 fixes `element_at` over an open menu on macOS and
 typing on non-Latin-1 X11 layouts, both paths the resolver reads.
+
+0.36.0, 0.36.1 and 0.37.0 are one step, taken at 0.37.0, and record-side
+throughout: nothing this generator emits renders or replays differently under
+any of the three, and `locate_image` -- the call 0.36.1 and 0.37.0 are mostly
+about -- is one this generator has never emitted. What moves is what the
+*record* side can read about the session it is watching.
+
+The reason the step had to be taken is in 0.37.0, and it is `screens()` on
+sway. A switched-off output was reported straight through as a zero-sized
+screen carrying `scale=None`, and two places here divide by that number.
+`DesktopResolver._any_screen_scaled` reads it inside a blanket `except` and
+answers "nothing is scaled" on the `TypeError` -- the one safeguard against
+the Wayland physical/logical mismatch, inert, exactly as it was on KDE before
+pyguitest 0.30.0 gave KWin a `SCREEN_INFO` member at all. And
+`Recorder._environment` builds `environment.screens` as a list comprehension
+over the same values, so the `TypeError` there costs the recording its whole
+screen block, replaced by a "capability probe failed" note. Measured both:
+the resolver's is order-dependent, since `any()` short-circuits past a
+disabled output that sorts after a scaled one, while the environment block's
+is not -- a comprehension visits every screen, so one disabled output loses
+the block either way. A recording made on a sway session with any output
+switched off therefore carried no record of the session's own geometry, and
+believed an unscaled desktop. 0.37.0 leaves disabled outputs out of
+`screens()`, which closes both without a change on this side.
+
+0.36.0 and 0.36.1 ride along, and each is a reading the record side wants.
+0.36.0 has `x11.screens()` answer every RandR monitor rather than the single
+X screen holding them, so a dual-head X11 recording's `environment.screens`
+carries the two outputs it was made on instead of one rectangle their
+combined size -- which is what the scaled-session opening note reasons over.
+0.36.1 and 0.37.0 together give every backend that reports screens an answer
+for `desktop_region()`, which is the rectangle `locate_image` maps a match
+back through; this generator emits no such call, so that is a pyguitest-side
+fix a hand-written script benefits from and a generated one does not reach.
 """
 
 # AT-SPI roles pyguitest gives a dedicated accessor. Anything else is reached

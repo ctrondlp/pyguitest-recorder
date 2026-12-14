@@ -53,6 +53,15 @@ APP_TITLE = "Recorder Check"
 """Title the test application is given, and waited for by."""
 
 SECOND_TITLE = "Recorder Check Two"
+
+TYPED_TEXT = "Ada"
+"""What `send_input` types, and so what a replay must leave behind.
+
+Which *entry* receives it is the scene's business and is not named here: an
+earlier version of this check asserted on a `Name` field until a run showed
+the recorded scenario leaves its text in `Second` instead, so naming the
+field up front made the check wrong about a replay that was right.
+"""
 """A second window, somewhere else, so switching between windows is covered."""
 
 SECOND_AT = (600, 400)
@@ -266,6 +275,152 @@ def start_server(number: int) -> subprocess.Popen[bytes]:
         time.sleep(0.25)
     server.terminate()
     raise Failure("Xvfb never created its socket")
+
+
+def claim_window_manager(display: str):
+    """Publish the two EWMH properties a manager publishes, or decline to.
+
+    A bare Xvfb has no window manager, and `X11Backend` correctly withholds
+    WINDOW_PLACEMENT where none runs -- the request it would send has nobody
+    to act on. The side effect is what broke the replay: with placement
+    withheld, the composite's window-family override finds no member that
+    both lists and places windows, so `atspi` (priority 90) issues the
+    windows while `x11` (40) has to serve WINDOW_GEOMETRY -- and a handle one
+    member issued means nothing to the other, so `geometry()` raised
+    `WindowNotFound` on a window that was right there. A managed server is
+    also what a recording is replayed against in anger.
+
+    **It declines where a manager already claims the server.** Overwriting
+    `_NET_SUPPORTING_WM_CHECK` on a supplied `--display` that has a real
+    manager would leave EWMH readers treating that manager as absent once
+    this connection closes and its check window disappears, which the spec
+    requires them to do. So an existing claim is left exactly as it is.
+
+    Returns the connection, which the caller must hold open -- the check
+    window dies with its client, and that is how a dead claim is detected --
+    or None where nothing was claimed.
+    """
+    from Xlib import X
+    from Xlib import display as xdisplay
+
+    connection = xdisplay.Display(display)
+    root = connection.screen().root
+    existing = root.get_full_property(
+        connection.intern_atom("_NET_SUPPORTING_WM_CHECK"), 0
+    )
+    if existing and existing.value:
+        print("window manager: already claimed on this server; left alone")
+        connection.close()
+        return None
+    window_atom = connection.intern_atom("WINDOW")
+    check = root.create_window(-100, -100, 1, 1, 0, X.CopyFromParent)
+    check.change_property(
+        connection.intern_atom("_NET_SUPPORTING_WM_CHECK"), window_atom, 32, [check.id]
+    )
+    check.change_property(
+        connection.intern_atom("_NET_WM_NAME"),
+        connection.intern_atom("UTF8_STRING"),
+        8,
+        b"live-capture-check",
+    )
+    root.change_property(
+        connection.intern_atom("_NET_SUPPORTING_WM_CHECK"), window_atom, 32, [check.id]
+    )
+    root.change_property(
+        connection.intern_atom("_NET_SUPPORTED"),
+        connection.intern_atom("ATOM"),
+        32,
+        [
+            connection.intern_atom(name)
+            for name in (
+                "_NET_SUPPORTED",
+                "_NET_SUPPORTING_WM_CHECK",
+                "_NET_CLIENT_LIST",
+                "_NET_CLIENT_LIST_STACKING",
+                "_NET_ACTIVE_WINDOW",
+                "_NET_MOVERESIZE_WINDOW",
+                "_NET_WM_NAME",
+                "_NET_WM_PID",
+            )
+        ],
+    )
+    connection.sync()
+    print("window manager: none found, claimed for this run")
+    return connection
+
+
+def replay_backends() -> list[str]:
+    """The backends a replay on this private server must be pinned to.
+
+    **Not an optimisation -- a containment.** The generated script calls a
+    plain `pyguitest.connect()`, and on a private Xvfb inside a Wayland
+    session that composes `gnomeshell+atspi+uinput+...+x11` with **uinput**
+    serving KEY_EVENT, TEXT_ENTRY and POINTER_MOVE. uinput is a kernel
+    device and Xvfb reads no evdev at all, so those events are delivered to
+    the **host seat** -- the desktop the developer is sitting in front of --
+    and not to the server under test. The replay then types into whatever
+    has focus there, reports exit 0, and proves nothing. Measured on this
+    machine; the composite and the providers are printed above.
+
+    `x11` is the one transport that reaches an X server through the X
+    protocol (XTEST), so it is pinned, and `atspi` with it where there is an
+    accessibility bus to read elements through. Where there is none the pin
+    is `x11` alone and the coordinate half of the replay still runs -- a
+    session without accessibility is a supported configuration for this
+    check, and requiring `atspi` would fail it rather than narrow it.
+    """
+    from pyguitest.backends.atspi import a11y_bus_reachable
+
+    # The bus, not the toolkit switch: `atspi` needs something to talk to,
+    # and this check starts its own private registry (`start_a11y_bus`),
+    # whose success is exactly what this asks about.
+    return ["atspi", "x11"] if a11y_bus_reachable() else ["x11"]
+
+
+def pin_backends(source: str, names: list[str]) -> str:
+    """`source` with its `connect()` pinned to `names`. See `replay_backends`."""
+    pinned = "pyguitest.connect(backend=[" + ", ".join(f'"{n}"' for n in names) + "], "
+    if "pyguitest.connect()" in source:
+        return source.replace("pyguitest.connect()", pinned.rstrip(", ") + ")", 1)
+    return source.replace("pyguitest.connect(", pinned, 1)
+
+
+def app_state(display: str) -> dict[str, str] | None:
+    """Every entry the application holds, read through its own tree.
+
+    The question `replay`'s exit status cannot answer. A generated script
+    asserts on its own behalf -- `expect_window` found a window, an element
+    lookup resolved -- and exits 0 having done so even if every keystroke
+    went somewhere else: `type_text` into a field that never took focus
+    raises nothing, and this package's own history has an entry for that
+    shape.
+
+    None where the accessible tree cannot be read at all, which the caller
+    reports as a SKIP rather than a failure: this check is also run on
+    sessions with no accessibility bus, where the coordinate half of the
+    replay is still worth having and this assertion simply cannot be made.
+    """
+    import pyguitest
+
+    was = os.environ.get("DISPLAY")
+    os.environ["DISPLAY"] = display
+    try:
+        with pyguitest.connect(backend=replay_backends()) as gui:
+            fields = {}
+            for element in gui.elements(role="text"):
+                try:
+                    fields[element.name or "<unnamed>"] = element.text
+                except Exception:  # noqa: BLE001 - a field that will not read
+                    continue
+            return fields
+    except Exception as exc:  # noqa: BLE001 - reported as a SKIP by the caller
+        print(f"   state: the entries could not be read ({exc})")
+        return None
+    finally:
+        if was is None:
+            os.environ.pop("DISPLAY", None)
+        else:
+            os.environ["DISPLAY"] = was
 
 
 def start_app(display: str) -> subprocess.Popen[bytes]:
@@ -724,7 +879,9 @@ def replay(source: str, display: str) -> list[str]:
         fd, name = tempfile.mkstemp(suffix=".py")
         os.close(fd)
         script = Path(name)
-        script.write_text(source, encoding="utf-8")
+        pins = replay_backends()
+        print(f"replay: pinned to {pins} -- see `replay_backends`")
+        script.write_text(pin_backends(source, pins), encoding="utf-8")
         try:
             result = subprocess.run(
                 [sys.executable, str(script)],
@@ -746,6 +903,23 @@ def replay(source: str, display: str) -> list[str]:
         except Failure as exc:
             return [f"after the replay, the application window is gone: {exc}"]
         print("replay: PASS -- the generated script ran clean against fresh windows")
+        # The question exit 0 cannot answer: did the application end up in
+        # the state the recording describes? Read before the finally below
+        # tears the scene down -- the windows have to be standing. A session
+        # with no accessible tree reports SKIP, since the coordinate half of
+        # this replay is still worth having there.
+        state = app_state(display)
+        if state is None:
+            print("   state: SKIP -- no accessible tree to read it from")
+            return []
+        print(f"   fields: {state}")
+        landed = [name for name, text in state.items() if TYPED_TEXT in text]
+        if not landed:
+            return [
+                f"no entry holds {TYPED_TEXT!r} -- the script exited 0 and the "
+                f"keystrokes reached nothing. Entries: {state}"
+            ]
+        print(f"   {TYPED_TEXT!r} landed in {', '.join(landed)}")
         return []
     finally:
         for process in (app, second_app):
@@ -814,6 +988,11 @@ def main() -> int:
         # into nothing while every call still reports success, which is how a
         # replay that did nothing came to exit 0 on GhostBSD.
         os.environ["DISPLAY"] = display
+        # Held for the whole run: see `claim_window_manager` for what a
+        # server with no manager does to the composite's window family. It
+        # declines where a manager already claims the server, so passing
+        # `--display` at a real session is safe.
+        wm_claim = claim_window_manager(display)  # noqa: F841 - held on purpose
         a11y = start_a11y_bus()
         # "private" means a bus that can actually resolve an element, not a
         # launcher that was spawned. Two different ways it cannot: a process
