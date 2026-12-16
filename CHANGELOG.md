@@ -3,6 +3,127 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
+## [0.25.0] — 2026-12-14
+
+A pairing step — the first since 0.23.4, and it spans three pyguitest
+releases rather than one, because 0.36.0 and 0.36.1 went by without this
+side needing anything — and **a minor rather than a patch because of the fix
+beside it: what a generated script contains changes.** A submenu's leaf is
+named now where it used to be whatever was drawn behind the closed submenu.
+The pairing half changes nothing emitted; `locate_image`, which most of
+those pyguitest releases are about, is a call this generator has never
+emitted.
+
+### Fixed
+
+- **A submenu's leaf is named for itself on Linux, instead of for whatever
+  the closed submenu was covering.** The popup layer keeps a menu's layout
+  while it is open and answers from it after it has closed, because choosing
+  an item is what closes the menu and the press is consumed after that. A
+  submenu needed the same treatment one level down, and over UI Automation
+  it got it: there a submenu's entry is an ordinary `menu item` that reports
+  `expandable`, so the press that chose it spends the layout and remembers
+  the submenu in its place. **Over AT-SPI that entry is itself a `menu`** —
+  `POPUP_ITEM_ROLES`' own comment has always said so — which put it in
+  `MENU_OWNER_ROLES` and sent it down the branch that spends nothing and
+  remembers nothing. So the submenu was never snapshotted, and the leaf
+  chosen from it was named for the widget drawn behind it: the same
+  confidently-wrong shape the popup layer exists to prevent, surviving one
+  level deeper. Measured on Qt and GTK on 2026-12-01, where `Information`
+  under a `Message Boxes` submenu came out as something else entirely.
+
+  `_extend_with_submenu` now waits for the submenu through the same
+  `_await_popup` a menu-bar press uses and **appends** its items to the kept
+  layout, rather than replacing it — the pointer can slide back up to the
+  parent's entries, and a layout holding only the submenu would name those
+  presses for the widget underneath again. An entry whose submenu never
+  opens, a disabled one, costs the wait once and leaves the layout as it
+  was. Three regression tests, and the fixture had to be reworked to make
+  them non-vacuous: it now opens the submenu only when the resolver *polls*
+  for it, since a fixture that opens it any earlier is caught by the
+  ordinary snapshot and the test passes with the fix removed.
+
+### Added
+
+- **`scripts/live-capture-check.py` asserts on the application's own state,
+  and can no longer type into the developer's desktop.** Two things, found
+  together.
+
+  The check recorded once, replayed once, and asked the replay for its exit
+  status — which a script will return happily having asserted only on its
+  own behalf, even if every keystroke went somewhere else. The entries are
+  now read back out of the application's accessible tree after the replay
+  and the typed text has to be in one of them. It earns its keep already:
+  the assertion named `Name` until a run showed the recorded scenario leaves
+  its text in `Second`, so the check now reads every entry rather than one
+  named in advance, and a session whose accessible tree cannot be read at
+  all reports the assertion as SKIP instead of failing — the coordinate half
+  of the replay is still worth having there, and CI is such a session.
+
+  **And the replay is pinned to `x11`, which is containment rather than
+  tuning.** The generated script calls a plain `pyguitest.connect()`, and on
+  a private Xvfb inside a Wayland session that composes
+  `gnomeshell+atspi+uinput+…+x11` with **uinput** serving KEY_EVENT,
+  TEXT_ENTRY and POINTER_MOVE. uinput is a kernel device and Xvfb reads no
+  evdev, so those events reach the **host seat** — the desktop the developer
+  is sitting at — and never the server under test. The replay then types
+  into whatever has focus there and still reports exit 0. This is
+  pre-existing, not new: `replay()` has always run the generated script with
+  a plain environment. `x11` is the one transport that reaches an X server
+  through the X protocol, so it is pinned, with `atspi` beside it where that
+  backend actually builds — `available()`, not a reachable bus. The bus is
+  the thing this check starts for itself, so it answers on a runner with no
+  dogtail, where `atspi` cannot build at all; and a *named* backend that
+  cannot build raises rather than dropping out of the composite, so gating
+  on the bus turned a replay that merely loses element names into
+  `BackendUnavailable` before it ran.
+
+  The check also publishes the two EWMH properties a window manager
+  publishes about itself, because on a bare server `X11Backend` correctly
+  withholds WINDOW_PLACEMENT and the composite's window family then splits —
+  `atspi` issuing windows while `x11` serves geometry, so `geometry()`
+  raised `WindowNotFound` on a window that was right there. It **declines
+  where a manager already claims the server**, since overwriting
+  `_NET_SUPPORTING_WM_CHECK` would leave EWMH readers treating a real
+  manager as absent once this connection closes.
+
+### Changed
+
+- **The pyguitest floor is now 0.37.0, and `PROFILE` moves with it to
+  `pyguitest-0.37`.** `tests/test_docs.py` holds the declared floor equal to
+  `FLOOR` and the sample `Profile:` lines equal to `PROFILE`, so these move
+  together or not at all.
+
+- **The reason the step had to be taken is `screens()` on sway, and it cost
+  this package two things.** pyguitest reported a switched-off sway output
+  straight through as a zero-sized screen carrying `scale=None`, and two
+  places here divide by that number.
+  `DesktopResolver._any_screen_scaled` reads it inside a blanket `except`
+  and answers "nothing is scaled" on the resulting `TypeError` — the one
+  safeguard against the Wayland physical/logical mismatch, inert, exactly as
+  it was on KDE until pyguitest 0.30.0 gave KWin a `SCREEN_INFO` member.
+  `Recorder._environment` builds `environment.screens` as a list
+  comprehension over the same values, so the same `TypeError` costs a
+  recording its entire screen block, replaced by a "capability probe
+  failed" note. Both measured, and they fail differently: the resolver's is
+  order-dependent, because `any()` short-circuits past a disabled output
+  that sorts *after* a scaled one, while the comprehension visits every
+  screen and loses the block either way. So a recording made on a sway
+  session with any output switched off carried no record of the geometry it
+  was made on, and believed an unscaled desktop. pyguitest 0.37.0 leaves
+  disabled outputs out of `screens()`, which closes both with no change on
+  this side.
+
+- **Two readings ride along.** pyguitest 0.36.0 has `x11.screens()` answer
+  every RandR monitor rather than the one X screen holding them, so a
+  dual-head X11 recording's `environment.screens` now carries the outputs it
+  was made on instead of a single rectangle of their combined size — which
+  is what the scaled-session opening note reasons over. And 0.36.1 and
+  0.37.0 together give every pyguitest backend that reports screens an
+  answer for `desktop_region()`; that is the rectangle `locate_image` maps a
+  match through, so it is a fix a hand-written script gains and a generated
+  one does not reach.
+
 ## [0.24.0] — 2026-12-10
 
 From a full cross-platform review of this generator and pyguitest, and a

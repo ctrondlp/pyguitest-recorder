@@ -2443,6 +2443,10 @@ TOOLBAR_BUTTON = (100, 190, 300, 40)
 NEW_ITEM = (100, 200, 100, 24)
 OPEN_ITEM = (100, 230, 100, 24)
 RECENT_ENTRY = (100, 260, 100, 24)
+# The submenu Recent opens, beside the popup rather than inside it -- which
+# is why appending it to the layout widens the rectangle the point test uses.
+RECENT_FIRST = (200, 260, 140, 24)
+RECENT_SECOND = (200, 290, 140, 24)
 
 
 @pytest.fixture(autouse=True)
@@ -2468,6 +2472,16 @@ class PopupSession(ElementSession):
         self.opened = FakeElement("menu item", "Open...", pid=77, parent=self.menu)
         # An entry that opens a submenu is a `menu` in GTK3, not a `menu item`.
         self.recent = FakeElement("menu", "Recent", pid=77, parent=self.menu)
+        # The submenu's own leaves. They are children of the entry, so they are
+        # descendants of the top-level menu too -- but they have no rectangle
+        # until the entry is pressed, which is why the layout kept a moment
+        # earlier cannot contain them.
+        self.draft = FakeElement("menu item", "draft.txt", pid=77, parent=self.recent)
+        self.notes = FakeElement("menu item", "notes.txt", pid=77, parent=self.recent)
+        self.recent.children = [self.draft, self.notes]
+        self.submenu_open = False
+        # Whether pressing the entry opens anything. False is a disabled entry.
+        self.submenu_opens = True
         self.menu.children = [self.new, self.opened, self.recent]
         self.beneath = FakeElement(
             "button", "Open", pid=77, parent=frame, actions=["click"]
@@ -2486,10 +2500,14 @@ class PopupSession(ElementSession):
             (self.recent, RECENT_ENTRY),
         ):
             self.rects[id(item)] = rect if self.popup_open else CLOSED_ITEM
+        for item, rect in ((self.draft, RECENT_FIRST), (self.notes, RECENT_SECOND)):
+            placed = self.popup_open and self.submenu_open
+            self.rects[id(item)] = rect if placed else CLOSED_ITEM
 
     def close_popup(self):
         """What choosing an item does: every item loses its rectangle at once."""
         self.popup_open = False
+        self.submenu_open = False
         self._place_popup()
 
     def element_at(self, x, y):
@@ -2500,11 +2518,24 @@ class PopupSession(ElementSession):
         return None
 
     def elements(self, within=None, predicate=None, **kwargs):
-        if within is not self.menu:
+        if within is self.menu:
+            # A subtree search, so the submenu's leaves are in here too -- they
+            # simply have no rectangle until it opens.
+            found = [*self.menu.children, *self.recent.children]
+        elif within is self.recent:
+            # Reaching for the submenu's items is the only thing that can see
+            # them: the application opens it a moment *after* the press that
+            # chose the entry, so it is not placed at the instant that press is
+            # drained. Modelled by placing it on this read, which is the poll
+            # `_await_popup` makes -- so a resolver that never polls can never
+            # find the submenu, and the tests below are not vacuous.
+            if self.submenu_opens and not self.submenu_open:
+                self.submenu_open = True
+                self._place_popup()
+            found = list(self.recent.children)
+        else:
             return []
-        return [
-            item for item in self.menu.children if predicate is None or predicate(item)
-        ]
+        return [item for item in found if predicate is None or predicate(item)]
 
     def extents(self, element):
         return self.rects[id(element)]
@@ -2632,6 +2663,45 @@ def test_a_press_on_a_submenu_entry_leaves_the_popup_in_play():
     made.session.close_popup()
     assert made.resolve(150, 272).element.name == "Recent"
     assert made.resolve(150, 212).element.name == "New"
+
+
+def test_a_submenus_leaf_is_named_for_itself_not_for_what_lay_under_it():
+    # The gap measured on Qt and GTK 2026-12-01: an AT-SPI submenu entry is a
+    # `menu`, so the press that opened it took the branch that spends nothing
+    # and remembers nothing, and the leaf chosen from the submenu was named for
+    # whatever the closed submenu had been covering. The parent's own layout
+    # cannot contain the leaf: the press being described is the one that opens
+    # it, and by the time it is chosen the whole menu has gone.
+    made = popup_resolver()
+    made.resolve(30, 20)  # press the File menu
+    assert made.resolve(150, 272).element.name == "Recent"
+    made.session.close_popup()  # choosing the leaf closes it all
+    target = made.resolve(260, 272)
+    assert (target.element.role, target.element.name) == ("menu item", "draft.txt")
+    assert target.element.extents == RECENT_FIRST
+
+
+def test_the_parents_entries_survive_a_submenu_being_appended():
+    # Appended rather than replacing: the pointer can slide back up to the
+    # parent menu, and a layout holding only the submenu would name those
+    # presses for the widget underneath again.
+    made = popup_resolver()
+    made.resolve(30, 20)
+    made.resolve(150, 272)
+    made.session.close_popup()
+    assert made.resolve(150, 212).element.name == "New"
+
+
+def test_a_submenu_that_never_opens_leaves_the_layout_as_it_was():
+    # A disabled entry. The wait is paid once and nothing is appended, so the
+    # parent's items still answer.
+    made = popup_resolver()
+    made.resolve(30, 20)
+    made.session.submenu_opens = False  # a disabled entry
+    assert made.resolve(150, 272).element.name == "Recent"
+    made.session.close_popup()
+    assert made.resolve(150, 212).element.name == "New"
+    assert made.resolve(260, 272).element is None
 
 
 def test_a_remembered_popup_expires(clock):
