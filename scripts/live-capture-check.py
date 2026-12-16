@@ -53,6 +53,7 @@ APP_TITLE = "Recorder Check"
 """Title the test application is given, and waited for by."""
 
 SECOND_TITLE = "Recorder Check Two"
+"""A second window, somewhere else, so switching between windows is covered."""
 
 TYPED_TEXT = "Ada"
 """What `send_input` types, and so what a replay must leave behind.
@@ -62,7 +63,6 @@ earlier version of this check asserted on a `Name` field until a run showed
 the recorded scenario leaves its text in `Second` instead, so naming the
 field up front made the check wrong about a replay that was right.
 """
-"""A second window, somewhere else, so switching between windows is covered."""
 
 SECOND_AT = (600, 400)
 SECOND_SIZE = (320, 200)
@@ -363,18 +363,25 @@ def replay_backends() -> list[str]:
     machine; the composite and the providers are printed above.
 
     `x11` is the one transport that reaches an X server through the X
-    protocol (XTEST), so it is pinned, and `atspi` with it where there is an
-    accessibility bus to read elements through. Where there is none the pin
-    is `x11` alone and the coordinate half of the replay still runs -- a
-    session without accessibility is a supported configuration for this
-    check, and requiring `atspi` would fail it rather than narrow it.
-    """
-    from pyguitest.backends.atspi import a11y_bus_reachable
+    protocol (XTEST), so it is pinned, and `atspi` with it where elements
+    can be read through one. Where they cannot the pin is `x11` alone and
+    the coordinate half of the replay still runs -- a session without
+    accessibility is a supported configuration for this check, and
+    requiring `atspi` would fail it rather than narrow it.
 
-    # The bus, not the toolkit switch: `atspi` needs something to talk to,
-    # and this check starts its own private registry (`start_a11y_bus`),
-    # whose success is exactly what this asks about.
-    return ["atspi", "x11"] if a11y_bus_reachable() else ["x11"]
+    **Whether the backend builds, not whether the bus answers.** Asking
+    `a11y_bus_reachable` alone was this function's own bug: the bus is
+    exactly what this check starts for itself (`start_a11y_bus`), so it
+    answers yes on a runner that has no dogtail -- and `atspi` needs both.
+    A *named* backend that cannot build raises rather than dropping out of
+    the composite, so that pin turned a replay which merely loses element
+    names into `BackendUnavailable` before it ran at all. `available()`
+    asks both halves, and asks the bus first, which is what keeps the
+    dogtail import from aborting the process on a session with no bus.
+    """
+    from pyguitest.backends.atspi import available as atspi_available
+
+    return ["atspi", "x11"] if atspi_available() else ["x11"]
 
 
 def pin_backends(source: str, names: list[str]) -> str:
@@ -385,7 +392,7 @@ def pin_backends(source: str, names: list[str]) -> str:
     return source.replace("pyguitest.connect(", pinned, 1)
 
 
-def app_state(display: str) -> dict[str, str] | None:
+def app_state(display: str) -> list[tuple[str, str]] | None:
     """Every entry the application holds, read through its own tree.
 
     The question `replay`'s exit status cannot answer. A generated script
@@ -395,10 +402,18 @@ def app_state(display: str) -> dict[str, str] | None:
     raises nothing, and this package's own history has an entry for that
     shape.
 
+    One pair per entry, **not a dict keyed by name**: a name is not an
+    identity. Where neither zenity nor xterm is installed both windows are
+    `check_app.py`, which names its entry `Second` unconditionally, so two
+    entries answer to that name -- and a dict would keep whichever was
+    enumerated last. Half the orderings drop the entry the typed text is in
+    and fail a replay that worked.
+
     None where the accessible tree cannot be read at all, which the caller
     reports as a SKIP rather than a failure: this check is also run on
-    sessions with no accessibility bus, where the coordinate half of the
-    replay is still worth having and this assertion simply cannot be made.
+    sessions that cannot read one -- no bus, or no dogtail -- where the
+    coordinate half of the replay is still worth having and this assertion
+    simply cannot be made.
     """
     import pyguitest
 
@@ -406,10 +421,10 @@ def app_state(display: str) -> dict[str, str] | None:
     os.environ["DISPLAY"] = display
     try:
         with pyguitest.connect(backend=replay_backends()) as gui:
-            fields = {}
+            fields = []
             for element in gui.elements(role="text"):
                 try:
-                    fields[element.name or "<unnamed>"] = element.text
+                    fields.append((element.name or "<unnamed>", element.text))
                 except Exception:  # noqa: BLE001 - a field that will not read
                     continue
             return fields
@@ -913,7 +928,7 @@ def replay(source: str, display: str) -> list[str]:
             print("   state: SKIP -- no accessible tree to read it from")
             return []
         print(f"   fields: {state}")
-        landed = [name for name, text in state.items() if TYPED_TEXT in text]
+        landed = [name for name, text in state if TYPED_TEXT in text]
         if not landed:
             return [
                 f"no entry holds {TYPED_TEXT!r} -- the script exited 0 and the "

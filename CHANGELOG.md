@@ -56,9 +56,9 @@ emitted.
   and the typed text has to be in one of them. It earns its keep already:
   the assertion named `Name` until a run showed the recorded scenario leaves
   its text in `Second`, so the check now reads every entry rather than one
-  named in advance, and a session with no accessibility bus reports the
-  assertion as SKIP instead of failing — the coordinate half of the replay
-  is still worth having there.
+  named in advance, and a session whose accessible tree cannot be read at
+  all reports the assertion as SKIP instead of failing — the coordinate half
+  of the replay is still worth having there, and CI is such a session.
 
   **And the replay is pinned to `x11`, which is containment rather than
   tuning.** The generated script calls a plain `pyguitest.connect()`, and on
@@ -70,8 +70,13 @@ emitted.
   into whatever has focus there and still reports exit 0. This is
   pre-existing, not new: `replay()` has always run the generated script with
   a plain environment. `x11` is the one transport that reaches an X server
-  through the X protocol, so it is pinned, with `atspi` beside it where
-  there is a bus to read elements through.
+  through the X protocol, so it is pinned, with `atspi` beside it where that
+  backend actually builds — `available()`, not a reachable bus. The bus is
+  the thing this check starts for itself, so it answers on a runner with no
+  dogtail, where `atspi` cannot build at all; and a *named* backend that
+  cannot build raises rather than dropping out of the composite, so gating
+  on the bus turned a replay that merely loses element names into
+  `BackendUnavailable` before it ran.
 
   The check also publishes the two EWMH properties a window manager
   publishes about itself, because on a bare server `X11Backend` correctly
