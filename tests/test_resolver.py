@@ -1711,6 +1711,390 @@ def test_wayland_resolve_scopes_element_at_to_the_window_pid():
     assert None not in session.element_at_pids
 
 
+class TreePidSession(PidScopingSession):
+    """A pid-less window backend whose accessible tree still knows the pid.
+
+    kdotool (KWin) and COSMIC's toplevel protocol both publish no window
+    pid, while AT-SPI's own `pid` -- `get_process_id()` on the node -- does.
+    `frames` is what the tree answers for a window-role query.
+    """
+
+    def __init__(self, frames=(), **kwargs):
+        super().__init__(**kwargs)
+        self._frames = list(frames)
+        self.role_queries = []
+
+    def elements(self, within=None, predicate=None, **kwargs):
+        role = kwargs.get("role")
+        self.role_queries.append(role)
+        return [f for f in self._frames if f.role == role]
+
+
+def test_a_pid_less_window_takes_its_scope_from_the_accessible_tree():
+    # Measured on KWin and COSMIC 2026-12-17: the window backend publishes no
+    # pid, the frame matching the window's title reports the application's
+    # real one, and element_at scoped to it then answers where the unscoped
+    # call raises. Without this the click is unnameable by coordinate.
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="TortureTest"),
+        frames=[FakeElement("frame", "TortureTest", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    r.resolve(150, 100)
+    assert 4321 in session.element_at_pids
+    assert None not in session.element_at_pids
+
+
+def test_two_frames_with_one_title_scope_to_neither():
+    # Two candidate processes for one title: scoping to the wrong one names a
+    # widget in the wrong application, which is worse than the coordinate the
+    # caller falls back to. Same refusal wait_for_window makes on a collision.
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="TortureTest"),
+        frames=[
+            FakeElement("frame", "TortureTest", pid=4321),
+            FakeElement("frame", "TortureTest", pid=9876),
+        ],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    r.resolve(150, 100)
+    assert session.element_at_pids == [None]
+
+
+def test_the_tree_is_walked_once_per_window_not_once_per_click():
+    # The lookup asks for every window-role accessible on the desktop; paying
+    # that per press would cost more than the naming is worth. Keyed on the
+    # window's handle, so the saving applies to repeated clicks in one window.
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="TortureTest"),
+        frames=[FakeElement("frame", "TortureTest", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    r.resolve(150, 100)
+    r.resolve(151, 101)
+    r.resolve(152, 102)
+    assert session.element_at_pids == [4321, 4321, 4321]
+    # One sweep of the window roles, not three.
+    assert len(session.role_queries) == len(resolver_module.WINDOW_ROLES)
+
+
+def test_a_window_backend_with_a_pid_never_consults_the_tree():
+    # GNOME publishes one, and the tree walk must not happen there at all.
+    session = TreePidSession(
+        window=FakeWindow(pid=1234, title="TortureTest"),
+        frames=[FakeElement("frame", "TortureTest", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    r.resolve(150, 100)
+    assert session.element_at_pids == [1234]
+    assert session.role_queries == []
+
+
+def test_a_role_query_that_raises_leaves_uniqueness_unresolved():
+    """An unread role could be hiding the second candidate.
+
+    Skipping it and calling the rest unique is how an incomplete scan
+    passes for a complete one: a dialog named "Example" in another process
+    would be invisible, and the click would be scoped to the frame's.
+    """
+
+    class RaisingRoleSession(TreePidSession):
+        def elements(self, within=None, predicate=None, **kwargs):
+            if kwargs.get("role") == "dialog":
+                raise RuntimeError("the tree went away mid-sweep")
+            return super().elements(within=within, predicate=predicate, **kwargs)
+
+    session = RaisingRoleSession(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[FakeElement("frame", "Example", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    r.resolve(150, 100)
+    assert session.element_at_pids == [None]
+    assert r._pid_by_handle == {}, "an abandoned sweep must cache nothing"
+
+
+def test_a_candidate_that_goes_stale_mid_read_leaves_it_unresolved():
+    """The node whose name cannot be read could be the second candidate."""
+
+    class StaleNode:
+        """An accessible that disappeared between enumeration and reading."""
+
+        role = "frame"
+        pid = 4321
+
+        @property
+        def name(self):
+            raise RuntimeError("the accessible went away")
+
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[StaleNode()],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    r.resolve(150, 100)
+    assert session.element_at_pids == [None]
+    assert r._pid_by_handle == {}
+
+
+def test_a_matching_frame_whose_pid_cannot_be_read_abandons_the_sweep():
+    """An unreadable pid is a candidate, not an absence.
+
+    pyguitest turns a failed process-id read into None, so a frame carrying
+    the window's caption with no pid could be a second process. Skipping it
+    and calling the one readable pid unique is how an incomplete scan passes
+    for a complete one -- the single thing this lookup exists to refuse, and
+    what its docstring already promises for a role query that raises or a
+    node that goes stale. Scoping a coordinate lookup to the wrong process
+    names a widget in the wrong application: a confidently wrong answer,
+    worse than the coordinate the caller falls back to.
+    """
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[
+            FakeElement("frame", "Example", pid=4321),
+            # Same caption, pid unreadable -- possibly another process.
+            FakeElement("frame", "Example", pid=None),
+        ],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    assert r._pid_from_tree(session.window) is None, (
+        "a matching frame with an unreadable pid was discarded, leaving the "
+        "other frame looking like a unique match"
+    )
+    assert r._pid_by_handle == {}, "an abandoned sweep must cache nothing"
+
+
+def test_an_unresolved_window_is_not_swept_for_again_immediately():
+    """A miss costs one whole-desktop sweep, not one per event.
+
+    Only successes were cached, so a window the sweep cannot resolve -- no
+    frame carrying its caption here -- was swept for again on every call, and
+    `_resolve` runs for hovers and `inspect` as well as presses. One sweep is
+    up to `len(WINDOW_ROLES)` desktop-wide `elements(role=...)` queries over
+    AT-SPI; `resolve_keyboard`'s own docstring records that shape of
+    per-event accessibility cost at ~1.2s a key and 225s of accumulated lag.
+    An application publishing no frame at all on KWin or COSMIC would have
+    paid it on every click.
+    """
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[FakeElement("frame", "Another Window", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    window = session.window
+    assert r._pid_from_tree(window) is None
+    first = len(session.role_queries)
+    assert first, "the first call made no sweep at all"
+
+    assert r._pid_from_tree(window) is None
+    assert len(session.role_queries) == first, (
+        "the second call swept the desktop again inside the hold-off"
+    )
+    assert r._pid_by_handle == {}, "a miss must not be cached as a pid"
+
+
+def test_the_hold_off_is_measured_from_when_the_sweep_finished():
+    """A slow sweep must not expire its own hold-off before it returns.
+
+    The sweeps this guards against are the slow ones -- `resolve_keyboard`
+    records ~1.2s for a query of this shape -- and the hold-off is a second.
+    A deadline taken *before* the sweep would therefore already be in the
+    past by the time a slow one came back, so the next event would sweep
+    again and the hold-off would buy nothing on exactly the sessions it
+    exists for. The other tests here use instant fakes and cannot tell the
+    two apart.
+
+    Driven by a controlled clock rather than real sleeps: a test that leaves
+    a few tens of milliseconds between the deadline and the next lookup
+    fails whenever CI pauses the process for longer than that, which would
+    make it flaky about correct behaviour. The clock advances only inside
+    the sweep and is frozen between the two lookups, so the margin is exact.
+    """
+    clock = {"now": 1000.0}
+
+    class SlowSession(TreePidSession):
+        """Each role query costs fake time, as a desktop-wide one does."""
+
+        def elements(self, within=None, predicate=None, **kwargs):
+            clock["now"] += 0.3
+            return super().elements(within=within, predicate=predicate, **kwargs)
+
+    session = SlowSession(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[FakeElement("frame", "Another Window", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    with (
+        mock.patch.object(resolver_module.time, "monotonic", lambda: clock["now"]),
+        mock.patch.object(resolver_module, "_PID_MISS_TTL", 1.0),
+    ):
+        began = clock["now"]
+        assert r._pid_from_tree(session.window) is None
+        assert clock["now"] - began > 1.0, (
+            "the fake sweep did not outlast the TTL, so this test cannot "
+            "distinguish the two deadlines"
+        )
+        before = len(session.role_queries)
+        assert r._pid_from_tree(session.window) is None
+        assert len(session.role_queries) == before, (
+            "the hold-off had already expired when the slow sweep returned, "
+            "so it was timed from the sweep's start rather than its finish"
+        )
+
+
+def test_a_miss_is_retried_once_the_hold_off_expires():
+    """The hold-off is a cost control, not a verdict about the window.
+
+    A frame can appear a moment later -- an application still starting -- so
+    an expired entry has to sweep again rather than answer None for the life
+    of the window.
+    """
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[FakeElement("frame", "Another Window", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    window = session.window
+    assert r._pid_from_tree(window) is None
+    first = len(session.role_queries)
+
+    # Expire it rather than sleeping the suite for the real TTL.
+    for key in list(r._pid_miss_until):
+        r._pid_miss_until[key] = 0.0
+    # The frame the application had not published yet.
+    session._frames.append(FakeElement("frame", "Example", pid=4321))
+
+    assert r._pid_from_tree(window) == 4321
+    assert len(session.role_queries) > first, "an expired hold-off swept nothing"
+    assert r._pid_miss_until == {}, "the expired entry was left behind"
+
+
+def test_an_unstripped_accessible_caption_still_matches():
+    # `_identify` strips the title it pins; an accessible caption need not be
+    # stripped at all, and comparing the two raw misses the frame entirely.
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[FakeElement("frame", "Example ", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    r.resolve(150, 100)
+    assert 4321 in session.element_at_pids
+
+
+def test_a_second_window_with_the_same_caption_is_not_served_from_cache():
+    """The cache is keyed on the handle, so a different window re-sweeps.
+
+    Keyed on the caption it would outlive the window that earned it: once a
+    pid owned "Example", a click in a *different* window that later took
+    that caption would be scoped to the first process, and the ambiguity
+    check would never run again.
+    """
+    first = FakeWindow(pid=None, title="Example")
+    session = TreePidSession(
+        window=first,
+        frames=[FakeElement("frame", "Example", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    r.resolve(150, 100)
+    assert session.element_at_pids == [4321]
+
+    # A different window, same caption, and now two processes claim it.
+    session.window = FakeWindow(pid=None, title="Example")
+    session._frames = [
+        FakeElement("frame", "Example", pid=4321),
+        FakeElement("frame", "Example", pid=9876),
+    ]
+    r.resolve(151, 101)
+    assert session.element_at_pids[-1] is None, (
+        "the second window was served the first window's pid from cache"
+    )
+
+
 def test_off_wayland_resolve_calls_element_at_unscoped():
     # Where coordinates are trustworthy, `element_at` is called as before --
     # no pid -- so an older pyguitest with only the two-argument form still

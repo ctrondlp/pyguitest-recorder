@@ -91,7 +91,7 @@ __all__ = [
     "ValidationError",
 ]
 
-PROFILE = "pyguitest-0.37"
+PROFILE = "pyguitest-0.38"
 """The API profile this generator targets, recorded in the output header.
 
 Bumped with the pyguitest whose surface the emitted calls were actually
@@ -226,9 +226,17 @@ window coordinates rather than passing it over, so a click on a GTK4
 window resolves to the widget under it where it used to resolve to
 nothing. And `Role.ALERT` / `Role.FILE_CHOOSER` are new as window roles
 there, which `_WINDOW_ROLES` below mirrors.
+
+0.38 is the first step in a while that buys this generator *nothing* --
+its addition is `Session.expect_focused`, which nothing here emits and the
+resolver does not read. It moves anyway, and deliberately: the profile is a
+claim about which pyguitest `validate()` checked the emitted calls against,
+and the suite now runs against 0.38.0, so leaving it at 0.37 would make the
+header name a release this output was no longer verified on. A step that
+buys nothing is still a step that happened.
 """
 
-FLOOR = "0.37.0"
+FLOOR = "0.38.0"
 """The oldest pyguitest a generated script replays correctly on every platform.
 
 What `--require-version` writes into a script (`_require_version_line`), and

@@ -52,6 +52,14 @@ that a deep chain cannot wander into the session's own shell."""
 MAX_DEPTH = 24
 """Descent limit, so a malformed accessible tree cannot spin forever."""
 
+_PID_MISS_TTL = 1.0
+"""Seconds before an unresolved window is swept for again.
+
+Short, because the thing it caches is an absence that an
+application can end at any moment by publishing its frame; long
+enough that a burst of hovers and clicks costs one whole-desktop
+sweep rather than one apiece. See `_pid_miss_until`."""
+
 WINDOW_ROLES = frozenset({"frame", "window", "dialog", "alert", "file chooser"})
 """Accessible roles that are a toplevel rather than something to click.
 
@@ -707,6 +715,58 @@ class DesktopResolver:
     but answers when scoped to one already-placed window's process -- the one
     thing that makes a click nameable by coordinate there. None off Wayland and
     where the window backend publishes no pid."""
+    _live_window: Any = field(default=None, init=False)
+    """The live pyguitest Window the resolve in progress landed in.
+
+    Carried the same way as `_click_pid`, and for `_pid_from_tree` alone:
+    the `WindowRef` that leaves `_describe` is the *recording's* identity
+    (first title seen, no handle), which is the right thing to replay
+    against and the wrong thing to look a live tree up by."""
+    _pid_miss_until: dict[Any, float] = field(default_factory=dict, init=False)
+    """Backend window handle -> when another tree sweep for it is worth making.
+
+    The companion to `_pid_by_handle`, and the reason is cost. That cache
+    holds only successes, so every window the sweep cannot resolve -- no
+    frame carrying its caption, two frames carrying it, or a role query that
+    could not be read -- was swept for again on *every* call, and `_resolve`
+    runs for hovers and `inspect` as well as presses. One sweep is up to
+    `len(WINDOW_ROLES)` whole-desktop `session.elements(role=...)` queries
+    over AT-SPI, which is the same shape of per-event accessibility cost
+    `resolve_keyboard` records at ~1.2 s a key and 225 s of accumulated lag;
+    a queue that falls behind makes later text runs fail closed. An
+    application that publishes no frame at all on KWin or COSMIC -- Electron,
+    say -- would have paid it on every click.
+
+    Expiring rather than permanent, because a miss is not a fact about the
+    window: a frame can appear a moment later, as an application finishes
+    starting. `_PID_MISS_TTL` is short enough that a window becoming
+    resolvable is picked up almost at once, and long enough that a burst of
+    events costs one sweep rather than one each."""
+    _pid_by_handle: dict[Any, int] = field(default_factory=dict, init=False)
+    """Backend window handle -> the pid its accessible frame reports.
+
+    The fallback behind `_click_pid` on a window backend that publishes no
+    pid: kdotool (KWin) and COSMIC's toplevel protocol both do, and a click
+    there was therefore nameable by coordinate on neither. AT-SPI's own
+    `pid` does not come from the window backend -- it is
+    `get_process_id()` on the accessible node -- so the tree can answer where
+    the compositor will not. **Measured 2026-12-17 on both**: the frame
+    matching the window's caption reported the application's real pid, and
+    `element_at` scoped to it then answered at 3 of 3 points inside the
+    window where the unscoped call raised CapabilityUnsupported every time.
+
+    Keyed on the **handle**, not the caption, and only ever holding a
+    definite answer. Keyed on the caption it would outlive the window that
+    earned it: once a pid owned "Example", a click in a *different* window
+    that later took that caption would be scoped to the first process and
+    the ambiguity check would never run again. A handle names one window for
+    its lifetime and a window's pid cannot change, so a hit is safe to keep;
+    a different window simply misses and sweeps afresh.
+
+    Misses and failures are deliberately **not** cached. A frame that
+    registers after the first lookup must become nameable, and a transient
+    read failure must not become a permanent refusal. The sweep it saves is
+    the common success case, which is the expensive one worth saving."""
     _element_at_scopes: bool = field(default=False, init=False)
     """Whether the session's `element_at` accepts a `pid` scope -- pyguitest
     from the release that added it. Decided once, since the session does not
@@ -1163,6 +1223,104 @@ class DesktopResolver:
             return
         self._forget_popup()
 
+    def _pid_from_tree(self, window: Any) -> int | None:
+        """The pid of the accessible frame naming `window`, if exactly one is.
+
+        Only ever consulted where the window backend published none. The
+        uniqueness requirement is the whole safety of it: two windows with
+        the same caption give two candidate processes, and scoping a
+        coordinate lookup to the wrong one would name a widget in the wrong
+        application -- a confidently wrong answer, which is worse here than
+        the coordinate the caller falls back to. Same reasoning as
+        `wait_for_window`'s own same-title collision refusal, and it is not
+        hypothetical: a live run met three frames named `TortureTest` at once
+        (two leaked by an earlier probe) and this refused all three.
+
+        The caption matched is the window's **live** one, not the pinned
+        title the `WindowRef` carries, and both sides are stripped --
+        `_identify` strips what it pins, and an accessible caption need not
+        be stripped at all, so comparing the two raw misses the frame.
+
+        **Anything unread leaves uniqueness unresolved.** A role query that
+        raises could be hiding a second candidate, and a candidate whose name
+        or pid cannot be read could be that candidate; treating either as "no
+        match" would let an incomplete scan pass for a unique one. Both
+        therefore abandon the lookup rather than narrowing it, and nothing is
+        cached from an abandoned one.
+        """
+        if window is None:
+            return None
+        key = self._identity_key(window)
+        cached = self._pid_by_handle.get(key)
+        if cached is not None:
+            return cached
+        # A recent sweep that resolved nothing stands for `_PID_MISS_TTL`
+        # seconds; see `_pid_miss_until` for why repeating it per event is
+        # the cost worth avoiding, and why it expires rather than sticks.
+        miss_until = self._pid_miss_until.get(key)
+        if miss_until is not None:
+            if time.monotonic() < miss_until:
+                return None
+            del self._pid_miss_until[key]
+        try:
+            title = (window.title or "").strip()
+        except Exception:  # noqa: BLE001 - an unreadable window names nothing
+            return None
+        if not title:
+            return None
+        pid = self._sweep_pid_for_caption(title)
+        if pid is None:
+            # Every way the sweep can come back empty is held off the same
+            # way -- nothing found, two candidates, or a query that could not
+            # be read -- because what the hold-off buys is not knowing the
+            # answer, it is not paying for the same whole-desktop sweep again
+            # on the next event.
+            self._pid_miss_until[key] = time.monotonic() + _PID_MISS_TTL
+            return None
+        self._pid_by_handle[key] = pid
+        return pid
+
+    def _sweep_pid_for_caption(self, title: str) -> int | None:
+        """The pid of the one accessible window-role node named `title`.
+
+        The sweep behind `_pid_from_tree`, split out so that method stays
+        the cache layer and this stays the search; see there for why only a
+        unique match is accepted and why anything unread abandons rather
+        than narrows.
+
+        None covers all three failures deliberately: no candidate, more than
+        one, and a query or node that could not be read. The caller treats
+        them alike, holding off the next sweep either way, because none of
+        them yields a pid to scope a lookup with.
+        """
+        found: list[int] = []
+        for role in WINDOW_ROLES:
+            try:
+                candidates = list(self.session.elements(role=role))
+            except Exception:  # noqa: BLE001 - see the docstring: unread, not absent
+                return None
+            for element in candidates:
+                try:
+                    name = (element.name or "").strip()
+                    pid = getattr(element, "pid", None)
+                except Exception:  # noqa: BLE001 - a node going stale mid-read
+                    return None
+                if name == title:
+                    if pid is None:
+                        # The same invariant as the unread cases above, and
+                        # the one this skipped: pyguitest turns a failed
+                        # process-id read into None, so a frame carrying the
+                        # caption with no pid IS a candidate -- possibly a
+                        # second process. Dropping it and calling the rest
+                        # unique is how an incomplete scan passes for a
+                        # complete one, which is the single thing this
+                        # function exists to refuse.
+                        return None
+                    found.append(pid)
+        if len(set(found)) != 1:
+            return None
+        return found[0]
+
     def _resolve(
         self, x: int, y: int, screen: int, *, spend: bool, when: float | None = None
     ) -> Target:
@@ -1175,6 +1333,22 @@ class DesktopResolver:
         # `_live_at`); carried as state because `_element` is a replaceable,
         # two-argument seam. None where the window backend publishes no pid.
         self._click_pid = getattr(window, "pid", None) if window is not None else None
+        if (
+            self._click_pid is None
+            and window is not None
+            and self.wayland
+            and self._element_at_scopes
+            # Nothing consumes the pid unless elements are actually being
+            # resolved: `_coordinate_element` skips the lookup entirely
+            # without this, so a coordinate-only hover would pay for a
+            # desktop-wide sweep whose answer is then discarded.
+            and self._resolves_elements
+        ):
+            # kdotool and COSMIC publish no pid, which left every click in
+            # those sessions unnameable by coordinate. The accessible tree
+            # knows it; see `_pid_from_tree` for why only a unique caption
+            # match is accepted and why nothing unread is narrowed past.
+            self._click_pid = self._pid_from_tree(self._live_window)
         element, reason = self._coordinate_element(x, y, window)
         if element is not None:
             return Target(x=x, y=y, screen=screen, window=window, element=element)
@@ -2739,6 +2913,13 @@ class DesktopResolver:
 
     def _describe(self, window: Any) -> WindowRef:
         """Snapshot a pyguitest Window under a *stable* identity."""
+        # The live window, kept for `_pid_from_tree`: the WindowRef below
+        # carries the *pinned first* title and no handle at all, and both
+        # matter. A tree lookup keyed on the pinned title finds whichever
+        # window owns that caption *now* -- window A retitling to "*Untitled"
+        # while B takes "Untitled" would scope A's click to B -- and a cache
+        # keyed on the caption outlives the window that earned it.
+        self._live_window = window
         identity = self._identify(window)
         return WindowRef(
             title=identity.title,

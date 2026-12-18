@@ -3,6 +3,147 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
+## [0.26.0] — 2026-12-18
+
+### Changed
+
+- **The pyguitest floor is now 0.38.0, and `PROFILE` moves with it to
+  `pyguitest-0.38`.** `tests/test_docs.py` holds the declared floor equal to
+  `FLOOR` and the sample `Profile:` lines equal to `PROFILE`, and
+  `tests/test_generator.py` holds `PROFILE` equal to the installed
+  pyguitest's minor line, so these move together or not at all.
+
+  **Unlike every earlier step, this one buys this package nothing.** 0.38.0
+  adds `Session.expect_focused`, which nothing here emits and the resolver
+  does not read; a script generated under 0.37.0 replays identically. The
+  step is taken because the profile is a claim about which pyguitest
+  `validate()` checked the emitted calls against, and that is now 0.38.0 --
+  leaving the header at 0.37 would name a release this output is no longer
+  verified against. Recorded explicitly so a reader comparing floors does
+  not go looking for the emitted call that forced it.
+
+### Fixed
+
+- **A restarted effect log no longer starts deaf.** `stop()` sets the
+  `_stopping` flag that keeps the worker out of its loop, and `start()` did
+  not clear it, so a second `start()` on the same instance registered every
+  listener, returned True, and then had the worker return without ever
+  running the loop -- a log that looks started, holds its listeners and
+  dispatches nothing. A regression the default-context fix below brought
+  with it: a private-context loop restarted correctly before the flag
+  existed. Pinned by a test that drives the real `start()`.
+
+- **A frame carrying the window's caption with no readable pid no longer
+  looks like an absence.** pyguitest turns a failed process-id read into
+  None, so such a frame is a candidate -- possibly a second process -- and
+  skipping it let the one readable pid pass for a unique match. That is the
+  incomplete-scan-passing-for-complete case this lookup exists to refuse,
+  already honoured for a role query that raises and a node that goes stale;
+  scoping a coordinate lookup to the wrong process names a widget in the
+  wrong application, which is worse than the coordinate the caller falls
+  back to.
+
+- **The effect log's startup guard stays attached until its loop is
+  running.** A GLib source belongs to its context, not to the worker that
+  attached it, so another dispatcher of the shared default context could run
+  the guard and retire it inside the very window it covers -- after which a
+  stop landing before `run()` had no shutdown source left and the timed join
+  expired with the worker still alive. It now reports "keep me" until the
+  loop is running, and is a timeout source rather than an idle one, since an
+  idle declining to retire would spin as fast as whatever dispatches it.
+
+- **A window the pid sweep cannot resolve is no longer swept for on every
+  event.** Only successes were cached, so a window with no frame carrying
+  its caption -- two frames carrying it, or a role query that could not be
+  read -- cost a fresh sweep per call, and `_resolve` runs for hovers and
+  `inspect` as well as presses. One sweep is up to `len(WINDOW_ROLES)`
+  desktop-wide `elements(role=...)` queries over AT-SPI, the same shape of
+  per-event accessibility cost `resolve_keyboard` records at ~1.2s a key and
+  225s of accumulated lag; an application publishing no frame at all on KWin
+  or COSMIC would have paid it on every click. Misses now hold off further
+  sweeps for a second (`_PID_MISS_TTL`) and stay retryable afterwards, since
+  a frame can appear as an application finishes starting.
+
+- **A click in a window whose backend publishes no pid can be named by
+  coordinate again.** On native Wayland `element_at` is refused unscoped --
+  a client is never told its screen position -- and answers only when
+  scoped to an already-placed window's process. That scope came from
+  `window.pid`, which is `None` on exactly the two backends that publish
+  none: kdotool (KWin) and COSMIC's toplevel protocol. Every click in those
+  sessions was therefore unnameable by position, leaving only the effect
+  log, which names nothing for the controls that emit no event.
+
+  AT-SPI's own `pid` does not come from the window backend -- it is
+  `get_process_id()` on the accessible node -- so the tree can answer where
+  the compositor will not. Measured on both compositors before building it:
+  the frame matching the window's title reported the application's real
+  pid, and `element_at` scoped to that then answered at 3 of 3 points inside
+  the window, where the unscoped call raised `CapabilityUnsupported` every
+  time.
+
+  The caption matched is the window's **live** one rather than the pinned
+  first title a `WindowRef` carries, and the answer is cached against the
+  window's *handle*: keyed on the caption it would outlive the window that
+  earned it, so a click in a different window that later took that caption
+  would be scoped to the first process with the ambiguity check never
+  running again. Nothing unread narrows the search either -- a role query
+  that raises, or a node that goes stale between enumeration and reading,
+  could be hiding the second candidate, so both abandon the lookup instead
+  of letting an incomplete scan pass for a unique one, and nothing is cached
+  from an abandoned one.
+
+  Only a **unique** caption match is accepted. Two windows sharing a title
+  give two candidate processes, and scoping to the wrong one would name a
+  widget in the wrong application -- a confidently wrong answer, worse than
+  the coordinate it falls back to, and the same refusal `wait_for_window`
+  already makes on that collision. The answer is cached per title, `None`
+  included, because the lookup sweeps every window-role accessible on the
+  desktop and paying that per press would cost more than the naming is
+  worth.
+
+- **The effect log listened on a main context nothing dispatched, so
+  naming a click worked only by accident.** `AtspiEffectLog` created a
+  private `GLib.MainContext`, pushed it thread-default around `Atspi.init()`
+  and ran its loop on that, on the premise that Atspi binds event dispatch
+  to whatever is thread-default when it first initialises. That premise is
+  false: libatspi dispatches on the **default** context whoever initialised
+  it. The loop therefore dispatched nothing, and effects reached the log
+  only when some *other* Atspi user in the same process pumped the default
+  context — which, in the recorder, is the resolver's own calls between
+  clicks. A click's effect then appeared whenever that next happened to be,
+  or not inside `_EFFECT_WINDOW` at all, which is why a list click went
+  unnamed on KWin and COSMIC while the same click on a button was fine.
+
+  Measured rather than reasoned, on Fedora KDE (KWin, Wayland) and
+  Pop!_OS/COSMIC. `dbus-monitor` on the accessibility bus itself showed
+  **96 and 95 `StateChanged` signals** per run, `"selected"` payloads
+  included — so applications were emitting and the bus was carrying them
+  throughout. A listener-only process (importing no pyguitest, so nothing
+  else touched Atspi) heard **nothing** on either box; the same
+  subscription with its loop on the default context heard **every** event,
+  **4-6 ms** after the selection. With the fix in place the real
+  `AtspiEffectLog` in that same listener-only process reports effects
+  **10-11 ms** after the trigger.
+
+  So the delay this was blamed for was never the toolkit's: `_EFFECT_WINDOW`
+  is not too short at 0.6 s, it is roughly fifty times longer than a
+  correctly dispatched effect needs, and the live wait that was "paid for
+  nothing" now ends as soon as the effect lands.
+
+  Two consequences of sharing that context came out of review rather than
+  measurement, and both are handled. `stop()` can no longer be lost: the
+  idle source it attaches may be consumed by any *other* dispatcher of the
+  default context before the worker reaches `run()`, which would re-arm the
+  loop with no shutdown source left and leave the worker running past its
+  own stop, so a `threading.Event` the worker checks before entering the
+  loop now covers that ordering. And the worker takes *ownership* of the
+  default context for the recording's duration, which is uncontended in the
+  recorder's own process and is not in a host application with its own GLib
+  or GTK loop -- embedding is now documented as unsupported for that reason
+  instead of implying compatibility, since GLib gives the context to
+  whichever thread acquires it first and GTK callbacks must run on the
+  thread that created their objects.
+
 ## [0.25.0] — 2026-12-14
 
 A pairing step — the first since 0.23.4, and it spans three pyguitest

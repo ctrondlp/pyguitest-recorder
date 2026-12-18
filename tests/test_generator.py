@@ -4658,6 +4658,18 @@ class TestTheClickThatOpensAWindow:
         rest, so it sits between the two clicks -- and run through the real
         synchronization pass, which converts nothing here and mints the
         dialog's wait at the click inside it.
+
+        The element name is matched in either quote style, and that is
+        load-bearing rather than fussy: the emitter writes `'Confirm'` and
+        only `ruff format` rewrites it to `"Confirm"`, so a double-quoted
+        literal here asserts the formatter rather than the generator. It
+        made this the one test in the suite to fail on the nightly FreeBSD
+        job, which installs `.[x11]` and pytest deliberately without the
+        `dev` extra and so has no ruff. The claim being made is the `via=`
+        credit surviving the rest, which holds either way -- the siblings in
+        this class stay green there because they assert quote-free
+        fragments. `needs_ruff` would also have hidden it, at the cost of
+        the only cross-platform run that exercises this path.
         """
         from pyguitest_recorder.analyzer import SyncOptions, infer_synchronization
 
@@ -4690,7 +4702,11 @@ class TestTheClickThatOpensAWindow:
             "Click",
         ]
         source = generate(analyzed, GeneratorOptions(include_header=False))
-        assert 'gui.button("Confirm", within=example_2).click(via="pointer")' in source
+        assert re.search(
+            r"""gui\.button\(['"]Confirm['"], within=example_2\)"""
+            r"""\.click\(via="pointer"\)""",
+            source,
+        )
 
     @pytest.mark.needs_via
     def test_recording_the_motion_does_not_change_how_the_opener_renders(self, window):
