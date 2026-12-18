@@ -41,7 +41,7 @@ import contextlib
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 __all__ = ["AtspiEffect", "AtspiEffectLog"]
@@ -104,6 +104,21 @@ class AtspiEffect:
     Wayland page tab, list item, tree item or table row named from the log.
     False for the focus and press effects in `_EVENTS`, which say nothing about
     selectability; the default keeps older constructors (the tests') working."""
+
+    source: Any = field(default=None, compare=False, repr=False)
+    """The accessible this effect came from, kept so the window ancestry can
+    be resolved later instead of in the listener callback.
+
+    Measured on GNOME (2026-12-18): walking it per delivered event made a
+    desktop-wide AT-SPI query from the same process take 10.8s against 1.2s
+    with no log running, and skipping only that walk brought it to 2.4s --
+    so the ancestry was ~8.3s of the ~9.5s overhead, paid for events that are
+    almost all discarded. `nearest` resolves it for the handful that match on
+    time, name and role, which is the only place it is read.
+
+    Excluded from `compare` and `repr`: the effects the tests build pass
+    `toplevel` directly and compare as before, and an accessible proxy in a
+    repr would say nothing useful."""
 
     selected_at: float | None = None
     """When the selection this effect's `selectable` came from fired, where
@@ -276,9 +291,16 @@ class AtspiEffectLog:
                 if after <= e.at <= after + within
                 and (before is None or e.at < before)
                 and e.name
-                and e.toplevel == toplevel
                 and e.role not in _WINDOW_ROLES
             ]
+        # The window ancestry is resolved HERE rather than in the listener,
+        # and outside the lock. See `AtspiEffect.source` for the measurement:
+        # walking it per delivered event cost ~8.3s of a 9.5s slowdown on a
+        # concurrent AT-SPI query, for events that are almost all discarded.
+        # The cheap predicates above have already thrown most of them out, so
+        # only a handful of walks happen -- and never while holding the lock
+        # the listener needs to append.
+        candidates = [e for e in candidates if self._toplevel_of(e) == toplevel]
         if not candidates:
             return None
         earliest = min(candidates, key=lambda e: e.at)
@@ -380,7 +402,6 @@ class AtspiEffectLog:
             name = widget.get_name() or ""
             role = widget.get_role_name() or ""
             pid = widget.get_process_id()
-            toplevel = self._toplevel_name(widget)
         except Exception:  # noqa: BLE001 - a reaped accessible is no effect
             return
         with self._lock:
@@ -392,7 +413,8 @@ class AtspiEffectLog:
                     name=name,
                     role=role,
                     pid=pid,
-                    toplevel=toplevel,
+                    toplevel="",
+                    source=widget,
                     selectable=self._is_selection(getattr(event, "type", "")),
                 )
             )
@@ -443,6 +465,25 @@ class AtspiEffectLog:
         except Exception:  # noqa: BLE001 - a selection iface that will not answer
             return None
         return src  # focus:, state-changed:focused, state-changed:pressed
+
+    def _toplevel_of(self, effect: AtspiEffect) -> str:
+        """`effect`'s window name, walking its ancestry on first use.
+
+        An effect recorded by the listener carries its source and an empty
+        `toplevel`; one built by a caller (the tests, and anything replaying
+        a stored log) carries the name and no source. Both answer here, and
+        the walked answer is remembered on the effect so a second candidate
+        pass over the same effect is free.
+
+        Memoised by assignment through `object.__setattr__`, since the
+        dataclass is frozen: the effects live in a deque, never in a set or
+        a dict, so nothing is keyed on the value being written.
+        """
+        if effect.toplevel or effect.source is None:
+            return effect.toplevel
+        name = self._toplevel_name(effect.source)
+        object.__setattr__(effect, "toplevel", name)
+        return name
 
     @staticmethod
     def _toplevel_name(src: Any) -> str:

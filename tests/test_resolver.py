@@ -1879,6 +1879,101 @@ def test_a_candidate_that_goes_stale_mid_read_leaves_it_unresolved():
     assert r._pid_by_handle == {}
 
 
+def test_two_windows_sharing_a_caption_abandon_the_sweep():
+    """A frame unique in the tree is not a window unique on the desktop.
+
+    Where two toplevels carry one caption and only one publishes a frame, the
+    tree looks unambiguous and answers the *other* window's process -- cached
+    under this window's handle, so every later lookup is scoped wrong with no
+    further sweep to correct it. The same refusal as the two-frame case, and
+    for the same reason: a confidently wrong process is worse than the
+    coordinate the caller falls back to.
+    """
+
+    class TwoWindowsOneCaption(TreePidSession):
+        """Two toplevels share the caption; only one publishes a frame."""
+
+        def windows(self):
+            return [self.window, FakeWindow(pid=None, title="Example")]
+
+    session = TwoWindowsOneCaption(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[FakeElement("frame", "Example", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    assert r._pid_from_tree(session.window) is None, (
+        "the sweep took a frame's process for a window that shares its "
+        "caption with another"
+    )
+    assert r._pid_by_handle == {}, "an abandoned sweep must cache nothing"
+
+
+def test_an_ignored_process_never_becomes_a_lookup_scope():
+    """`ignore_pids` keeps the recorder out of its own recording.
+
+    The window-level exclusion tests `window.pid`, which is None on exactly
+    the backends this fallback serves, so an ignored process reaches here
+    unfiltered -- and a coordinate lookup that succeeds never reaches the
+    focus fallback's own check. Scoping to the recorder's own terminal would
+    name the tool in the recording.
+    """
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[FakeElement("frame", "Example", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    r.ignore_pids.add(4321)
+    assert r._pid_from_tree(session.window) is None, (
+        "an ignored process was handed back as a lookup scope"
+    )
+    # Held off as well, deliberately: a window owned by an ignored process is
+    # one this will reject every time, so re-sweeping the desktop for it on
+    # every event is exactly the waste the hold-off exists to stop.
+    assert r._pid_miss_until, "an ignored process still cost a sweep per event"
+
+
+def test_a_cached_pid_does_not_outlive_its_addition_to_ignore_pids():
+    """The set grows after start-up, so the check belongs on the way out.
+
+    `_own_terminal_pids` runs during setup and callers can add more later; a
+    pid cached before an addition would otherwise keep scoping lookups into a
+    process the recorder has since been told to stay out of.
+    """
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[FakeElement("frame", "Example", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    assert r._pid_from_tree(session.window) == 4321
+    assert r._pid_by_handle, "the successful sweep was not cached"
+
+    r.ignore_pids.add(4321)
+    assert r._pid_from_tree(session.window) is None, (
+        "a cached pid outlived its addition to ignore_pids"
+    )
+
+
 def test_a_matching_frame_whose_pid_cannot_be_read_abandons_the_sweep():
     """An unreadable pid is a candidate, not an absence.
 

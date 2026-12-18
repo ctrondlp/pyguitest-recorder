@@ -1253,7 +1253,10 @@ class DesktopResolver:
         key = self._identity_key(window)
         cached = self._pid_by_handle.get(key)
         if cached is not None:
-            return cached
+            # Re-checked on the way out, not only when it was stored: the set
+            # grows after start-up (`_own_terminal_pids`), so a pid cached
+            # before an addition must not keep scoping to it.
+            return None if cached in self.ignore_pids else cached
         # A recent sweep that resolved nothing stands for `_PID_MISS_TTL`
         # seconds; see `_pid_miss_until` for why repeating it per event is
         # the cost worth avoiding, and why it expires rather than sticks.
@@ -1268,7 +1271,27 @@ class DesktopResolver:
             return None
         if not title:
             return None
+        if self._caption_ambiguous(title):
+            # Uniqueness in the accessible tree is not uniqueness among the
+            # windows. Two toplevels can carry one caption while only one of
+            # them publishes a frame, and the sweep would then hand this
+            # window the *other* one's process -- cached under this window's
+            # handle, so every later lookup is scoped wrong without another
+            # sweep to correct it. Same refusal as the two-frame case, for
+            # the same reason: a confidently wrong process is worse than the
+            # coordinate the caller falls back to.
+            self._pid_miss_until[key] = time.monotonic() + _PID_MISS_TTL
+            return None
         pid = self._sweep_pid_for_caption(title)
+        if pid is not None and pid in self.ignore_pids:
+            # The window-level exclusion cannot catch this one: it tests
+            # `window.pid`, which is None on exactly the backends this
+            # fallback exists for, so an ignored process reaches here
+            # unfiltered -- and a coordinate lookup that succeeds never
+            # reaches the focus fallback's own `ignore_pids` check. Scoping
+            # to the recorder's own terminal would name the tool in the
+            # recording, which is the whole point of the set.
+            pid = None
         if pid is None:
             # Every way the sweep can come back empty is held off the same
             # way -- nothing found, two candidates, or a query that could not
@@ -3002,6 +3025,44 @@ class DesktopResolver:
         except TypeError:
             return f"{window.app_id}\x00{window.title}"
         return window
+
+    def _caption_ambiguous(self, title: str) -> bool:
+        """Whether another open window carries this caption too.
+
+        The companion to `_app_id_ambiguous`, asked before a caption is used
+        to look a *process* up: `_pid_from_tree` accepts a frame whose name
+        matches only when exactly one frame carries it, which says nothing
+        about how many backend windows do. Where two share the caption and
+        only one publishes a frame, the tree looks unambiguous and answers
+        the wrong window's process.
+
+        Takes no window, unlike `_app_id_ambiguous`: that one asks whether
+        anything *else* shares an attribute, where this counts how many
+        windows carry the caption at all -- the window being resolved is one
+        of them, so two is already ambiguous. A live list, for the reason
+        that helper gives: the question is what else is open right now.
+
+        Fails open -- a list that cannot be read is not evidence of a second
+        window, and refusing every lookup
+        because the window list is unavailable would lose naming on sessions
+        where it works.
+        """
+        if self.session is None:
+            return False
+        try:
+            live = self.session.windows()
+        except Exception:  # noqa: BLE001 - unreadable is not ambiguous
+            return False
+        seen = 0
+        for other in live:
+            try:
+                if (other.title or "").strip() == title:
+                    seen += 1
+            except Exception:  # noqa: BLE001 - a window that cannot be read
+                continue
+            if seen > 1:
+                return True
+        return False
 
     def _app_id_ambiguous(self, window: Any, among: Any = None) -> bool:
         """Whether another currently open window shares this app_id.

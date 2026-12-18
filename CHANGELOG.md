@@ -33,6 +33,28 @@ was released.
   with it: a private-context loop restarted correctly before the flag
   existed. Pinned by a test that drives the real `start()`.
 
+- **Two windows sharing a caption abandon the sweep.** A frame unique in
+  the accessible tree is not a window unique on the desktop: where two
+  toplevels carry one caption and only one publishes a frame, the tree looked
+  unambiguous and answered the *other* window's process -- cached under this
+  window's handle, so every later lookup was scoped wrong with no further
+  sweep to correct it.
+
+- **An ignored process never becomes a lookup scope.** `ignore_pids` keeps
+  the recorder out of its own recording, and the window-level exclusion tests
+  `window.pid` -- which is None on exactly the backends this fallback serves,
+  so an ignored process reached it unfiltered, and a coordinate lookup that
+  succeeds never reaches the focus fallback's own check. The inferred pid is
+  now checked on the way out, cached ones included, since the set grows after
+  start-up.
+
+- **The session-format fixtures ship in the sdist.** `MANIFEST.in` had no
+  rule for `tests/fixtures/*.json`, so setuptools carried
+  `tests/test_format_migration.py` with nothing for it to open: from an
+  unpacked sdist its fixture list came back empty and the coverage check
+  reported format 1 missing. A packager building from the sdist is who would
+  have found that.
+
 - **A frame carrying the window's caption with no readable pid no longer
   looks like an absence.** pyguitest turns a failed process-id read into
   None, so such a frame is a candidate -- possibly a second process -- and
@@ -42,6 +64,21 @@ was released.
   scoping a coordinate lookup to the wrong process names a widget in the
   wrong application, which is worse than the coordinate the caller falls
   back to.
+
+- **The effect log no longer walks a window ancestry per delivered event.**
+  `_on_event` resolved the effect's window by climbing up to 24 ancestors,
+  each a `get_role_name()` and a `get_parent()` -- up to ~48 synchronous
+  D-Bus calls, from the listener thread, for events that are almost all
+  discarded. Measured on GNOME: a concurrent desktop-wide AT-SPI query took
+  **1.2s with no log running and 10.8s with one**, and skipping only that
+  walk brought it to 2.4s, so the ancestry was ~8.3s of the ~9.5s overhead.
+  The listener now keeps the source and `nearest` resolves the ancestry for
+  the handful of effects that already matched on time, name and role --
+  outside the lock the listener needs. The same query now measures a 2.6x
+  median against 1.9x for the loop alone, which is the floor the
+  default-context design imposes. Live-checked on KWin and COSMIC that a
+  deferred walk still resolves: `nearest` returns the focused entry with its
+  toplevel resolved to the window's title.
 
 - **The effect log's startup guard stays attached until its loop is
   running.** A GLib source belongs to its context, not to the worker that

@@ -278,6 +278,117 @@ def test_stop_before_the_worker_starts_keeps_the_worker_out_of_the_loop():
     assert log._stopping.is_set()
 
 
+def test_the_listener_records_the_source_instead_of_walking_it():
+    """The fix's own site: `_on_event` must not climb the ancestry.
+
+    The test below pins that `nearest` walks lazily; this pins that the
+    listener does not walk at all, which is where the cost was. An effect it
+    records carries an empty `toplevel` and its source, for `_toplevel_of` to
+    resolve if anything ever asks.
+    """
+
+    class _Widget:
+        role_reads = 0
+
+        def get_name(self):
+            return "Confirm"
+
+        def get_role_name(self):
+            type(self).role_reads += 1
+            return "push button"
+
+        def get_process_id(self):
+            return 99
+
+        def get_parent(self):  # pragma: no cover - a walk here is the defect
+            raise AssertionError("the listener climbed the ancestry")
+
+    widget = _Widget()
+    log = AtspiEffectLog()
+    log._on_event(type("E", (), {"source": widget, "type": "focus:"})())
+
+    assert len(log._effects) == 1
+    effect = log._effects[0]
+    assert effect.name == "Confirm"
+    assert effect.toplevel == "", "the listener resolved the window ancestry"
+    assert effect.source is widget, "the source was not kept for later"
+    assert _Widget.role_reads == 1, (
+        f"the widget's role was read {_Widget.role_reads} times -- more than "
+        f"the effect's own field needs, so something walked"
+    )
+
+
+def test_the_window_ancestry_is_walked_only_for_a_candidate():
+    """The listener must not pay for the ancestry of every event it sees.
+
+    Measured on GNOME: walking it per delivered event made a concurrent
+    desktop-wide AT-SPI query take 10.8s against 1.2s with no log running,
+    and skipping only that walk brought it to 2.4s. `nearest` filters on
+    time, name and role first, so only the few survivors are walked.
+    """
+
+    class _Node:
+        """An accessible whose ancestry costs something to climb."""
+
+        def __init__(self, name, walks):
+            self._name = name
+            self._walks = walks
+
+        def get_role_name(self):
+            self._walks.append(self._name)
+            return "frame"
+
+        def get_name(self):
+            return self._name
+
+        def get_parent(self):  # pragma: no cover - the role stops the walk
+            return None
+
+    walks = []
+    log = AtspiEffectLog()
+    # Three effects in the window, one of which the cheap predicates reject.
+    log._effects.append(
+        AtspiEffect(
+            at=1.0,
+            name="Wanted",
+            role="push button",
+            pid=1,
+            toplevel="",
+            source=_Node("Main", walks),
+        )
+    )
+    log._effects.append(
+        AtspiEffect(
+            at=1.1,
+            name="",
+            role="push button",
+            pid=1,
+            toplevel="",
+            source=_Node("Nameless", walks),
+        )
+    )
+    log._effects.append(
+        AtspiEffect(
+            at=99.0,
+            name="Later",
+            role="push button",
+            pid=1,
+            toplevel="",
+            source=_Node("OutOfWindow", walks),
+        )
+    )
+
+    found = log.nearest(after=1.0, within=0.5, toplevel="Main")
+    assert found is not None and found.name == "Wanted"
+    assert walks == ["Main"], (
+        f"walked {walks} -- an effect outside the window, or one the cheap "
+        f"predicates reject, had its ancestry climbed"
+    )
+    # And the answer is remembered rather than re-walked.
+    assert log.nearest(after=1.0, within=0.5, toplevel="Main") is not None
+    assert walks == ["Main"], "the second pass walked the ancestry again"
+
+
 def _stub_glib(monkeypatch=None):
     """Install stand-in `gi`/`gi.repository` modules; return the fake GLib.
 
