@@ -7,6 +7,12 @@
 include CHANGELOG.md
 include config.example.toml
 # The live-check scripts the README names by path, and the pages it links to.
+# The session-format fixtures `tests/test_format_migration.py` reads back.
+# Setuptools infers the test module but not its data, so an sdist carried the
+# test with nothing for it to open: `_fixtures()` came back empty and the
+# coverage check reported format 1 missing. A packager building from the
+# sdist is who would have found that.
+recursive-include tests/fixtures *.json
 recursive-include scripts *
 recursive-include docs *
 prune docs/__pycache__

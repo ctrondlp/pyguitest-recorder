@@ -14,9 +14,24 @@ the widget. A plain push button is the one common control this cannot name --
 Qt publishes no observable event for its click -- which stays a coordinate.
 
 It is a gi.Atspi client of its own, independent of the resolver's pyguitest
-session, and runs its event loop on a private `GMainContext` in a daemon
-thread so it neither needs nor disturbs the main thread's synchronous AT-SPI
-queries. Started and stopped by the recorder around a recording; absent (and
+session, and runs its event loop in a daemon thread so it neither needs nor
+disturbs the main thread's synchronous AT-SPI queries. That loop runs on the
+**default** `GMainContext`, because that is where libatspi dispatches (a
+private one received nothing -- see `start`), which means the worker thread
+takes ownership of the default context while a recording is running.
+
+For the recorder's own process that is uncontended: nothing else there runs
+a GLib loop. **Embedding this inside an application that has its own GLib or
+GTK main loop is not a supported configuration**, and the ownership is why:
+whichever thread acquires the default context first keeps it, so a host that
+starts a recording before entering its own loop would find that loop unable
+to acquire the context, and GLib callbacks -- GTK's included, which must run
+on the thread their objects were created on -- dispatching on this worker
+instead. A host whose loop is already running keeps ownership and dispatches
+these listeners itself, which works, but the recorder does not coordinate
+with a host loop and should not be asked to.
+
+Started and stopped by the recorder around a recording; absent (and
 harmless) everywhere else.
 """
 
@@ -26,7 +41,7 @@ import contextlib
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 __all__ = ["AtspiEffect", "AtspiEffectLog"]
@@ -52,6 +67,15 @@ _EVENTS = (
 # them an effect inside a message box or a Save dialog was walked straight
 # through to the application and tied to no window at all.
 _WINDOW_ROLES = frozenset({"frame", "window", "dialog", "alert", "file chooser"})
+
+_GUARD_INTERVAL_MS = 25
+"""How often the startup guard re-checks, in milliseconds.
+
+The guard covers the window between `_run` attaching it and `MainLoop.run()`
+being entered -- microseconds in practice -- so the interval only decides how
+soon a stop that lands inside that window is noticed. Small enough that the
+timed join in `stop` never waits on it, large enough that it cannot busy-spin
+the way an idle source returning SOURCE_CONTINUE would."""
 
 
 @dataclass(frozen=True)
@@ -80,6 +104,21 @@ class AtspiEffect:
     Wayland page tab, list item, tree item or table row named from the log.
     False for the focus and press effects in `_EVENTS`, which say nothing about
     selectability; the default keeps older constructors (the tests') working."""
+
+    source: Any = field(default=None, compare=False, repr=False)
+    """The accessible this effect came from, kept so the window ancestry can
+    be resolved later instead of in the listener callback.
+
+    Measured on GNOME (2026-12-18): walking it per delivered event made a
+    desktop-wide AT-SPI query from the same process take 10.8s against 1.2s
+    with no log running, and skipping only that walk brought it to 2.4s --
+    so the ancestry was ~8.3s of the ~9.5s overhead, paid for events that are
+    almost all discarded. `nearest` resolves it for the handful that match on
+    time, name and role, which is the only place it is read.
+
+    Excluded from `compare` and `repr`: the effects the tests build pass
+    `toplevel` directly and compare as before, and an accessible proxy in a
+    repr would say nothing useful."""
 
     selected_at: float | None = None
     """When the selection this effect's `selectable` came from fired, where
@@ -114,6 +153,18 @@ class AtspiEffectLog:
         self._loop: Any = None
         self._context: Any = None
         self._listeners: list[Any] = []
+        self._stopping = threading.Event()
+        """Set by `stop`, checked by the worker before it enters the loop.
+
+        The idle source `stop` attaches cannot carry this alone now that the
+        loop runs on the *shared* default context: any other dispatcher of
+        that context -- a second effect log, a host application's own loop,
+        pyguitest's dogtail calls -- can consume the source before this
+        worker reaches `run()`, and the callback removes it. `run()` then
+        re-arms the loop with no shutdown source left, the timed join
+        expires, and the worker outlives the `stop()` that was supposed to
+        end it. With a private context only this worker could dispatch that
+        source, so the ordering could not arise; it can now."""
 
     def start(self) -> bool:
         """Begin listening. Returns False if AT-SPI cannot be started.
@@ -123,13 +174,26 @@ class AtspiEffectLog:
         leave clicks on coordinates rather than take down `Recorder` startup
         (which calls this with no try/except around it).
 
-        Atspi is imported and initialised here, on the caller's (main) thread,
-        and the private context is created and made this instance's before the
-        worker thread touches anything: gi.Atspi binds its event dispatch to
-        the context that is thread-default when it first initialises, so doing
-        that setup in the worker thread -- after pyguitest's own pyatspi has
-        initialised Atspi on the default context -- left the listener on a
-        context nothing ran, and it saw no events (measured live).
+        Atspi is imported and initialised here, on the caller's (main)
+        thread, and the loop runs on the **default** main context, which is
+        where libatspi dispatches events -- whoever initialised it and
+        whatever was thread-default at the time.
+
+        This used to create a private `MainContext`, push it thread-default
+        around `Atspi.init()` and run the loop on that, on the premise that
+        Atspi binds dispatch to whatever is thread-default when it first
+        initialises. **Measured false, 2026-12-17, on KWin and COSMIC
+        alike**: with the a11y bus carrying 95-96 `StateChanged` signals per
+        run (confirmed by `dbus-monitor` on the bus itself), a
+        listener-only process built that way heard **nothing**, while a
+        listener whose loop ran on the default context heard every one --
+        after **4-6 ms**. The private context was dispatching nothing, and
+        effects only ever arrived in a process where some *other* Atspi
+        user (pyguitest's own resolver calls, in the recorder's case)
+        pumped the default context incidentally. That is why a click's
+        effect could appear hundreds of milliseconds late, or not at all
+        inside `_EFFECT_WINDOW`: the delay was the next pump, not the
+        toolkit.
         """
         try:
             import gi  # noqa: PLC0415
@@ -138,8 +202,7 @@ class AtspiEffectLog:
             from gi.repository import Atspi, GLib  # noqa: PLC0415
         except (ImportError, ValueError):
             return False
-        self._context = GLib.MainContext.new()
-        self._context.push_thread_default()
+        self._context = GLib.MainContext.default()
         try:
             Atspi.init()
             for event_type in _EVENTS:
@@ -151,8 +214,6 @@ class AtspiEffectLog:
         except Exception:  # noqa: BLE001 - a dead a11y bus degrades, not raises
             self._listeners.clear()
             return False
-        finally:
-            self._context.pop_thread_default()
         # The loop is created HERE, before the worker starts, so `stop` always
         # has it: created inside the worker instead, a stop() racing a slow
         # thread start found `_loop` still None, quit nothing, timed out the
@@ -160,21 +221,36 @@ class AtspiEffectLog:
         # for the life of the process. Reachable in practice: Recorder.start()
         # stops this immediately when the capture backend fails to start.
         self._loop = GLib.MainLoop.new(self._context, False)
+        # Cleared here, because `stop()` sets it and nothing else unsets it:
+        # a second `start()` on the same instance would otherwise register
+        # every listener, return True, and then have `_run` see the flag
+        # still set and return without ever running the loop -- a log that
+        # looks started, holds its listeners, and dispatches nothing. The
+        # flag only exists to close the window between `start()` and the
+        # worker reaching its loop, so a fresh start is exactly where it
+        # stops meaning anything. (Restarting worked before the default-
+        # context fix introduced the flag, so this is a regression it
+        # brought with it, not a pre-existing limit.)
+        self._stopping.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
         return True
 
     def stop(self) -> None:
         """Stop the event loop, release the listeners, stop appending."""
+        self._stopping.set()
         loop, context = self._loop, self._context
         if loop is not None and context is not None:
             from gi.repository import GLib  # noqa: PLC0415
 
-            # Quit via an idle source attached to the private context rather
-            # than loop.quit() alone: a quit that lands before run() begins is
-            # lost (run re-arms the loop), while an attached source fires as
-            # soon as the loop dispatches -- however late the worker thread
-            # gets there -- so both orderings end it.
+            # Quit via an idle source attached to the loop's context as
+            # well as setting `_stopping`: a bare loop.quit() that lands
+            # before run() begins is lost (run re-arms the loop), while the
+            # source fires as soon as *someone* dispatches that context. The
+            # two cover different orderings and neither covers both -- the
+            # source can be consumed by another dispatcher before this
+            # worker starts, which is what `_stopping` is for, and
+            # `_stopping` alone cannot interrupt a loop already running.
             source = GLib.Idle()
             source.set_callback(lambda *_a: loop.quit() or GLib.SOURCE_REMOVE)
             source.attach(context)
@@ -215,9 +291,16 @@ class AtspiEffectLog:
                 if after <= e.at <= after + within
                 and (before is None or e.at < before)
                 and e.name
-                and e.toplevel == toplevel
                 and e.role not in _WINDOW_ROLES
             ]
+        # The window ancestry is resolved HERE rather than in the listener,
+        # and outside the lock. See `AtspiEffect.source` for the measurement:
+        # walking it per delivered event cost ~8.3s of a 9.5s slowdown on a
+        # concurrent AT-SPI query, for events that are almost all discarded.
+        # The cheap predicates above have already thrown most of them out, so
+        # only a handful of walks happen -- and never while holding the lock
+        # the listener needs to append.
+        candidates = [e for e in candidates if self._toplevel_of(e) == toplevel]
         if not candidates:
             return None
         earliest = min(candidates, key=lambda e: e.at)
@@ -247,14 +330,69 @@ class AtspiEffectLog:
 
     # -- listener thread ----------------------------------------------------
     def _run(self) -> None:
-        # The listeners were registered on `self._context`, and the loop was
-        # created on it, in `start`; this thread only runs it so their events
-        # are dispatched.
-        self._context.push_thread_default()
-        try:
-            self._loop.run()
-        finally:
-            self._context.pop_thread_default()
+        # Never enter the loop if stop() already ran: see `_stopping`. Checked
+        # here rather than only in stop() because the thread may not have been
+        # scheduled yet when stop() returned.
+        if self._stopping.is_set():
+            return
+        # And again *inside* the loop, because the check above is not the end
+        # of it: between it and `run()` below, stop() can set the flag while
+        # another dispatcher of the shared default context consumes stop()'s
+        # own idle source, which removes it -- `run()` then re-arms a loop
+        # with nothing left to end it and the timed join expires. This source
+        # fires on the loop's first dispatch, whoever drives it, so the
+        # ordering has nowhere left to hide.
+        from gi.repository import GLib  # noqa: PLC0415
+
+        # A timeout rather than an idle source, because the callback now
+        # declines to retire until the loop is running (see
+        # `_quit_if_stopping`): an idle returning SOURCE_CONTINUE would spin
+        # as fast as whatever dispatches the context, where a timeout costs
+        # one wake-up per interval and closes the same window.
+        armed = GLib.Timeout(_GUARD_INTERVAL_MS)
+        armed.set_callback(self._quit_if_stopping)
+        armed.attach(self._context)
+        # Runs the loop over the *default* context, which is where libatspi
+        # dispatches (see `start`). Nothing is pushed thread-default here:
+        # `MainLoop.run()` acquires the default context for this thread, and
+        # that is exactly the acquisition the events need.
+        #
+        # The ownership this takes is real and is documented at module level
+        # rather than papered over here: in the recorder's own process
+        # nothing else runs a GLib loop, so the acquisition is uncontended;
+        # inside a host application with its own loop it is not, and that
+        # configuration is unsupported. The earlier wording here claimed an
+        # embedder "has a loop of its own pumping the same events", which is
+        # only true once that loop is already running -- it says nothing
+        # about a host that starts a recording first and enters its loop
+        # afterwards.
+        self._loop.run()
+
+    def _quit_if_stopping(self, *_args: Any) -> Any:
+        """Quit the loop if `stop` ran before it started; see `_run`.
+
+        **Stays attached until the loop is actually running.** A GLib source
+        belongs to its context, not to the worker that attached it, so any
+        other dispatcher of the shared default context can run this callback
+        before the worker reaches `run()`. Removing itself then would retire
+        the guard inside the very window it exists to cover: `stop()` sets
+        the flag, that same dispatcher consumes `stop()`'s own idle source,
+        and the worker goes on to enter a loop with no shutdown source left
+        -- the timed join expires and the worker outlives the stop. So it
+        reports "keep me" while the loop is not yet running, and retires
+        only once `stop()` has a running loop it can quit directly, or once
+        stopping has been handled here.
+        """
+        from gi.repository import GLib  # noqa: PLC0415
+
+        if self._stopping.is_set():
+            if self._loop is not None:
+                self._loop.quit()
+            return GLib.SOURCE_REMOVE
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
 
     def _on_event(self, event: Any) -> None:
         widget = self._widget_of(event)
@@ -264,7 +402,6 @@ class AtspiEffectLog:
             name = widget.get_name() or ""
             role = widget.get_role_name() or ""
             pid = widget.get_process_id()
-            toplevel = self._toplevel_name(widget)
         except Exception:  # noqa: BLE001 - a reaped accessible is no effect
             return
         with self._lock:
@@ -276,7 +413,8 @@ class AtspiEffectLog:
                     name=name,
                     role=role,
                     pid=pid,
-                    toplevel=toplevel,
+                    toplevel="",
+                    source=widget,
                     selectable=self._is_selection(getattr(event, "type", "")),
                 )
             )
@@ -327,6 +465,25 @@ class AtspiEffectLog:
         except Exception:  # noqa: BLE001 - a selection iface that will not answer
             return None
         return src  # focus:, state-changed:focused, state-changed:pressed
+
+    def _toplevel_of(self, effect: AtspiEffect) -> str:
+        """`effect`'s window name, walking its ancestry on first use.
+
+        An effect recorded by the listener carries its source and an empty
+        `toplevel`; one built by a caller (the tests, and anything replaying
+        a stored log) carries the name and no source. Both answer here, and
+        the walked answer is remembered on the effect so a second candidate
+        pass over the same effect is free.
+
+        Memoised by assignment through `object.__setattr__`, since the
+        dataclass is frozen: the effects live in a deque, never in a set or
+        a dict, so nothing is keyed on the value being written.
+        """
+        if effect.toplevel or effect.source is None:
+            return effect.toplevel
+        name = self._toplevel_name(effect.source)
+        object.__setattr__(effect, "toplevel", name)
+        return name
 
     @staticmethod
     def _toplevel_name(src: Any) -> str:

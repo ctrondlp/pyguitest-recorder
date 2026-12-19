@@ -237,3 +237,357 @@ def test_start_degrades_to_false_when_atspi_cannot_initialise(monkeypatch):
     log = AtspiEffectLog()
     assert log.start() is False
     assert log._thread is None
+
+
+def test_stop_before_the_worker_starts_keeps_the_worker_out_of_the_loop():
+    """The shared-context ordering CodeRabbit found, pinned.
+
+    The loop now runs on the *default* main context, so the idle source
+    `stop` attaches can be consumed by any other dispatcher of that context
+    -- another effect log, a host loop, pyguitest's own dogtail calls --
+    before this worker reaches `run()`. The callback removes the source, and
+    `run()` then re-arms the loop with no shutdown source left: the timed
+    join expires and the worker outlives the stop that was meant to end it.
+    With the old private context only this worker could dispatch the source,
+    so the ordering could not arise.
+
+    `_stopping` is what closes it. This drives the ordering directly rather
+    than through GLib: `stop()` first, then the worker's own body, which must
+    decline to enter the loop. A loop that was entered would block here
+    forever on a real context, so the assertion is that `_run` returns at
+    all, plus the loop never being told to run.
+    """
+    log = AtspiEffectLog()
+
+    class _Loop:
+        def __init__(self):
+            self.ran = False
+
+        def run(self):  # pragma: no cover - a pass means this never runs
+            self.ran = True
+
+        def quit(self):
+            pass
+
+    loop = _Loop()
+    log._loop = loop
+    log._context = None  # stop() skips the source when there is no context
+    log.stop()
+    log._run()
+    assert not loop.ran, "the worker entered the loop after stop() had run"
+    assert log._stopping.is_set()
+
+
+def test_the_listener_records_the_source_instead_of_walking_it():
+    """The fix's own site: `_on_event` must not climb the ancestry.
+
+    The test below pins that `nearest` walks lazily; this pins that the
+    listener does not walk at all, which is where the cost was. An effect it
+    records carries an empty `toplevel` and its source, for `_toplevel_of` to
+    resolve if anything ever asks.
+    """
+
+    class _Widget:
+        role_reads = 0
+
+        def get_name(self):
+            return "Confirm"
+
+        def get_role_name(self):
+            type(self).role_reads += 1
+            return "push button"
+
+        def get_process_id(self):
+            return 99
+
+        def get_parent(self):  # pragma: no cover - a walk here is the defect
+            raise AssertionError("the listener climbed the ancestry")
+
+    widget = _Widget()
+    log = AtspiEffectLog()
+    log._on_event(type("E", (), {"source": widget, "type": "focus:"})())
+
+    assert len(log._effects) == 1
+    effect = log._effects[0]
+    assert effect.name == "Confirm"
+    assert effect.toplevel == "", "the listener resolved the window ancestry"
+    assert effect.source is widget, "the source was not kept for later"
+    assert _Widget.role_reads == 1, (
+        f"the widget's role was read {_Widget.role_reads} times -- more than "
+        f"the effect's own field needs, so something walked"
+    )
+
+
+def test_the_window_ancestry_is_walked_only_for_a_candidate():
+    """The listener must not pay for the ancestry of every event it sees.
+
+    Measured on GNOME: walking it per delivered event made a concurrent
+    desktop-wide AT-SPI query take 10.8s against 1.2s with no log running,
+    and skipping only that walk brought it to 2.4s. `nearest` filters on
+    time, name and role first, so only the few survivors are walked.
+    """
+
+    class _Node:
+        """An accessible whose ancestry costs something to climb."""
+
+        def __init__(self, name, walks):
+            self._name = name
+            self._walks = walks
+
+        def get_role_name(self):
+            self._walks.append(self._name)
+            return "frame"
+
+        def get_name(self):
+            return self._name
+
+        def get_parent(self):  # pragma: no cover - the role stops the walk
+            return None
+
+    walks = []
+    log = AtspiEffectLog()
+    # Three effects in the window, one of which the cheap predicates reject.
+    log._effects.append(
+        AtspiEffect(
+            at=1.0,
+            name="Wanted",
+            role="push button",
+            pid=1,
+            toplevel="",
+            source=_Node("Main", walks),
+        )
+    )
+    log._effects.append(
+        AtspiEffect(
+            at=1.1,
+            name="",
+            role="push button",
+            pid=1,
+            toplevel="",
+            source=_Node("Nameless", walks),
+        )
+    )
+    log._effects.append(
+        AtspiEffect(
+            at=99.0,
+            name="Later",
+            role="push button",
+            pid=1,
+            toplevel="",
+            source=_Node("OutOfWindow", walks),
+        )
+    )
+
+    found = log.nearest(after=1.0, within=0.5, toplevel="Main")
+    assert found is not None and found.name == "Wanted"
+    assert walks == ["Main"], (
+        f"walked {walks} -- an effect outside the window, or one the cheap "
+        f"predicates reject, had its ancestry climbed"
+    )
+    # And the answer is remembered rather than re-walked.
+    assert log.nearest(after=1.0, within=0.5, toplevel="Main") is not None
+    assert walks == ["Main"], "the second pass walked the ancestry again"
+
+
+def _stub_glib(monkeypatch=None):
+    """Install stand-in `gi`/`gi.repository` modules; return the fake GLib.
+
+    The worker-path tests below exercise ordering, not AT-SPI. Both `_run`
+    and `_quit_if_stopping` import `gi.repository` unconditionally once past
+    the early return, so without stubs those tests FAIL -- not skip --
+    wherever the bindings are absent, which is every CI job here: they
+    install `.[x11,dev]` and `.[dev]`, neither of which requests AT-SPI. And
+    a skipped test is not a resolution (AGENTS.md), so the assertions stay
+    live on a machine with no typelib.
+
+    `monkeypatch` is optional only so the reader can see the stubbing from
+    each test; pass it and the modules are removed again afterwards.
+    """
+    import sys
+    import types
+
+    class _Source:
+        """Stands in for a GLib source: remembers what it was given."""
+
+        def __init__(self, interval=None):
+            self.interval = interval
+            self.callback = None
+            self.attached = None
+
+        def set_callback(self, callback):
+            self.callback = callback
+
+        def attach(self, context):
+            self.attached = context
+
+    class _MainContext:
+        @staticmethod
+        def default():
+            return object()
+
+    class _MainLoop:
+        @staticmethod
+        def new(context, is_running):  # noqa: ARG004 - mirrors GLib's
+            return object()
+
+    class _GLib:
+        SOURCE_REMOVE = False
+        SOURCE_CONTINUE = True
+        MainContext = _MainContext
+        MainLoop = _MainLoop
+        Timeout = _Source
+        Idle = _Source
+
+    class _Listener:
+        def register(self, event_type):
+            pass
+
+    class _EventListener:
+        @staticmethod
+        def new(callback):  # noqa: ARG004 - signature mirrors Atspi's
+            return _Listener()
+
+    class _Atspi:
+        EventListener = _EventListener
+
+        @staticmethod
+        def init():
+            return 0
+
+    gi_module = types.ModuleType("gi")
+    gi_module.require_version = lambda name, version: None
+    repository = types.ModuleType("gi.repository")
+    repository.Atspi = _Atspi
+    repository.GLib = _GLib
+    gi_module.repository = repository
+    if monkeypatch is not None:
+        monkeypatch.setitem(sys.modules, "gi", gi_module)
+        monkeypatch.setitem(sys.modules, "gi.repository", repository)
+    else:
+        sys.modules["gi"] = gi_module
+        sys.modules["gi.repository"] = repository
+    return _GLib
+
+
+def test_a_restarted_log_does_not_inherit_the_previous_stop(monkeypatch):
+    """`stop()` sets `_stopping`; a second `start()` has to clear it.
+
+    Nothing else unsets the flag, so a reused instance would register every
+    listener, return True, and then have `_run` see the flag still set and
+    return without entering the loop -- a log that looks started, holds its
+    listeners and dispatches nothing. Restarting worked before the
+    default-context fix introduced the flag, so this pins a regression that
+    change brought with it.
+
+    Driven through the flag and the worker rather than through Atspi: a real
+    `start()` needs a live accessibility bus, and what is being pinned is the
+    ordering, not the bus.
+    """
+    _stub_glib(monkeypatch)
+    log = AtspiEffectLog()
+
+    class _Loop:
+        def __init__(self):
+            self.ran = False
+
+        def run(self):
+            self.ran = True
+
+        def quit(self):
+            pass
+
+        def is_running(self):
+            return self.ran
+
+    log._loop = _Loop()
+    log._context = None
+    log.stop()
+    assert log._stopping.is_set()
+
+    # What `start()` does to the flag before handing the worker its loop.
+    log._stopping.clear()
+    restarted = _Loop()
+    log._loop = restarted
+    log._run()
+    assert restarted.ran, "a restarted worker declined to enter its loop"
+
+
+def test_start_clears_the_flag_itself(monkeypatch):
+    """Not just the clear the test above performs by hand: `start()` must do it.
+
+    Pinning the behaviour in `_run`'s terms alone would pass while `start()`
+    left the flag set, which is exactly the defect. So this drives the real
+    `start()` through `_stub_glib`'s stand-ins -- no accessibility bus is
+    needed to watch one assignment's ordering -- with a worker thread that
+    never launches, since a real one would enter a real main loop.
+    """
+    import threading
+
+    _stub_glib(monkeypatch)
+
+    class _Thread:
+        def __init__(self, target=None, daemon=None):
+            pass
+
+        def start(self):
+            # Deliberately not run: the worker would enter a real main loop.
+            # The flag's state at the moment the worker would have begun is
+            # the whole subject.
+            pass
+
+    monkeypatch.setattr(threading, "Thread", _Thread)
+
+    log = AtspiEffectLog()
+    log._stopping.set()
+    assert log.start() is True
+    assert not log._stopping.is_set(), "start() left the previous stop standing"
+
+
+def test_a_stop_landing_between_the_check_and_the_loop_still_quits(monkeypatch):
+    """The residual ordering: stop() after the guard, before `run()`.
+
+    `_run`'s flag check cannot cover it on its own -- stop() can set the flag
+    while another dispatcher of the shared default context consumes stop()'s
+    idle source, which removes it, and `run()` then re-arms a loop with
+    nothing to end it. The worker therefore arms its own check inside the
+    loop; this drives that callback directly, in the state the race leaves.
+    """
+    glib = _stub_glib(monkeypatch)
+    log = AtspiEffectLog()
+
+    class _Loop:
+        def __init__(self, running=False):
+            self.quits = 0
+            self.running = running
+
+        def quit(self):
+            self.quits += 1
+
+        def is_running(self):
+            return self.running
+
+    loop = _Loop()
+    log._loop = loop
+    log._stopping.set()
+    assert log._quit_if_stopping() == glib.SOURCE_REMOVE
+    assert loop.quits == 1, "the in-loop check did not end a stopped loop"
+
+    # And it must not quit a loop nobody asked to stop.
+    other = AtspiEffectLog()
+    other._loop = _Loop()
+    other._quit_if_stopping()
+    assert other._loop.quits == 0
+
+    # The guard belongs to the context, not to the worker that attached it,
+    # so any other dispatcher can run it before `run()` is entered. Retiring
+    # then would empty the very window it covers, so while the loop is not
+    # running it reports "keep me" -- and retires once the loop is running,
+    # because stop() can quit a running loop directly.
+    waiting = AtspiEffectLog()
+    waiting._loop = _Loop(running=False)
+    assert waiting._quit_if_stopping() == glib.SOURCE_CONTINUE, (
+        "the guard retired while the loop was not yet running"
+    )
+    entered = AtspiEffectLog()
+    entered._loop = _Loop(running=True)
+    assert entered._quit_if_stopping() == glib.SOURCE_REMOVE

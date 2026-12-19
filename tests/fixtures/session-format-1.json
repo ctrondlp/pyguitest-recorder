@@ -1,0 +1,80 @@
+{
+  "format": 1,
+  "started_at": 1797540991.857634,
+  "environment": {
+    "session_type": "",
+    "compositor": "",
+    "desktop": "",
+    "display": "",
+    "screens": [],
+    "capture_backend": "",
+    "capabilities": [],
+    "pyguitest_version": "",
+    "recorder_version": "",
+    "xwayland": false,
+    "notes": [],
+    "recorded_at": ""
+  },
+  "events": [
+    {
+      "timestamp": 1.05,
+      "delay": 0.0,
+      "origin": "observed",
+      "note": "",
+      "target": {
+        "x": 10,
+        "y": 20,
+        "screen": 0,
+        "window": {
+          "title": "App",
+          "app_id": "org.example.App",
+          "pid": null,
+          "geometry": [
+            0,
+            0,
+            640,
+            480
+          ],
+          "title_stable": true,
+          "app_id_ambiguous": false
+        },
+        "element": null,
+        "reason": null
+      },
+      "button": 1,
+      "count": 1,
+      "kind": "click"
+    },
+    {
+      "timestamp": 2.0,
+      "delay": 0.95,
+      "origin": "observed",
+      "note": "",
+      "text": "ab",
+      "target": {
+        "x": 0,
+        "y": 0,
+        "screen": 0,
+        "window": {
+          "title": "App",
+          "app_id": "org.example.App",
+          "pid": null,
+          "geometry": [
+            0,
+            0,
+            640,
+            480
+          ],
+          "title_stable": true,
+          "app_id_ambiguous": false
+        },
+        "element": null,
+        "reason": null
+      },
+      "sensitive": false,
+      "prior_text": null,
+      "kind": "text_input"
+    }
+  ],
+  "raw": []
+}

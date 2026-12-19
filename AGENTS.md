@@ -29,6 +29,23 @@ excellence: it ships the gap to every reader of that file, and the next
 recording has to invent it again. Same for the capture backends: a backend
 that cannot see an event is a backend to fix, not an event to filter out.
 
+**And not only in generated output.** The same helper written into this
+package's own modules is the same workaround one layer back: `pyguitest` is
+a dependency here, so a private stand-in for a call that should exist in it
+hides the gap just as effectively and only this repo benefits. Two reasons
+to go upstream instead, the second being the one that bites: every other
+consumer otherwise invents it again, and **a local stand-in is usually
+subtly weaker than the API it replaces, with nothing to tell you.** A
+missing call fails loudly; an approximation returns a plausible wrong
+answer until somebody checks. Measured in the sibling torture-test repo
+(2026-12-18): a driver's hand-rolled "did focus land" compared
+`gui.focused()`'s single answer to a name, where `assert_focused` filters
+first and reads the focused state of what matches — and twelve nodes
+claimed focus at once on that session, so the helper said no for controls
+that genuinely had focus. The missing call was `expect_focused`; it exists
+now. Before writing a helper against `pyguitest`'s API, look for the call
+that should have been there.
+
 **Phrases to treat as alarms in your own output.** "Left open and
 characterized", "reported rather than changed", "recorded here rather than
 fixed", "awaits a future round", "out of scope for this change",
