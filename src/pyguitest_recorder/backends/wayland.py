@@ -278,9 +278,22 @@ def pointer_position_is_trustworthy() -> bool:
     Conservative on every uncertainty: a device that cannot be opened or read
     is skipped, and a set this cannot establish an absolute source for is
     untrustworthy rather than assumed fine.
+
+    **Answers rather than raises, including where evdev is absent.** This is a
+    predicate a selector consults, so the one thing it must not do is take
+    `choose_backend` down on an environment it did not expect -- a missing
+    python-evdev would otherwise escape as `CaptureUnavailable` from inside a
+    question about pointers. In production the ordering makes that
+    unreachable, since `available()` has already said evdev is importable, but
+    a predicate whose safety depends on its caller's ordering is one refactor
+    from a crash. CI found exactly that: its test environment has no evdev,
+    and the gate raised there before this `except` existed.
     """
-    evdev = _evdev()
-    from evdev import ecodes as e  # noqa: PLC0415
+    try:
+        evdev = _evdev()
+        from evdev import ecodes as e  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - see the docstring: answer, never raise
+        return False
 
     has_pointer = False
     has_absolute = False

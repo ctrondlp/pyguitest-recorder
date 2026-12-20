@@ -41,6 +41,15 @@ def _evdev_can_capture(monkeypatch):
     monkeypatch.setattr(
         "pyguitest_recorder.backends.wayland.unavailable_reason", lambda: None
     )
+    # Selection needs a trustworthy pointer position as well as readable
+    # devices, and for the same reason this helper patches the first: without
+    # it the real predicate asks the machine running the tests, which on CI has
+    # no python-evdev at all. Tests about the pointer gate itself override this
+    # afterwards, which works because the later `setattr` wins.
+    monkeypatch.setattr(
+        "pyguitest_recorder.backends.wayland.pointer_position_is_trustworthy",
+        lambda: True,
+    )
 
 
 def _x_server_is(monkeypatch, *, xwayland):
