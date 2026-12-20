@@ -826,3 +826,53 @@ def test_the_failure_exit_leaves_listeners_to_their_caller():
 
     assert released == [], "a failure exit deregistered a log nobody stopped"
     assert len(log._listeners) == 1
+
+
+def test_the_worker_waits_for_the_reader_rather_than_abandoning_cleanup():
+    """The deferred cleanup keeps the job until it actually gets the lock.
+
+    The worker can leave `_pump` through the loop's own stop check without
+    ever having contended for `_dispatch`, so arriving at the exit path proves
+    nothing about whether a reader still holds it. With both attempts bounded,
+    a reader holding the lock through `stop()`'s wait *and* the worker's left
+    the listeners registered with no owner left -- `Recorder` drops the log as
+    soon as `stop()` returns. Reported by CodeRabbit on PR #84.
+
+    Here the reader holds the lock while the worker exits, and releases it
+    only afterwards; the worker must still be the one that deregisters.
+    """
+    import threading
+
+    log = AtspiEffectLog()
+    released = []
+
+    class _Listener:
+        def deregister(self, event_type):
+            released.append(event_type)
+
+    class _Context:
+        def iteration(self, _may_block):  # pragma: no cover - stopping already
+            raise AssertionError("a stopped worker should not pump")
+
+    log._context = _Context()
+    log._listeners = [(_Listener(), "focus:")]
+    log._stopping.set()
+
+    # A reader holds the lock, as a resolve in flight would.
+    log._dispatch.acquire()
+    done = threading.Event()
+
+    def worker():
+        log._run()
+        done.set()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    # The worker is now waiting for the lock rather than giving up on it.
+    assert not done.wait(timeout=0.5), "the worker abandoned the cleanup"
+    assert released == [], "it deregistered while the reader held the lock"
+
+    log._dispatch.release()
+    assert done.wait(timeout=5), "the worker never finished after the release"
+    assert released == ["focus:"], "the listeners were never released"
+    assert log._listeners == []

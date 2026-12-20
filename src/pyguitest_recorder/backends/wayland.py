@@ -251,6 +251,65 @@ def pick_devices() -> list[str]:
     return chosen
 
 
+def pointer_position_is_trustworthy() -> bool:
+    """Whether a recording here would know where the pointer actually is.
+
+    Asked *before* a backend is built, so that `auto` can decline to
+    substitute this backend for xrecord where xrecord would report the real
+    coordinate and this one would guess -- see
+    `recorder._xrecord_would_be_a_phantom`. `_has_untracked_relative_pointer`
+    asks the same question of a *running* backend in order to warn; this one
+    asks it of the device set in order to choose, and the two must agree or
+    `auto` would hand over a recording whose own note says its clicks may be
+    attributed to the wrong window.
+
+    True in two different ways, and the second is easy to miss: an absolute
+    pointer re-stamps the shared position from its own reported value, so the
+    position is read rather than tracked -- and a device set with *no pointer
+    at all* has no click for a seeded position to mis-stamp, so a
+    keyboard-only capture is trustworthy by having nothing to get wrong.
+
+    The absolute test mirrors `_learn_abs_range`'s own, including its
+    touchpad exclusion: a touchpad reports ABS_X/Y but moves the cursor
+    relatively, so `BTN_TOOL_FINGER` disqualifies it here exactly as it does
+    there. A predicate that counted a touchpad as absolute would reintroduce
+    the defect on the one device most likely to have it -- a laptop.
+
+    Conservative on every uncertainty: a device that cannot be opened or read
+    is skipped, and a set this cannot establish an absolute source for is
+    untrustworthy rather than assumed fine.
+    """
+    evdev = _evdev()
+    from evdev import ecodes as e  # noqa: PLC0415
+
+    has_pointer = False
+    has_absolute = False
+    for path in pick_devices():
+        try:
+            dev = evdev.InputDevice(path)
+        except OSError:
+            continue
+        try:
+            caps = dev.capabilities()
+        except OSError:
+            with contextlib.suppress(OSError):
+                dev.close()
+            continue
+        keys = set(caps.get(e.EV_KEY, []))
+        rel = set(caps.get(e.EV_REL, []))
+        pointer_buttons = bool({e.BTN_LEFT, e.BTN_TOUCH} & keys)
+        if pointer_buttons or bool({e.REL_X, e.REL_Y, e.REL_WHEEL, e.REL_HWHEEL} & rel):
+            has_pointer = True
+        if pointer_buttons and e.BTN_TOOL_FINGER not in keys and e.EV_ABS in caps:
+            absinfo = dict(caps[e.EV_ABS])
+            ax, ay = absinfo.get(e.ABS_X), absinfo.get(e.ABS_Y)
+            if ax is not None and ay is not None and ax.max > ax.min:
+                has_absolute = True
+        with contextlib.suppress(OSError):
+            dev.close()
+    return has_absolute or not has_pointer
+
+
 def _wants_device(e: Any, caps: dict[Any, Any]) -> bool:
     """Whether a device's capabilities make it a keyboard or a pointer.
 

@@ -123,12 +123,27 @@ is captured — under the ACL route that new node is not readable and is
 skipped, so if your session involves hotplugged input devices, the group is
 the grant that actually covers them.
 
-With those in place no configuration is needed: `backend = "auto"` prefers
-`xrecord` wherever an X server is reachable, exactly as before, and falls back
-to this backend only on a session that is **actually Wayland** — never on an
-X11 session whose XRecord merely failed, which keeps `auto` from quietly
-turning into a machine-wide input reader there. So one configuration serves an
-X11 machine and a pure-Wayland one alike. Naming `backend = "wayland"` selects
+With those in place no configuration is needed: `backend = "auto"` keeps
+`xrecord` on an X11 session, and chooses this backend on a session that is
+**actually Wayland** — either because no X server is reachable at all, or
+because the only one is XWayland, where recording through XRecord would
+capture the X clients alone and nothing a native Wayland application
+received. It is never chosen on an X11 session whose XRecord merely failed,
+which keeps `auto` from quietly turning into a machine-wide input reader
+there; and it is not chosen over a *real* X server reached from a Wayland
+session — a nested Xephyr holding the application under test stays on
+`xrecord`, which is the desktop that was meant.
+
+One further condition, because the two backends do not know the pointer
+position equally well: XRecord reports the X server's own coordinate for an
+XWayland client, while this backend tracks a relative-only pointer from a
+seeded position that never self-corrects. Where no absolute pointer device
+and no `screencast_cursor` stream can establish that position, `auto` leaves
+an XWayland session on `xrecord` rather than trade an empty recording for a
+misplaced one. A pure-Wayland session with no X server is unaffected: a
+tracked position beats no recording. So one configuration serves an X11
+machine and a Wayland one alike, and `--backend xrecord` asks for the X
+server on purpose. Naming `backend = "wayland"` selects
 it outright, and `--backend wayland` does the same from the command line,
 overriding whatever the configuration file's `backend` says — which is what a
 recording driven over SSH needs, since a bare login exports neither

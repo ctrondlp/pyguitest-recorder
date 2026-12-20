@@ -5068,3 +5068,64 @@ def test_releasing_the_dispatch_lock_restores_every_level_it_held():
             assert taken == [True], "a nested hold was not fully released"
         assert r._dispatch_depth == 2
     assert r._dispatch_depth == 0
+
+
+def test_an_interrupt_mid_restore_leaves_the_lock_accounting_straight():
+    """Ctrl-C between two reacquisitions must not become a RuntimeError.
+
+    `_dispatch_released` hands every hold back and takes them again. A version
+    that restored the depth in one assignment *after* the loop left it at zero
+    with holds already retaken, so the enclosing `_dispatching()` released a
+    lock it did not own and raised `RuntimeError: cannot release un-acquired
+    lock` -- replacing the KeyboardInterrupt the command line catches, which
+    cost the recording it was trying to save. Reported by CodeRabbit on PR #84.
+
+    The interrupt is injected into `acquire` itself, which is where it has to
+    land for the window to open at all.
+    """
+    import threading
+
+    real = threading.RLock()
+    raised = {"n": 0}
+
+    class _InterruptingLock:
+        """Raises on the first reacquisition, then behaves."""
+
+        def acquire(self, *a, **kw):
+            if raised["n"] == 0:
+                raised["n"] += 1
+                raise KeyboardInterrupt
+            return real.acquire(*a, **kw)
+
+        def release(self):
+            return real.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_exc):
+            self.release()
+
+    class _Log:
+        dispatch_lock = _InterruptingLock()
+
+        def nearest(self, *a, **k):
+            return None
+
+    r = _wayland_effect_resolver(_Log())
+
+    # One hold, as `_resolve` would take, then a released span that is
+    # interrupted while putting it back.
+    real.acquire()
+    r._dispatch_depth = 1
+    try:
+        with pytest.raises(KeyboardInterrupt), r._dispatch_released():
+            pass
+    finally:
+        # Whatever happened, the depth must describe what is really held, so
+        # the enclosing _dispatching() can unwind without over-releasing.
+        assert r._dispatch_depth == 1, (
+            "the interrupt left the depth disagreeing with the holds taken"
+        )
+        real.release()

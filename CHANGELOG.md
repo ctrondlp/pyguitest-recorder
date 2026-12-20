@@ -12,6 +12,13 @@ pyguitest surface or needs a newer one.
 
 ### Changed
 
+- **The README and getting-started guide describe the new `auto` rule.** Both
+  still said `auto` "uses it only where no X server is reachable", which this
+  release makes false -- an operator following that text would not know their
+  default had widened to a machine-wide reader, nor that `--backend xrecord`
+  is how to keep X-only capture. Raised as an architecture finding on PR #84.
+
+
 - **`auto` no longer records XWayland on a session that says Wayland.**
   `choose_backend`'s docstring has always named this trap -- it is why `auto`
   picks `win32` on a Windows box running an X server -- but the guard only
@@ -66,6 +73,48 @@ pyguitest surface or needs a newer one.
   bus still runs the rest of the check.
 
 ### Fixed
+
+- **`auto` keeps xrecord where the evdev backend could only guess the pointer
+  position.** The substitution above traded an empty recording for a
+  confidently misplaced one on any desktop whose only pointer is relative: the
+  evdev backend tracks such a pointer from a seeded position that never
+  self-corrects -- its own note says a click "can be attributed to the wrong
+  window" -- while xrecord reports the X server's actual coordinate for an
+  XWayland client. So the gate now also requires an absolute pointer device or
+  a `screencast_cursor` stream (`pointer_position_is_trustworthy`, which
+  disqualifies a touchpad exactly as `_learn_abs_range` does, that being the
+  device most likely to have the defect). A pure-Wayland session with no X
+  server is unaffected: it reaches the backend by the other road, where a
+  tracked position beats no recording. Found by CodeRabbit on PR #84 and
+  **not reachable from the test fleet**, every VM of which presents an absolute
+  tablet beside its relative mouse -- so the device sets are faked in
+  `tests/test_wayland.py` instead.
+
+- **Ctrl-C while the effect wait restores the dispatch lock no longer eats the
+  recording.** `_dispatch_released` put every hold back and then set the depth
+  in one assignment, so an interrupt landing between two acquisitions left the
+  depth at zero with holds already retaken; the enclosing `_dispatching()`
+  then released a lock it did not own and the resulting `RuntimeError: cannot
+  release un-acquired lock` *replaced* the `KeyboardInterrupt` the command
+  line catches. Each acquisition is now counted as it happens and the original
+  interrupt is re-raised only once every hold is back.
+
+- **`--doctor` describes the configuration a recording would actually use.**
+  `probe_context` asked `selected_backend_name`, which cannot tell XWayland
+  from a real X server without probing, got `"xrecord"`, and so reported on
+  `x11 + atspi` while a recording on the same session would use the
+  compositor's window tier plus `atspi` -- breaking that function's own
+  promise to take "the same code path `start()` takes rather than a lighter
+  imitation of it". It now resolves the backend once, up front.
+
+- **Deferred listener cleanup keeps its owner.** The worker can leave `_pump`
+  through the loop's own stop check without ever contending for `_dispatch`,
+  so reaching its exit proved nothing about a reader having released the lock;
+  with both that attempt and `stop()`'s bounded, a reader holding the lock
+  through each left the listeners registered with nothing left to retire them.
+  `stop()` stays bounded and the worker -- a daemon thread nothing waits on by
+  then -- now waits as long as the reader needs.
+
 
 - **The effect log no longer takes the default main context away from the
   resolver, which was costing every native-Wayland recording its first

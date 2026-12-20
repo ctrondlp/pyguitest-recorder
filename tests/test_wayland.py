@@ -1824,3 +1824,104 @@ class TestLogicalCoordinateConversion:
         backend = self._backend()
         backend._cursor = _FakeCursor((400, 600))
         assert backend._stamp() == (400, 600)
+
+
+class TestPointerPositionIsTrustworthy:
+    """The gate `auto` consults before substituting this backend for xrecord.
+
+    It has to agree with `_has_untracked_relative_pointer`, which warns about
+    the same condition on a running backend: if the two disagreed, `auto`
+    would hand over a recording whose own note says its clicks may land on the
+    wrong window. The live fleet cannot test this -- every VM there carries an
+    absolute tablet -- so the device sets are built here.
+    """
+
+    def _mouse(self):
+        """A relative-only pointer: buttons and REL axes, no ABS."""
+        return {e.EV_KEY: [e.BTN_LEFT], e.EV_REL: [e.REL_X, e.REL_Y]}
+
+    def _keyboard(self):
+        return {e.EV_KEY: [e.KEY_A]}
+
+    def _tablet(self):
+        """An absolute pointer, the kind `_learn_abs_range` seeds from."""
+        return {
+            e.EV_KEY: [e.BTN_LEFT],
+            e.EV_ABS: [
+                (e.ABS_X, _FakeAbsInfo(0, 0, 32767)),
+                (e.ABS_Y, _FakeAbsInfo(0, 0, 32767)),
+            ],
+        }
+
+    def _touchpad(self):
+        """Reports ABS_X/Y but moves the cursor relatively -- not a position."""
+        return {
+            e.EV_KEY: [e.BTN_LEFT, e.BTN_TOOL_FINGER],
+            e.EV_ABS: [
+                (e.ABS_X, _FakeAbsInfo(0, 0, 1300)),
+                (e.ABS_Y, _FakeAbsInfo(0, 0, 700)),
+            ],
+        }
+
+    def _answer(self, monkeypatch, caps_by_path):
+        monkeypatch.setattr(wayland_module, "pick_devices", lambda: list(caps_by_path))
+        monkeypatch.setattr(
+            wayland_module,
+            "_evdev",
+            lambda: type(
+                "_M",
+                (),
+                {"InputDevice": staticmethod(lambda p: _FakeDevice(caps_by_path[p]))},
+            ),
+        )
+        return wayland_module.pointer_position_is_trustworthy()
+
+    def test_a_relative_only_mouse_is_not_trustworthy(self, monkeypatch):
+        assert self._answer(monkeypatch, {"/dev/input/event0": self._mouse()}) is False
+
+    def test_an_absolute_tablet_is(self, monkeypatch):
+        assert self._answer(monkeypatch, {"/dev/input/event0": self._tablet()}) is True
+
+    def test_a_tablet_beside_a_mouse_is(self, monkeypatch):
+        # The fleet's own shape: one absolute device re-stamps the shared
+        # position, so the relative mouse beside it does not spoil it.
+        assert (
+            self._answer(
+                monkeypatch,
+                {
+                    "/dev/input/event0": self._mouse(),
+                    "/dev/input/event1": self._tablet(),
+                },
+            )
+            is True
+        )
+
+    def test_a_touchpad_does_not_count_as_absolute(self, monkeypatch):
+        # The laptop case, and the one most likely to have the defect:
+        # `_learn_abs_range` rejects a BTN_TOOL_FINGER device, so this must too.
+        assert (
+            self._answer(monkeypatch, {"/dev/input/event0": self._touchpad()}) is False
+        )
+
+    def test_a_keyboard_only_set_is_trustworthy_by_having_no_pointer(self, monkeypatch):
+        # Nothing clicks, so no seeded position can be mis-stamped.
+        assert (
+            self._answer(monkeypatch, {"/dev/input/event0": self._keyboard()}) is True
+        )
+
+    def test_a_degenerate_absolute_range_is_not_trustworthy(self, monkeypatch):
+        flat = {
+            e.EV_KEY: [e.BTN_LEFT],
+            e.EV_ABS: [
+                (e.ABS_X, _FakeAbsInfo(0, 0, 0)),
+                (e.ABS_Y, _FakeAbsInfo(0, 0, 0)),
+            ],
+        }
+        assert self._answer(monkeypatch, {"/dev/input/event0": flat}) is False
+
+    def test_an_unreadable_device_is_skipped_not_assumed_fine(self, monkeypatch):
+        caps = {
+            "/dev/input/event0": OSError("gone"),
+            "/dev/input/event1": self._mouse(),
+        }
+        assert self._answer(monkeypatch, caps) is False

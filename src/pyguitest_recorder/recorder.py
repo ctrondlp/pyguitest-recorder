@@ -256,8 +256,22 @@ def probe_context(settings: Settings) -> ContextReport:
     imitation of it: a probe that answers differently from the real thing is
     worse than no probe. Capture is not started, so this takes no input and
     leaves no RECORD context behind.
+
+    **Which is why it resolves the backend first.** `auto` on a Wayland
+    session with XWayland now selects the evdev backend, and the context pair
+    follows from that -- the compositor's window tier plus `atspi`, not
+    `x11` + `atspi`. Left to `selected_backend_name`, which cannot probe, this
+    reported on the X11 pair and so answered for a configuration no recording
+    would use, breaking the promise in the paragraph above. Resolving it here
+    costs one XWayland probe and is allowed: this function already opens a
+    session.
     """
     recorder = Recorder(settings=settings)
+    recorder._planned_backend = (
+        "wayland-evdev"
+        if _xrecord_would_be_a_phantom(settings)
+        else selected_backend_name(settings)
+    )
     notes: list[str] = []
     display = settings.display or os.environ.get("DISPLAY", "")
     session = recorder._open_session(display, notes)
@@ -469,6 +483,25 @@ def _xrecord_would_be_a_phantom(settings: Settings) -> bool:
     Availability is checked last because it is the expensive question and the
     only one that can change between runs: where evdev cannot be read, the
     answer is xrecord and its own error, not a refusal invented here.
+
+    **And the substitute has to be able to say where the pointer is.** The
+    evdev backend tracks a relative-only pointer from a seeded position that
+    never self-corrects -- its own note says a click "can be attributed to
+    the wrong window" -- while xrecord reports the X server's actual
+    `root_x`/`root_y` for an XWayland client. Substituting the first for the
+    second would trade an empty recording for a confidently misplaced one,
+    which is no trade at all. So where no absolute pointer device and no
+    cursor stream can establish the position, xrecord keeps the recording
+    (`pointer_position_is_trustworthy`). This costs nothing on the desktops
+    the change is for: a pure Wayland session with no X server reaches the
+    evdev backend by the other road, through xrecord's own refusal, where a
+    seeded position beats no recording at all.
+
+    Found by CodeRabbit on PR #84, and not reachable from the test fleet: every
+    VM there presents an absolute tablet beside its relative mouse, so every
+    live run had a real coordinate. A laptop with only a touchpad is the case
+    that fails, which is why `pointer_position_is_trustworthy` disqualifies a
+    touchpad the same way `_learn_abs_range` does.
     """
     if settings.backend != "auto" or settings.display is not None:
         return False
@@ -477,8 +510,15 @@ def _xrecord_would_be_a_phantom(settings: Settings) -> bool:
     if _is_xwayland_display(os.environ.get("DISPLAY", "")) is not True:
         return False
     from .backends.wayland import available as wayland_available
+    from .backends.wayland import pointer_position_is_trustworthy
 
-    return wayland_available()
+    if not wayland_available():
+        return False
+    if settings.screencast_cursor:
+        # The portal's cursor stream supplies the real position, which is
+        # exactly what this gate is asking for.
+        return True
+    return pointer_position_is_trustworthy()
 
 
 def _session_says_wayland() -> bool:
@@ -798,6 +838,16 @@ class Recorder:
     """
 
     _backend: CaptureBackend | None = field(default=None, init=False)
+    _planned_backend: str = field(default="", init=False)
+    """The capture backend name a caller knows will be selected, where no
+    backend has been built yet.
+
+    Only `probe_context` sets it, and only because `--doctor` has to describe
+    the configuration a recording would actually use. `selected_backend_name`
+    deliberately cannot answer that on `auto`: telling XWayland from a real X
+    server needs a live probe, and everything reading a name off the settings
+    would then open display connections as a side effect. So the probe, which
+    is already allowed to look, looks once and says what it found."""
     _session: Any = field(default=None, init=False)
     _resolver: ContextResolver = field(default_factory=NullResolver, init=False)
     _effect_log: AtspiEffectLog | None = field(default=None, init=False)
@@ -1521,6 +1571,25 @@ class Recorder:
 
     # -- setup ---------------------------------------------------------------
 
+    def _backend_name(self) -> str:
+        """The capture backend this recording is about, however far along it is.
+
+        Three sources, most authoritative first: a built backend knows its own
+        name; a probe may have been told the name it will build
+        (`_planned_backend`); and failing both, the static answer the settings
+        can give without probing. The middle one exists because `--doctor`
+        used to describe `x11 + atspi` while a recording on the same session
+        would use the compositor backend and `atspi` -- its own docstring
+        promises the opposite, that it takes "the same code path `start()`
+        takes rather than a lighter imitation of it". Reported by CodeRabbit
+        on PR #84.
+        """
+        return (
+            getattr(self._backend, "name", "")
+            or self._planned_backend
+            or selected_backend_name(self.settings)
+        )
+
     def _on_windows(self) -> bool:
         """Whether what is being recorded is a native Windows desktop.
 
@@ -1531,9 +1600,7 @@ class Recorder:
         without starting capture), the settings answer instead, through the
         same selection rules `choose_backend` applies.
         """
-        name = getattr(self._backend, "name", "") or selected_backend_name(
-            self.settings
-        )
+        name = self._backend_name()
         return _windows_desktop(name)
 
     def _on_macos(self) -> bool:
@@ -1544,9 +1611,7 @@ class Recorder:
         yet. A Mac recording through `xrecord` is X11's to describe -- XQuartz
         is a display like any other -- and a Windows process is never macOS.
         """
-        name = getattr(self._backend, "name", "") or selected_backend_name(
-            self.settings
-        )
+        name = self._backend_name()
         return _macos_desktop(name)
 
     def _on_wayland(self) -> bool:
@@ -1557,9 +1622,7 @@ class Recorder:
         records the compositor's own screen space, which is what makes the
         context pair below the right one for it.
         """
-        name = getattr(self._backend, "name", "") or selected_backend_name(
-            self.settings
-        )
+        name = self._backend_name()
         return name in ("wayland", "wayland-evdev")
 
     def _context_backends(self) -> tuple[str, ...]:

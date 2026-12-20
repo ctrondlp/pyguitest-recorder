@@ -44,8 +44,12 @@ been run live on GhostBSD), on native Windows and macOS, and — with the
 `[wayland]` extra — on a native Wayland session. No Wayland *client* can observe
 another's input through the compositor, so the Wayland backend reads the
 kernel's input devices *below* it instead (`/dev/input`, the `input` group,
-the same access replay already needs); `auto` uses it only where no X server
-is reachable, so one install serves an X11 and a Wayland machine alike.
+the same access replay already needs); `auto` reaches for it on a Wayland
+session — where the only X server is XWayland, recording that would capture
+the X clients alone, which on a native Wayland desktop is usually nothing —
+and keeps `xrecord` on an X11 session, or wherever the pointer position
+would only be a guess. So one install serves an X11 and a Wayland machine
+alike, and `--backend xrecord` asks for the X server on purpose.
 `--backend` overrides that selector — `auto`, `xrecord`, `win32`, `macos` or
 `wayland` — and is how a recording is driven over SSH, where a bare login
 exports nothing for `auto` to recognize a Wayland session by.

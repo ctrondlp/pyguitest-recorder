@@ -1156,6 +1156,23 @@ class DesktopResolver:
         Releases the whole depth and restores it, because an entry point may
         have been reached through another one. A no-op where nothing is held
         or no log exists.
+
+        **The depth is restored one acquisition at a time, and an interrupt
+        cannot leave it lying.** `KeyboardInterrupt` can land between two
+        `acquire()` calls here, and a version that set the depth back in one
+        assignment after the loop left it at zero with some holds already
+        retaken: the enclosing `_dispatching()` then released a lock it did
+        not own, and the `RuntimeError: cannot release un-acquired lock` that
+        raised *replaced* the interrupt. The command line catches
+        `KeyboardInterrupt` and not that, so Ctrl-C in this narrow window cost
+        the whole recording it was trying to save. Reported by CodeRabbit on
+        PR #84.
+
+        So each successful acquisition is counted as it happens, and a second
+        interrupt arriving mid-restore does not stop the restore -- the holds
+        are put back first and the original interrupt is re-raised after,
+        because a caller that asked to stop must still get `KeyboardInterrupt`
+        and not a lock-accounting error.
         """
         effects = self.effects
         depth = self._dispatch_depth
@@ -1169,9 +1186,22 @@ class DesktopResolver:
         try:
             yield
         finally:
-            for _ in range(depth):
-                lock.acquire()
-            self._dispatch_depth = depth
+            interrupt: BaseException | None = None
+            while self._dispatch_depth < depth:
+                try:
+                    lock.acquire()
+                except BaseException as exc:  # noqa: BLE001 - see the docstring
+                    # Re-raised below, once every hold is back. Swallowing it
+                    # would lose a stop; propagating it now would leave the
+                    # depth short of what is actually held.
+                    interrupt = interrupt or exc
+                    continue
+                # Counted as it happens, so an interrupt between two
+                # acquisitions leaves `_dispatch_depth` equal to the holds
+                # this resolver really owns.
+                self._dispatch_depth += 1
+            if interrupt is not None:
+                raise interrupt
 
     def resolve(
         self,

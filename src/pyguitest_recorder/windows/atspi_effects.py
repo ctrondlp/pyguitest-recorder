@@ -337,21 +337,28 @@ class AtspiEffectLog:
             self._thread.join(timeout=3)
         self._release_listeners()
 
-    def _release_listeners(self) -> bool:
+    def _release_listeners(self, timeout: float | None = _STOP_LOCK_TIMEOUT) -> bool:
         """Deregister every listener, under the dispatch lock. False if it waited out.
 
         Called from two places and idempotent between them, because either can
         be the one that gets there: `stop()` after its join, and the worker's
-        own exit path for the case where `stop()`'s wait expired while
-        something still held the lock. Clearing `_listeners` is what makes the
-        second call a no-op.
+        own exit path. Clearing `_listeners` is what makes the second call a
+        no-op.
 
         The lock is required rather than best-effort -- deregistering while a
         slice dispatches is the concurrent native access this module exists to
         prevent -- so a wait that expires leaves the listeners alone and says
         so in its return value.
+
+        **The two callers want different waits, which is what `timeout` is
+        for.** `stop()` is a public call on somebody's shutdown path and must
+        stay bounded. The worker is a daemon thread nothing is waiting on by
+        then, so it passes `None` and waits as long as the reader needs: one
+        of the two has to be willing to, or a recording whose reader held the
+        lock through both bounded attempts would leave its listeners
+        registered with no owner left to retire them.
         """
-        if not self._dispatch.acquire(timeout=_STOP_LOCK_TIMEOUT):
+        if not self._dispatch.acquire(timeout=-1 if timeout is None else timeout):
             return False
         try:
             for listener, event_type in self._listeners:
@@ -474,7 +481,22 @@ class AtspiEffectLog:
             # never stopped, whose listeners are still its caller's to
             # release. Idempotent with `stop()`'s call either way.
             if self._stopping.is_set():
-                self._release_listeners()
+                # Unbounded on purpose, unlike `stop()`'s own attempt. The
+                # worker can leave `_pump` through the loop's own stop check
+                # without ever having contended for `_dispatch`, so arriving
+                # here proves nothing about whether a reader still holds it --
+                # an earlier version assumed it did and left the listeners
+                # registered whenever both bounded attempts expired, with
+                # nothing holding the job afterwards (`Recorder` drops the log
+                # the moment `stop()` returns). Reported by CodeRabbit on
+                # PR #84.
+                #
+                # This thread is a daemon with nothing waiting on it by now --
+                # `stop()`'s join has already returned or timed out -- so it
+                # is the one place that can afford to wait for the reader to
+                # finish, which is what makes it an owner rather than a second
+                # guess.
+                self._release_listeners(timeout=None)
 
     def _pump(self) -> None:
         """The slice loop itself; see `_run` for what it is and is not allowed."""
