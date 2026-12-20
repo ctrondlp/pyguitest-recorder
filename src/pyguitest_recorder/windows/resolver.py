@@ -1139,7 +1139,20 @@ class DesktopResolver:
             yield
         finally:
             self._dispatch_depth -= 1
-            lock.release()
+            # Suppressed, and not because the accounting is expected to be
+            # wrong. `KeyboardInterrupt` is delivered between bytecodes, so no
+            # pure-Python counter can be perfectly atomic with the lock it
+            # describes; `_dispatch_released` closes every window it can, and
+            # this makes the residue harmless. The failure being prevented is
+            # specific and was reported twice on PR #84: a `RuntimeError:
+            # cannot release un-acquired lock` raised *here*, on the way out
+            # of an interrupted resolve, replaces the `KeyboardInterrupt` the
+            # command line catches -- and the recording that interrupt was
+            # trying to save is lost to a lock-accounting error. A leaked hold
+            # costs the effect pump its next slices; a replaced exception
+            # costs the whole recording.
+            with contextlib.suppress(RuntimeError):
+                lock.release()
 
     @contextlib.contextmanager
     def _dispatch_released(self) -> Iterator[None]:
@@ -1180,14 +1193,23 @@ class DesktopResolver:
             yield
             return
         lock = effects.dispatch_lock
-        self._dispatch_depth = 0
-        for _ in range(depth):
-            lock.release()
+        released = 0
         try:
+            # The release phase is inside the `try` as well, because an
+            # interrupt can land between two `release()` calls just as easily
+            # as between two acquisitions -- the first version of this fix
+            # guarded only the restore, and a signal arriving after the last
+            # release but before the `try` left the depth at zero with the
+            # holds already gone. Counted as each one goes, so the depth and
+            # `released` always describe what is really owned.
+            while released < depth:
+                lock.release()
+                released += 1
+                self._dispatch_depth = depth - released
             yield
         finally:
             interrupt: BaseException | None = None
-            while self._dispatch_depth < depth:
+            while released > 0:
                 try:
                     lock.acquire()
                 except BaseException as exc:  # noqa: BLE001 - see the docstring
@@ -1196,10 +1218,8 @@ class DesktopResolver:
                     # depth short of what is actually held.
                     interrupt = interrupt or exc
                     continue
-                # Counted as it happens, so an interrupt between two
-                # acquisitions leaves `_dispatch_depth` equal to the holds
-                # this resolver really owns.
-                self._dispatch_depth += 1
+                released -= 1
+                self._dispatch_depth = depth - released
             if interrupt is not None:
                 raise interrupt
 

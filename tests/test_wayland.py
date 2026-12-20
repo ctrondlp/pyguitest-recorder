@@ -1903,10 +1903,18 @@ class TestPointerPositionIsTrustworthy:
             self._answer(monkeypatch, {"/dev/input/event0": self._touchpad()}) is False
         )
 
-    def test_a_keyboard_only_set_is_trustworthy_by_having_no_pointer(self, monkeypatch):
-        # Nothing clicks, so no seeded position can be mis-stamped.
+    def test_a_keyboard_only_set_is_not_trustworthy_either(self, monkeypatch):
+        """No pointer *now* is not no pointer for the whole recording.
+
+        The first version exempted a keyboard-only set -- "nothing clicks, so
+        no seeded position can be mis-stamped" -- and this backend digs the
+        hole in that itself: `_RESCAN_SECONDS` adds devices that appear
+        *during* a recording, so a mouse plugged in mid-session gets the
+        seeded position, and `_has_untracked_relative_pointer` cannot warn
+        because it is evaluated once at `start`. Reported on PR #84.
+        """
         assert (
-            self._answer(monkeypatch, {"/dev/input/event0": self._keyboard()}) is True
+            self._answer(monkeypatch, {"/dev/input/event0": self._keyboard()}) is False
         )
 
     def test_a_degenerate_absolute_range_is_not_trustworthy(self, monkeypatch):

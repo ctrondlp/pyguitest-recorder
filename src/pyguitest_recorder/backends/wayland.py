@@ -263,11 +263,26 @@ def pointer_position_is_trustworthy() -> bool:
     `auto` would hand over a recording whose own note says its clicks may be
     attributed to the wrong window.
 
-    True in two different ways, and the second is easy to miss: an absolute
-    pointer re-stamps the shared position from its own reported value, so the
-    position is read rather than tracked -- and a device set with *no pointer
-    at all* has no click for a seeded position to mis-stamp, so a
-    keyboard-only capture is trustworthy by having nothing to get wrong.
+    True on exactly one condition: an absolute pointer re-stamps the shared
+    position from its own reported value, so the position is read rather than
+    tracked.
+
+    **A keyboard-only device set is deliberately *not* the second way**,
+    though the first version of this said it was -- "no pointer, so no click
+    for a seeded position to mis-stamp" -- and that reasoning has a hole this
+    very backend digs: `_RESCAN_SECONDS` picks up devices that appear *during*
+    a recording, precisely so a mouse plugged in mid-session is captured. So a
+    keyboard-only set is only keyboard-only until somebody plugs something in,
+    after which the seeded position applies to real clicks, and
+    `_has_untracked_relative_pointer` cannot even warn about it because it is
+    evaluated once at `start`. A rule with a window that opens on an ordinary
+    action is not a rule, so the answer is the simple one. Raised on PR #84.
+
+    The cost is named rather than hidden: a machine with no pointing device at
+    all now keeps xrecord on an XWayland session, so keystrokes delivered to
+    native Wayland clients are not captured there. `--backend wayland` asks
+    for the substitution outright, and a session with no X server at all
+    reaches this backend anyway, by the other road.
 
     The absolute test mirrors `_learn_abs_range`'s own, including its
     touchpad exclusion: a touchpad reports ABS_X/Y but moves the cursor
@@ -295,7 +310,6 @@ def pointer_position_is_trustworthy() -> bool:
     except Exception:  # noqa: BLE001 - see the docstring: answer, never raise
         return False
 
-    has_pointer = False
     has_absolute = False
     for path in pick_devices():
         try:
@@ -309,10 +323,7 @@ def pointer_position_is_trustworthy() -> bool:
                 dev.close()
             continue
         keys = set(caps.get(e.EV_KEY, []))
-        rel = set(caps.get(e.EV_REL, []))
         pointer_buttons = bool({e.BTN_LEFT, e.BTN_TOUCH} & keys)
-        if pointer_buttons or bool({e.REL_X, e.REL_Y, e.REL_WHEEL, e.REL_HWHEEL} & rel):
-            has_pointer = True
         if pointer_buttons and e.BTN_TOOL_FINGER not in keys and e.EV_ABS in caps:
             absinfo = dict(caps[e.EV_ABS])
             ax, ay = absinfo.get(e.ABS_X), absinfo.get(e.ABS_Y)
@@ -320,7 +331,7 @@ def pointer_position_is_trustworthy() -> bool:
                 has_absolute = True
         with contextlib.suppress(OSError):
             dev.close()
-    return has_absolute or not has_pointer
+    return has_absolute
 
 
 def _wants_device(e: Any, caps: dict[Any, Any]) -> bool:

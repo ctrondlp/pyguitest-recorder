@@ -5129,3 +5129,61 @@ def test_an_interrupt_mid_restore_leaves_the_lock_accounting_straight():
             "the interrupt left the depth disagreeing with the holds taken"
         )
         real.release()
+
+
+def test_an_interrupt_during_the_release_phase_is_restored_too():
+    """The release half of the handoff needs the same guard as the restore.
+
+    The first fix put the reacquisition loop inside a `try` but left the
+    releases outside it, so an interrupt landing after the last `release()`
+    and before the `try` was entered left the depth at zero with the holds
+    already gone -- the enclosing `_dispatching()` then released an unowned
+    lock and the `RuntimeError` replaced the interrupt. Reported a second
+    time on PR #84, against the fix for the first report.
+    """
+    import threading
+
+    real = threading.RLock()
+    calls = {"release": 0}
+
+    class _InterruptingLock:
+        """Releases once, then raises as the second release is attempted."""
+
+        def acquire(self, *a, **kw):
+            return real.acquire(*a, **kw)
+
+        def release(self):
+            calls["release"] += 1
+            if calls["release"] == 2:
+                raise KeyboardInterrupt
+            return real.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_exc):
+            self.release()
+
+    class _Log:
+        dispatch_lock = _InterruptingLock()
+
+        def nearest(self, *a, **k):
+            return None
+
+    r = _wayland_effect_resolver(_Log())
+
+    # Two holds, as nested entry points would take.
+    real.acquire()
+    real.acquire()
+    r._dispatch_depth = 2
+    with pytest.raises(KeyboardInterrupt), r._dispatch_released():
+        pass  # pragma: no cover - the release phase raises first
+
+    assert r._dispatch_depth == 2, (
+        "the interrupt during the release phase left the depth disagreeing "
+        "with the holds actually owned"
+    )
+    # And the holds really are back: two releases must succeed.
+    real.release()
+    real.release()

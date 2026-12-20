@@ -550,10 +550,39 @@ class TestXWaylandPreferenceNeedsAPointerPosition:
         )
         assert choose_backend(_settings(backend="auto")).name == "wayland-evdev"
 
-    def test_the_cursor_stream_supplies_the_position_instead(self, monkeypatch):
-        # screencast_cursor is the documented answer for a desktop with no
-        # absolute device, so it must satisfy the same gate.
+    def test_the_cursor_stream_is_not_an_exemption(self, monkeypatch):
+        """`screencast_cursor` is a request, not a position.
+
+        The first version of this gate accepted it as proof and so admitted
+        evdev over a working xrecord even when the portal helper fails to
+        spawn or consent is declined -- both of which the backend carries
+        notes for, because neither is knowable until after selection. Asking
+        the portal here is not the alternative: `_choose_wayland` keeps
+        construction inert so no consent dialog is raised from selection or
+        `--doctor`. Reported on PR #84.
+        """
         self._wayland_xwayland_session(monkeypatch)
+        monkeypatch.setattr(
+            "pyguitest_recorder.backends.wayland.pointer_position_is_trustworthy",
+            lambda: False,
+        )
+        chosen = choose_backend(_settings(backend="auto", screencast_cursor=True))
+        assert chosen.name == "xrecord", (
+            "screencast_cursor admitted evdev over a working xrecord on the "
+            "strength of a setting that may never deliver a position"
+        )
+
+    def test_the_cursor_stream_still_serves_the_no_x_server_road(self, monkeypatch):
+        # Where there is no xrecord to lose, the setting keeps all its value:
+        # the coordinates would otherwise be seeded and nothing is traded away.
+        monkeypatch.setattr(recorder_module.sys, "platform", "linux")
+        monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        _x_server_is(monkeypatch, xwayland=None)
+        monkeypatch.setattr(
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda: "no X server",
+        )
+        _evdev_can_capture(monkeypatch)
         monkeypatch.setattr(
             "pyguitest_recorder.backends.wayland.pointer_position_is_trustworthy",
             lambda: False,
@@ -637,3 +666,57 @@ class TestProbeContextUsesTheSelectedBackend:
         monkeypatch.setattr(recorder_module.Recorder, "_open_session", _capture_pair)
         recorder_module.probe_context(_settings(backend="auto"))
         assert seen["pair"] == ("x11", "atspi")
+
+
+class TestProbeContextPlansBothRoads:
+    """`--doctor` must plan the backend for either road to evdev.
+
+    There are two: the XWayland preference, and xrecord's own refusal where no
+    X server is reachable. The first version of the planning covered only the
+    first, so on a pure Wayland session `--doctor` still reported on `x11 +
+    atspi` while a recording would use the compositor pair -- the same defect
+    it was written to fix, on the branch it did not touch. Reported on PR #84.
+    """
+
+    def _pair_for(self, monkeypatch, settings):
+        seen = {}
+
+        def _capture(self, display, notes):
+            seen["pair"] = self._context_backends()
+            return
+
+        monkeypatch.setattr(recorder_module.Recorder, "_open_session", _capture)
+        recorder_module.probe_context(settings)
+        return seen["pair"]
+
+    def test_the_no_x_server_road_is_planned_too(self, monkeypatch):
+        monkeypatch.setattr(recorder_module.sys, "platform", "linux")
+        monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        _x_server_is(monkeypatch, xwayland=None)
+        monkeypatch.setattr(
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda: "no X server",
+        )
+        _evdev_can_capture(monkeypatch)
+        pair = self._pair_for(monkeypatch, _settings(backend="auto"))
+        assert "x11" not in pair, (
+            f"the probe planned an X11 context for a session with no X server: {pair}"
+        )
+        assert "atspi" in pair
+
+    def test_a_session_that_can_capture_nothing_still_reports(self, monkeypatch):
+        # Neither backend can serve. The probe must still describe a context
+        # rather than raising out of the planning step.
+        monkeypatch.setattr(recorder_module.sys, "platform", "linux")
+        monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        _x_server_is(monkeypatch, xwayland=None)
+        monkeypatch.setattr(
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda: "no X server",
+        )
+        monkeypatch.setattr(
+            "pyguitest_recorder.backends.wayland.available", lambda: False
+        )
+        pair = self._pair_for(monkeypatch, _settings(backend="auto"))
+        assert pair == ("x11", "atspi")

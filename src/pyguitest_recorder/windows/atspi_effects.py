@@ -349,12 +349,32 @@ class AtspiEffectLog:
             self._thread.join(timeout=3)
         # The generation current at the moment of the stop, which is the one
         # this call is about; the worker owns its own if they ever differ.
-        self._release_listeners(self._listeners)
+        mine = self._listeners
+        if self._release_listeners(mine):
+            return
+        worker = self._thread
+        if worker is not None and worker.is_alive():
+            # The worker is still on its way to its own exit path and will
+            # release them there, waiting out the reader for as long as it
+            # takes. Nothing to arrange.
+            return
+        # No worker left to owe it: either none was ever started, or it exited
+        # at the failure limit without `_stopping` set, so its own exit path
+        # skipped the release. `Recorder._close_context` drops this log as
+        # soon as this returns, so this is the last moment anything can hold
+        # the job -- hence a thread whose only purpose is to wait the reader
+        # out and deregister. Reported on PR #84.
+        threading.Thread(
+            target=self._release_listeners,
+            args=(mine,),
+            kwargs={"timeout": None},
+            daemon=True,
+        ).start()
 
     def _release_listeners(
         self,
         listeners: list[Any] | None = None,
-        timeout: float | None = _STOP_LOCK_TIMEOUT,
+        timeout: float | None = -1.0,
     ) -> bool:
         """Deregister every listener, under the dispatch lock. False if it waited out.
 
@@ -382,7 +402,12 @@ class AtspiEffectLog:
             # first. Emptying the list is what makes the second call a no-op,
             # and checking it before the lock keeps that cheap.
             return True
-        if not self._dispatch.acquire(timeout=-1 if timeout is None else timeout):
+        # `-1.0` means "the bounded default", read from the module constant at
+        # call time rather than bound into the signature, so the bound is the
+        # one the constant currently states. `None` means "wait as long as it
+        # takes", which only the owner that nothing is waiting on passes.
+        wait = _STOP_LOCK_TIMEOUT if timeout == -1.0 else timeout
+        if not self._dispatch.acquire(timeout=-1 if wait is None else wait):
             return False
         try:
             for listener, event_type in mine:

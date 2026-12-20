@@ -107,6 +107,48 @@ pyguitest surface or needs a newer one.
   promise to take "the same code path `start()` takes rather than a lighter
   imitation of it". It now resolves the backend once, up front.
 
+- **`screencast_cursor` no longer admits evdev over a working XRecord.** It
+  is a request, not a position: the portal helper spawns with the backend
+  rather than at selection, consent can be declined, and the stream can
+  deliver nothing -- all of which the backend carries notes for, and none of
+  which is knowable while the choice is being made. Probing it is not the
+  alternative either, since construction is kept inert so that no consent
+  dialog is raised from selection or `--doctor`. On a session that still has
+  XWayland, `--backend wayland` asks for the substitution outright; on a pure
+  Wayland session the setting is untouched and still supplies the position.
+
+- **A keyboard-only device set is no longer treated as a trustworthy
+  position.** The first gate exempted it -- "no pointer, so no click for a
+  seeded position to mis-stamp" -- and this backend digs the hole in that
+  itself: it rescans `/dev/input` mid-recording so a mouse plugged in during a
+  session is captured, after which the seeded position applies to real clicks,
+  and the warning that would say so is evaluated once at `start`. The cost is
+  named rather than hidden: a machine with no pointing device keeps XRecord on
+  an XWayland session.
+
+- **An interrupt during the dispatch lock's *release* phase is restored too.**
+  The previous fix guarded the reacquisition loop and left the releases
+  outside it, so a signal landing after the last release still left the depth
+  at zero with the holds gone -- the same `RuntimeError`-for-`KeyboardInterrupt`
+  substitution, one statement earlier. Both phases are now inside the guard and
+  count holds as they move, and `_dispatching` releases under
+  `suppress(RuntimeError)` so no residue of this class can ever replace a live
+  exception again: a leaked hold costs the pump its next slices, a replaced
+  exception costs the whole recording.
+
+- **`--doctor` plans both roads to the evdev backend.** It planned the XWayland
+  preference and not xrecord's own refusal, so on a pure Wayland session with
+  no X server it still reported on `x11 + atspi`. It now asks `choose_backend`
+  itself -- safe, because both capture backends are inert until `start()` --
+  which is the only way the probe cannot drift from the selection it describes.
+
+- **A stop after the failure-limit exit finds an owner.** `_pump` returning at
+  that limit leaves `_stopping` clear, so the worker's own exit path skips the
+  release by design; a `stop()` arriving while a reader held the lock through
+  its bounded wait then had nobody left to retry, and the listeners stayed
+  registered after `Recorder._close_context` dropped the log. `stop()` now
+  hands the job to a thread when no live worker is left to owe it.
+
 - **A restart cannot strand the previous generation's listener cleanup.**
   The worker decided whether to release by re-reading `_stopping`, which
   `start()` clears -- so a restart landing while it was still on its way to

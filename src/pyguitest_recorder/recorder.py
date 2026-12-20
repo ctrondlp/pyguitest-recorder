@@ -249,6 +249,37 @@ class ContextReport:
     """Everything that degraded, in the words the recording would carry."""
 
 
+def _planned_capture_name(settings: Settings) -> str:
+    """The name `choose_backend` would build for these settings, without starting it.
+
+    Asked by `probe_context`, which has to describe the configuration a
+    recording would use rather than one the settings merely look like. It asks
+    `choose_backend` itself rather than re-deriving the answer, because there
+    are two roads to the evdev backend -- the XWayland preference and
+    xrecord's own refusal -- and the first version of this planned only the
+    first. On a pure Wayland session with no X server at all, `--doctor` then
+    still planned `xrecord` while a recording would use evdev: the same defect
+    on the branch that had not been touched. Reported on PR #84.
+
+    Building to read a name is safe and is the point: both capture backends
+    are inert until `start()` -- `X11CaptureBackend` holds its connections at
+    `None` and `WaylandCaptureBackend` opens no device -- so nothing is
+    captured, no consent dialog is raised, and `stop()` on an unstarted
+    backend is a no-op its own guards already cover. And asking the real
+    selector is the only way this cannot drift from it.
+    """
+    try:
+        planned = choose_backend(settings)
+    except CaptureUnavailable:
+        # Nothing can capture here. The probe still has a context to report
+        # on, so it gets the static name and the report says the rest.
+        return selected_backend_name(settings)
+    name: str = getattr(planned, "name", "") or selected_backend_name(settings)
+    with contextlib.suppress(Exception):
+        planned.stop()
+    return name
+
+
 def probe_context(settings: Settings) -> ContextReport:
     """Open the context a recording would use, report on it, and close it.
 
@@ -267,11 +298,7 @@ def probe_context(settings: Settings) -> ContextReport:
     session.
     """
     recorder = Recorder(settings=settings)
-    recorder._planned_backend = (
-        "wayland-evdev"
-        if _xrecord_would_be_a_phantom(settings)
-        else selected_backend_name(settings)
-    )
+    recorder._planned_backend = _planned_capture_name(settings)
     notes: list[str] = []
     display = settings.display or os.environ.get("DISPLAY", "")
     session = recorder._open_session(display, notes)
@@ -490,12 +517,29 @@ def _xrecord_would_be_a_phantom(settings: Settings) -> bool:
     the wrong window" -- while xrecord reports the X server's actual
     `root_x`/`root_y` for an XWayland client. Substituting the first for the
     second would trade an empty recording for a confidently misplaced one,
-    which is no trade at all. So where no absolute pointer device and no
-    cursor stream can establish the position, xrecord keeps the recording
+    which is no trade at all. So where no absolute pointer device can
+    establish the position, xrecord keeps the recording
     (`pointer_position_is_trustworthy`). This costs nothing on the desktops
     the change is for: a pure Wayland session with no X server reaches the
     evdev backend by the other road, through xrecord's own refusal, where a
     seeded position beats no recording at all.
+
+    **`screencast_cursor` is deliberately not an exemption here**, though it
+    is the documented remedy for a relative-only desktop and the first
+    version of this gate accepted it. It is a *request*, not a position: the
+    portal helper spawns with the backend rather than at selection, consent
+    can be declined, and the stream can deliver nothing -- which is why the
+    backend carries notes for the spawn failure and for the never-delivered
+    case. Nothing here can know which it will be, and by the time it is known
+    the choice has been made and xrecord is gone. Probing it to find out is
+    not an option either: `_choose_wayland` keeps construction inert so that
+    no consent dialog is raised from selection or from `--doctor`. Where
+    somebody wants the cursor stream *and* native-Wayland capture on a
+    session that still has XWayland, naming `--backend wayland` asks for it
+    outright, which is what naming a backend is for. The setting keeps all
+    its value on the road where it is actually needed -- a pure Wayland
+    session, reached through xrecord's refusal, where the coordinates would
+    otherwise be seeded and there is no xrecord to lose.
 
     Found by CodeRabbit on PR #84, and not reachable from the test fleet: every
     VM there presents an absolute tablet beside its relative mouse, so every
@@ -514,10 +558,6 @@ def _xrecord_would_be_a_phantom(settings: Settings) -> bool:
 
     if not wayland_available():
         return False
-    if settings.screencast_cursor:
-        # The portal's cursor stream supplies the real position, which is
-        # exactly what this gate is asking for.
-        return True
     return pointer_position_is_trustworthy()
 
 

@@ -7,6 +7,8 @@ and is pinned here by populating the log directly.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from pyguitest_recorder.windows import atspi_effects
@@ -932,3 +934,59 @@ def test_a_restart_cannot_strand_the_previous_generation_s_listeners():
     assert second[0][0].tag == "second" and log._listeners == second, (
         "the new generation's listeners must be left registered"
     )
+
+
+def test_a_stop_after_the_failure_limit_exit_still_finds_an_owner(monkeypatch):
+    """The one path where neither `stop()` nor the worker can release.
+
+    `_pump` returning at the failure limit leaves `_stopping` clear, so the
+    worker's own exit path skips the release by design -- that log was never
+    stopped. If a `stop()` then arrives while a reader holds `_dispatch`
+    through its bounded wait, the worker is already dead and nothing retries:
+    the listeners stay registered after `Recorder._close_context` drops the
+    log. `stop()` now hands the job to a thread when no worker is left to owe
+    it. Reported on PR #84.
+
+    The reader is a *separate* thread on purpose: `_dispatch` is reentrant, so
+    a test holding it on the calling thread would simply be let through and
+    would prove nothing.
+    """
+    import threading
+
+    monkeypatch.setattr(atspi_effects, "_STOP_LOCK_TIMEOUT", 0.05)
+    log = AtspiEffectLog()
+    released = []
+
+    class _Listener:
+        def deregister(self, event_type):
+            released.append(event_type)
+
+    log._listeners = [(_Listener(), "focus:")]
+    # A worker that has already exited, as the failure limit leaves it.
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    log._thread = dead
+
+    holding, let_go = threading.Event(), threading.Event()
+
+    def reader():
+        with log._dispatch:
+            holding.set()
+            let_go.wait(timeout=10)
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    assert holding.wait(timeout=5), "the reader never took the lock"
+
+    log.stop()
+    assert released == [], "it deregistered while the reader held the lock"
+
+    # The handed-off owner takes it from there.
+    let_go.set()
+    for _ in range(200):
+        if released:
+            break
+        time.sleep(0.02)
+    assert released == ["focus:"], "nothing retried once the reader released"
+    assert log._listeners == []
