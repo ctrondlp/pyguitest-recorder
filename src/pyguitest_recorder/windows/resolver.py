@@ -25,10 +25,12 @@ generates a working script, just a more fragile one.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 
@@ -662,6 +664,9 @@ class DesktopResolver:
 
     _identity: dict[Any, _Identity] = field(default_factory=dict, init=False)
     _resolves_elements: bool = field(default=False, init=False)
+    _dispatch_depth: int = field(default=0, init=False)
+    """How many times this resolver currently holds the effect log's dispatch
+    lock -- see `_dispatching` and `_dispatch_released`."""
     _warned: list[str] = field(default_factory=list, init=False)
     _scaled: bool = field(default=False, init=False)
     _motion_cache: _Lookup | None = field(default=None, init=False)
@@ -1070,6 +1075,104 @@ class DesktopResolver:
         """
         return self._bridge_disabled
 
+    @contextlib.contextmanager
+    def _dispatching(self) -> Iterator[None]:
+        """Hold the effect log's dispatch lock, where there is a log to contend with.
+
+        libatspi dispatches this resolver's *synchronous* calls on the default
+        `GMainContext`, and on native Wayland `AtspiEffectLog` pumps that same
+        context from a worker thread. Two threads inside one D-Bus connection
+        is not a thing to interleave: measured 2026-12-19, it cost 15.1s on the
+        first AT-SPI call on COSMIC and aborted the process on GNOME
+        (`free(): invalid next size`). The lock is how the pump and this take
+        turns instead -- see `AtspiEffectLog`'s module docstring.
+
+        **The rule is one per public entry point, not one per call.** Drawn at
+        the boundary because the private helpers underneath reach the session
+        from two dozen places, and a rule about *calls* could not be audited;
+        the lock is reentrant so the entry points may call one another. The
+        full set, which is what an audit checks against:
+
+        - `_resolve`, covering `resolve`, `resolve_hover` and the non-Wayland
+          half of `resolve_keyboard`, which all reach the tree through it;
+        - `resolve_keyboard`'s Wayland branch, which does not;
+        - `inspect` and `element_text`, both of which re-read the live tree;
+        - `resolve_window`, the per-motion path;
+        - `popup_dismissed_by`, which reads the live popup;
+        - `focused`, via `_focused_locked` so the whole body is inside it;
+        - `prime`, which reads the tree once per open window at start-up;
+        - `attribute_effect_final`.
+
+        Counting them is the point: the first version of this fix named five
+        and `element_text`/`popup_dismissed_by` were missed, because the audit
+        behind it grepped for direct `self.session.` calls and those two reach
+        it through helpers.
+
+        `attribute_effect_final` is the one that is easy to miss and was
+        missed in the first version of this fix: it runs after capture has
+        ended, where the log is still open and still pumping.
+
+        A null context off native Wayland, where no log is created: there is
+        no second dispatcher there, so the hot path pays nothing for a problem
+        it does not have -- which is also why this is cheap enough to take on
+        `resolve_window`, the per-motion path.
+
+        **The depth is tracked so `_dispatch_released` can hand the lock
+        back.** One place has to: an entry point that *waits for an effect*
+        holds the very lock the pump needs to deliver one, and the lock being
+        reentrant is no help -- the pump is another thread. Counted rather
+        than assumed, because the entry points call one another and nothing
+        here should depend on which one got there first.
+
+        Single-consumer by assumption, like the rest of this class: the
+        recorder resolves on one thread and the depth is per-resolver, not
+        per-thread.
+        """
+        effects = self.effects
+        if effects is None:
+            yield
+            return
+        lock = effects.dispatch_lock
+        lock.acquire()
+        self._dispatch_depth += 1
+        try:
+            yield
+        finally:
+            self._dispatch_depth -= 1
+            lock.release()
+
+    @contextlib.contextmanager
+    def _dispatch_released(self) -> Iterator[None]:
+        """Hand the dispatch lock back for the body, then take it again.
+
+        For waiting, and only for waiting. `_effect_element_in` polls the log
+        for an effect that has not arrived yet, and the thing that would make
+        it arrive is the pump -- which cannot run while this resolver holds
+        the lock. Sleeping inside the lock therefore guaranteed the wait could
+        only ever time out: every effect it was waiting for was behind the
+        lock it was holding. Found by CodeRabbit on the first version of this
+        fix, which had the sleep inside the locked region.
+
+        Releases the whole depth and restores it, because an entry point may
+        have been reached through another one. A no-op where nothing is held
+        or no log exists.
+        """
+        effects = self.effects
+        depth = self._dispatch_depth
+        if effects is None or depth == 0:
+            yield
+            return
+        lock = effects.dispatch_lock
+        self._dispatch_depth = 0
+        for _ in range(depth):
+            lock.release()
+        try:
+            yield
+        finally:
+            for _ in range(depth):
+                lock.acquire()
+            self._dispatch_depth = depth
+
     def resolve(
         self,
         x: int,
@@ -1154,10 +1257,11 @@ class DesktopResolver:
             return self._resolve(x, y, screen, spend=False, when=when)
         if self.session is None or not self.resolve_windows:
             return Target(x=x, y=y, screen=screen)
-        active = self._active_window()
-        if active is None or active.pid in self.ignore_pids:
-            return Target(x=x, y=y, screen=screen)
-        return Target(x=x, y=y, screen=screen, window=self._describe(active))
+        with self._dispatching():
+            active = self._active_window()
+            if active is None or active.pid in self.ignore_pids:
+                return Target(x=x, y=y, screen=screen)
+            return Target(x=x, y=y, screen=screen, window=self._describe(active))
 
     def resolve_hover(
         self, x: int, y: int, screen: int = 0, when: float | None = None
@@ -1217,7 +1321,10 @@ class DesktopResolver:
         """
         if key not in POPUP_DISMISS_KEYS or self._menu_owner is None:
             return
-        shown = self._visible_items(self._menu_owner)
+        # `_visible_items` reads the live popup, so this is an entry point
+        # that takes the dispatch lock like the others -- see `_dispatching`.
+        with self._dispatching():
+            shown = self._visible_items(self._menu_owner)
         if shown:
             self._popup_layout, self._popup_seen = shown, _now()
             return
@@ -1345,6 +1452,28 @@ class DesktopResolver:
         return found[0]
 
     def _resolve(
+        self, x: int, y: int, screen: int, *, spend: bool, when: float | None = None
+    ) -> Target:
+        """`_resolve_unlocked`, serialised against the effect log's pump.
+
+        Taken here because this is the one place `resolve`, `resolve_hover`,
+        `inspect` and the non-Wayland half of `resolve_keyboard` all reach the
+        accessibility tree through, so a caller added later inherits it
+        without having to remember.
+
+        Two of those callers hold it across more than this, and not
+        redundantly: `inspect` extends it over `_state`, which reads the
+        element again *after* this returns, and `resolve_keyboard`'s Wayland
+        branch takes it for an active-window read that does not come through
+        here at all. The lock is reentrant, so the overlap costs nothing and
+        the effect path inside this can take it again.
+
+        See `_dispatching` for what it is protecting against.
+        """
+        with self._dispatching():
+            return self._resolve_unlocked(x, y, screen, spend=spend, when=when)
+
+    def _resolve_unlocked(
         self, x: int, y: int, screen: int, *, spend: bool, when: float | None = None
     ) -> Target:
         """The window and element under a point; see `resolve`."""
@@ -1520,7 +1649,12 @@ class DesktopResolver:
                 )
             if time.monotonic() >= deadline:
                 return None
-            time.sleep(0.03)
+            # The lock goes back for the sleep. The effect this is waiting
+            # for is delivered by the log's pump, and the pump needs the
+            # same lock -- so waiting while holding it is waiting for
+            # something that cannot happen. See `_dispatch_released`.
+            with self._dispatch_released():
+                time.sleep(0.03)
 
     def effect_attribution_stands(self, when: float, until: float | None) -> bool:
         """Whether the live effect name for the press at `when` survives its bound.
@@ -1630,12 +1764,19 @@ class DesktopResolver:
         """
         if self.effects is None or not title:
             return None
-        effect = self.effects.nearest(
-            after=when,
-            within=self._EFFECT_WINDOW_FINAL,
-            toplevel=title,
-            before=until,
-        )
+        # Under the pump's lock like every other accessibility read here, and
+        # this one is easy to miss: it runs *after* capture has ended, from
+        # `Recorder.run`'s post-capture pass, while the effect log is
+        # deliberately still open (see that call site) -- so the pump is still
+        # dispatching, and `nearest` resolves a source's window ancestry,
+        # which is libatspi work. See `_dispatching`.
+        with self._dispatching():
+            effect = self.effects.nearest(
+                after=when,
+                within=self._EFFECT_WINDOW_FINAL,
+                toplevel=title,
+                before=until,
+            )
         if effect is None or not effect.selectable:
             return None
         if element is not None:
@@ -1817,9 +1958,10 @@ class DesktopResolver:
         """
         if self._recently_missed(screen):
             return Target(x=x, y=y, screen=screen)
-        window = self._recent_window(x, y, screen)
-        if window is None:
-            window = self._window(x, y, screen, patient=False)
+        with self._dispatching():
+            window = self._recent_window(x, y, screen)
+            if window is None:
+                window = self._window(x, y, screen, patient=False)
         return Target(x=x, y=y, screen=screen, window=window)
 
     def _recent_lookup(self, screen: int) -> _Lookup | None:
@@ -1873,10 +2015,11 @@ class DesktopResolver:
         the check was aimed at, so the state is dropped and the check
         degrades to "this is showing".
         """
-        target = self._resolve(x, y, screen, spend=False)
-        if target.element is None:
-            return Observation(target=target)
-        return self._state(x, y, target)
+        with self._dispatching():
+            target = self._resolve(x, y, screen, spend=False)
+            if target.element is None:
+                return Observation(target=target)
+            return self._state(x, y, target)
 
     def _state(self, x: int, y: int, target: Target) -> Observation:
         """Read text and checked state off the live element under this point."""
@@ -1953,13 +2096,20 @@ class DesktopResolver:
         if not self._resolves_elements or expected is None:
             return None
         geometry = target.window.geometry if target.window is not None else None
-        if geometry is not None and (target.x, target.y) == (geometry[0], geometry[1]):
-            focus = self._text_of_focus(expected)
-            if focus is not None:
-                return focus
-            return self._text_under(target.x, target.y, expected)
-        under = self._text_under(target.x, target.y, expected)
-        return under if under is not None else self._text_of_focus(expected)
+        # Both routes below re-read the live tree (`_text_under` hit-tests,
+        # `_text_of_focus` asks the bus for focus), so this is an entry point
+        # like the rest -- see `_dispatching`.
+        with self._dispatching():
+            if geometry is not None and (target.x, target.y) == (
+                geometry[0],
+                geometry[1],
+            ):
+                focus = self._text_of_focus(expected)
+                if focus is not None:
+                    return focus
+                return self._text_under(target.x, target.y, expected)
+            under = self._text_under(target.x, target.y, expected)
+            return under if under is not None else self._text_of_focus(expected)
 
     def _text_under(self, x: int, y: int, expected: ElementRef) -> str | None:
         """`expected`'s text, read off the live element at this point."""
@@ -2040,8 +2190,13 @@ class DesktopResolver:
         if not self._resolves_elements:
             return None
         try:
-            element = self.session.focused()
-            is_window = element is not None and element.role in WINDOW_ROLES
+            # Under the pump's lock like every other accessibility read here.
+            # The first version of this fix held it for these two calls only
+            # and let `_describe_element` below read the live element outside
+            # it -- so the collision stayed reachable on the half that reads
+            # the most. The whole method is inside it now; see `_dispatching`.
+            with self._dispatching():
+                return self._focused_locked()
         except Exception:  # noqa: BLE001 - an unreadable tree is no answer
             # `.role` reads the live bus same as `.focused()` did, and can go
             # stale between the two calls -- reliably so right after a key
@@ -2051,6 +2206,17 @@ class DesktopResolver:
             # bus about an accessible that has already been reaped, not a
             # bug worth stopping a recording for.
             return None
+
+    def _focused_locked(self) -> Target | None:
+        """`focused`'s body, with the dispatch lock already held.
+
+        Split out so the lock can span every live read it makes -- the focus
+        query, the role check, the element description and the window it is
+        corroborated against -- rather than only the first two. See `focused`
+        for what any of it means.
+        """
+        element = self.session.focused()
+        is_window = element is not None and element.role in WINDOW_ROLES
         if element is None or is_window:
             return None
         try:
@@ -2787,18 +2953,24 @@ class DesktopResolver:
         """
         if self.session is None:
             return
-        try:
-            windows = list(self.session.windows())
-        except Exception:  # noqa: BLE001 - priming is an optimisation, not a need
-            return
-        for window in windows:
+        # `Recorder.start` starts the effect log *before* it primes, so this
+        # runs with the pump already live and takes the lock like any other
+        # accessibility work here -- `_identify` reads the tree per window.
+        # It is also the first such call of a recording, which is exactly
+        # where the unserialised version blocked longest (15.1s on COSMIC).
+        with self._dispatching():
             try:
-                # The list just taken, not a fresh one per window: identifying
-                # N windows otherwise cost N+1 window lists, against the one
-                # this docstring claims.
-                self._identify(window, among=windows)
-            except Exception:  # noqa: BLE001 - one unreadable window is not fatal
-                continue
+                windows = list(self.session.windows())
+            except Exception:  # noqa: BLE001 - priming is an optimisation, not a need
+                return
+            for window in windows:
+                try:
+                    # The list just taken, not a fresh one per window:
+                    # identifying N windows otherwise cost N+1 window lists,
+                    # against the one this docstring claims.
+                    self._identify(window, among=windows)
+                except Exception:  # noqa: BLE001 - one unreadable window is not fatal
+                    continue
 
     def close(self) -> None:
         """Nothing to release: the session belongs to the caller."""

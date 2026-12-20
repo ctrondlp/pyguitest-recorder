@@ -303,7 +303,7 @@ def _verify_replay(title: str) -> list[str]:
 
     labels = [
         (el.text or "")
-        for el in gui.find_elements(role=Role.LABEL, within=win)
+        for el in gui.elements(role=Role.LABEL, within=win)
         if "clicked" in (el.text or "")
     ]
     status = labels[0] if labels else ""

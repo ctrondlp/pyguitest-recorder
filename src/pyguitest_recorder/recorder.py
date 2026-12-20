@@ -378,11 +378,21 @@ def choose_backend(settings: Settings) -> CaptureBackend:
     though an X server genuinely can be present there (Xming, VcXsrv, WSLg).
     Selecting `xrecord` on such a machine would record only the X clients
     drawing into that server -- a recording of a phantom desktop, produced
-    with no error at all, which is the same trap a pure Wayland session is
-    for this same auto-selection on Linux. Naming a backend explicitly
-    bypasses that judgment call and asks for exactly what was named,
-    refusing outright on the wrong platform rather than silently degrading
-    to whichever backend the platform actually offers.
+    with no error at all.
+
+    A Wayland session running XWayland is that same trap, and
+    `_xrecord_would_be_a_phantom` is where `auto` now declines it: the
+    evdev backend reads below the compositor and sees every client, where
+    xrecord on XWayland sees only the X ones -- which on a native Wayland
+    desktop is usually nothing. A Wayland session with no X server at all
+    reaches the same backend by the other road, through xrecord's own
+    refusal and the fallback at the end of this function.
+
+    Naming a backend explicitly bypasses every one of those judgment calls
+    and asks for exactly what was named, refusing outright on the wrong
+    platform rather than silently degrading to whichever backend the
+    platform actually offers -- so `--backend xrecord` is how a Wayland
+    session records its XWayland clients through the X server after all.
     """
     name = selected_backend_name(settings)
     if not name:
@@ -393,22 +403,25 @@ def choose_backend(settings: Settings) -> CaptureBackend:
         return _choose_macos(settings)
     if name == "wayland":
         return _choose_wayland(settings)
+    if _xrecord_would_be_a_phantom(settings):
+        return _choose_wayland(settings)
     try:
         return _choose_xrecord(settings)
     except CaptureUnavailable:
-        # `auto` on a Linux desktop prefers xrecord, unchanged -- but where no
-        # X server is reachable because the session is Wayland (the case that
-        # used to end here with xrecord's refusal), the evdev backend can
-        # record instead, so one configuration serves every machine. Three
-        # gates, because the substitute reads machine-wide input devices:
-        # only for `auto`, never for an explicit `xrecord`; an explicit
-        # `display` keeps xrecord's own refusal, because it asked for an X
-        # server by name; and only where the session itself says it is
-        # Wayland -- an X11 session whose XRecord is merely broken, or a
-        # session-less shell, must get xrecord's own error rather than be
-        # silently switched to global capture. The wayland backend announces
-        # itself in the recording header (`Capture: wayland-evdev`), so the
-        # substitution is never silent.
+        # The other way a Wayland session reaches the evdev backend: no X
+        # server is reachable at all, so there was no display for
+        # `_xrecord_would_be_a_phantom` to recognise as XWayland and xrecord
+        # refused instead. Same four gates as that one bar the XWayland
+        # question, which cannot be asked of a display that is not there --
+        # and the same reason for them, that the substitute reads
+        # machine-wide input devices: `auto` only, never an explicit
+        # `xrecord`; an explicit `display` keeps xrecord's own refusal,
+        # because it asked for an X server by name; and only where the
+        # session itself says it is Wayland -- an X11 session whose XRecord
+        # is merely broken, or a session-less shell, must get xrecord's own
+        # error rather than be silently switched to global capture. The
+        # wayland backend announces itself in the recording header
+        # (`Capture: wayland-evdev`), so neither substitution is silent.
         if settings.backend != "auto" or settings.display is not None:
             raise
         if not _session_says_wayland():
@@ -418,6 +431,54 @@ def choose_backend(settings: Settings) -> CaptureBackend:
         if not wayland_available():
             raise
         return _choose_wayland(settings)
+
+
+def _xrecord_would_be_a_phantom(settings: Settings) -> bool:
+    """Whether `auto` picking xrecord here would record a desktop nobody is using.
+
+    `choose_backend` has always named this trap for Windows, and named a
+    Wayland session as the same one -- but it only ever guarded the case
+    where xrecord *fails*. Where the session runs XWayland,
+    xrecord succeeds, and the recording then holds only the input delivered to
+    X clients. On GNOME, KDE, COSMIC and Hyprland, which all start XWayland by
+    default, that is usually nothing at all: measured 2026-12-19 on GNOME,
+    Hyprland and COSMIC, two clicks on a native-Wayland GTK window produced
+    **0 events** under `auto` and were captured under `--backend wayland`.
+
+    The recording did say so -- a note names XWayland and names the flag --
+    but a correct recording beats a correct explanation of an empty one, and
+    the evdev backend is strictly the better reader here: it sees input below
+    the compositor, so it captures the XWayland clients too.
+
+    Narrow on purpose, because the substitute reads machine-wide input
+    devices. Four gates:
+
+    - `auto` only. An explicit `xrecord` asked for the X server by name.
+    - No explicit `display`, for the same reason, and because
+      `_choose_wayland` refuses one outright.
+    - The session says Wayland (`_session_says_wayland`), so an X11 session
+      is never diverted.
+    - **The X server actually is XWayland.** This is what keeps a real X
+      server reachable from a Wayland session -- a nested Xephyr holding the
+      application being recorded -- on xrecord, where it belongs: there,
+      xrecord records exactly the desktop that was meant. `None` (no display
+      to ask, or no x11 extra to ask with) is not XWayland for this purpose;
+      a pure Wayland session with no X server at all reaches xrecord's own
+      refusal and the fallback below, as it did before.
+
+    Availability is checked last because it is the expensive question and the
+    only one that can change between runs: where evdev cannot be read, the
+    answer is xrecord and its own error, not a refusal invented here.
+    """
+    if settings.backend != "auto" or settings.display is not None:
+        return False
+    if not _session_says_wayland():
+        return False
+    if _is_xwayland_display(os.environ.get("DISPLAY", "")) is not True:
+        return False
+    from .backends.wayland import available as wayland_available
+
+    return wayland_available()
 
 
 def _session_says_wayland() -> bool:

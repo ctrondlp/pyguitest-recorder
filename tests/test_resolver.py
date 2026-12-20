@@ -8,6 +8,8 @@ window never being the answer.
 
 import os
 import sys
+import threading
+import time
 from unittest import mock
 
 import pytest
@@ -2500,6 +2502,17 @@ class FakeEffectLog:
     def nearest(self, after, within, toplevel, before=None):
         return self._log.nearest(after, within, toplevel, before)
 
+    @property
+    def dispatch_lock(self):
+        """The real log's lock, so `_dispatching` serialises here as it would live.
+
+        Delegated rather than reimplemented for the same reason `nearest` is:
+        the resolver takes this around every accessibility read, and a stand-in
+        lock here would be a second copy of the one property that keeps the
+        resolver and the effect pump off libatspi at the same time.
+        """
+        return self._log.dispatch_lock
+
 
 def _effect(name, role, at, toplevel="Target", selectable=False):
     from pyguitest_recorder.windows.atspi_effects import AtspiEffect
@@ -2572,6 +2585,8 @@ def test_wayland_effect_arriving_late_but_within_the_window_is_caught():
     class LateLog:
         def __init__(self):
             self.calls = 0
+            self.dispatch_lock = threading.RLock()
+            """Matching the real log, which the resolver locks against."""
 
         def nearest(self, after, within, toplevel, before=None):
             self.calls += 1
@@ -4948,3 +4963,108 @@ def test_a_wayland_keystroke_without_window_context_names_none():
     )
     assert made.resolve_keyboard(0, 0).window is None
     assert keyboard_resolver(None, wayland=True).resolve_keyboard(0, 0).window is None
+
+
+def test_the_dispatch_lock_is_handed_back_while_waiting_for_an_effect():
+    """The live effect wait must not hold the lock the pump needs to deliver one.
+
+    `_resolve` takes the effect log's dispatch lock so the resolver and the
+    log's pump never dispatch libatspi at once -- but `_effect_element_in`
+    polls for an effect that has not arrived yet, and the thing that makes it
+    arrive is that same pump. Holding the lock across the wait therefore made
+    the wait structurally incapable of succeeding: every effect it waited for
+    was behind the lock it was holding, so it could only ever time out.
+    Reported by CodeRabbit against the first version of the fix.
+
+    **The ordering is forced, not hoped for.** A first attempt let the pump
+    thread race the resolve and it won every time -- taking the lock before
+    the resolve had taken it, so `nearest` answered on its first call, there
+    was no wait at all, and the test passed with the hand-back removed. So
+    the pump is held back until the resolver is demonstrably *inside* the
+    poll loop, which is the only state the question is about.
+    """
+    import threading
+
+    polling = threading.Event()
+    grabbed = threading.Event()
+    effect = _effect("Cherry", "list item", 1000.5)
+
+    class _PollingLog:
+        def __init__(self):
+            self.dispatch_lock = threading.RLock()
+            self.calls = 0
+
+        def nearest(self, after, within, toplevel, before=None):
+            self.calls += 1
+            # The resolver is now in the wait, holding the lock.
+            polling.set()
+            if not grabbed.is_set():
+                return None
+            return effect
+
+    log = _PollingLog()
+
+    def pump():
+        """What the log's worker does every slice, once the wait is under way."""
+        if not polling.wait(timeout=5):
+            return
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if log.dispatch_lock.acquire(timeout=0.01):
+                log.dispatch_lock.release()
+                grabbed.set()
+                return
+
+    r = _wayland_effect_resolver(log)
+    r._EFFECT_WAIT = 1.0  # a real wait, so there is something to hand back
+    worker = threading.Thread(target=pump, daemon=True)
+    worker.start()
+    target = r.resolve(640, 400, when=1000.4)
+    worker.join(timeout=10)
+
+    assert grabbed.is_set(), "the pump never got the lock during the effect wait"
+    assert target.element is not None, (
+        "the effect that arrived mid-wait was never collected -- the wait held "
+        "the lock its delivery needed"
+    )
+    assert (target.element.name, target.element.role) == ("Cherry", "list item")
+
+
+def test_releasing_the_dispatch_lock_restores_every_level_it_held():
+    """`_dispatch_released` unwinds the whole depth and puts it back.
+
+    The entry points call one another (`inspect` reaches `_resolve`), so the
+    resolver can hold the lock more than once; handing back one level would
+    leave the pump still locked out, and restoring the wrong number would
+    leave the lock held after the resolve or release one it never took.
+    """
+    import threading
+
+    class _Log:
+        dispatch_lock = threading.RLock()
+
+        def nearest(self, *a, **k):
+            return None
+
+    log = _Log()
+    r = _wayland_effect_resolver(log)
+    assert r._dispatch_depth == 0
+
+    with r._dispatching(), r._dispatching():
+        assert r._dispatch_depth == 2
+        with r._dispatch_released():
+            assert r._dispatch_depth == 0
+            # Fully released: another thread can take it.
+            taken = []
+
+            def grab():
+                taken.append(log.dispatch_lock.acquire(timeout=1))
+                if taken[-1]:
+                    log.dispatch_lock.release()
+
+            other = threading.Thread(target=grab)
+            other.start()
+            other.join(timeout=5)
+            assert taken == [True], "a nested hold was not fully released"
+        assert r._dispatch_depth == 2
+    assert r._dispatch_depth == 0

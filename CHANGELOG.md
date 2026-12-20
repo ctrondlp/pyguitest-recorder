@@ -3,6 +3,164 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
+## [0.27.0] — 2026-12-19
+
+A minor rather than a patch for one reason: `auto` selects a different
+capture backend than it did on a Wayland session running XWayland. The
+pyguitest floor and `PROFILE` do not move -- nothing here emits new
+pyguitest surface or needs a newer one.
+
+### Changed
+
+- **`auto` no longer records XWayland on a session that says Wayland.**
+  `choose_backend`'s docstring has always named this trap -- it is why `auto`
+  picks `win32` on a Windows box running an X server -- but the guard only
+  ever covered the case where xrecord *fails*. Where the session runs
+  XWayland, xrecord succeeds and records only the input delivered to X
+  clients, which on GNOME, KDE, COSMIC or Hyprland is usually nothing:
+  measured 2026-12-19, two clicks on a native-Wayland GTK window gave **0
+  events** under `auto` on GNOME, Hyprland and COSMIC, and all three now give
+  both clicks through the evdev backend.
+
+  Narrow on purpose, because the substitute reads machine-wide input devices.
+  `_xrecord_would_be_a_phantom` requires `auto`, no explicit `display`, a
+  session that says Wayland, **and the X server actually being XWayland** --
+  so a real X server reached from a Wayland desktop (a nested Xephyr holding
+  the application under test) still gets xrecord, and `--backend xrecord` is
+  how a Wayland session records its XWayland clients on purpose. The
+  `display` gate is load-bearing beyond configuration fidelity: it is what
+  keeps `live-capture-check.py`, which pins `display=":99"`, recording its
+  private throwaway server instead of the developer's own desktop. Verified
+  live -- that check still reports `Capture: xrecord` on `:99` when run from
+  a GNOME Wayland session.
+
+- **`live-capture-check.py` exercises element naming instead of measuring
+  zero.** The check whose whole subject is "a click becomes
+  `gui.button('Save')`" reported `0 (0%) named an element` on all four Xvfb
+  boxes, while replaying and validating clean. Three independent causes, each
+  of which alone was enough:
+
+  - it preferred `zenity`, whose entry dialog is mostly not controls, over
+    this repository's own `gtk_probe_window.py`, where every widget carries
+    an explicit accessible name;
+  - it clicked the window's geometric centre, which on that fixture lands in
+    an 8-pixel **gap between** two stacked controls -- the resolver was
+    right every time, the pointer was simply never over a control;
+  - the pid it scoped the lookup by came from `find_window(APP_TITLE)`, and
+    `APP_TITLE` ("Recorder Check") is a **prefix of** `SECOND_TITLE`
+    ("Recorder Check Two"), so the window list answered with the *other*
+    window's process and every scoped lookup found nothing.
+
+  The fixture is now the probe window, the two plain clicks are aimed at
+  `Save` and `Enabled` through `control_points`, and the process is read from
+  the accessible frame whose name matches exactly -- one source of truth for
+  both the pid and the controls, and a uniqueness requirement for the reason
+  `DesktopResolver._pid_from_tree` has one. `Confirm` is deliberately not a
+  target: it raises a modal and would invalidate every coordinate after it.
+  Live on Debian, GhostBSD, KaOS and Mint the check now reports **3 of 7
+  pointer actions (43%) named an element** and generates
+  `gui.button('Save', within=...).click()` and
+  `gui.checkbox('Enabled', within=...).click()`, with replay still passing
+  and the round trip still identical. Where the tree cannot be read it says
+  so and falls back to the geometric points, so a box with no accessibility
+  bus still runs the rest of the check.
+
+### Fixed
+
+- **The effect log no longer takes the default main context away from the
+  resolver, which was costing every native-Wayland recording its first
+  clicks and crashing some outright.** `AtspiEffectLog` ran a
+  `GLib.MainLoop` over `GLib.MainContext.default()`, which acquires that
+  context for the worker thread and holds it for the whole recording. The
+  premise written down for that -- "in the recorder's own process nothing
+  else runs a GLib loop, so the acquisition is uncontended" -- was wrong in
+  the way that matters: libatspi dispatches *synchronous* calls on that same
+  context, and the resolver makes them constantly from the consuming thread.
+
+  Measured live across the fleet on 2026-12-19, recording two clicks on a
+  GTK window:
+
+  | session | before | after |
+  |---|---|---|
+  | Pop!_OS COSMIC | first AT-SPI call blocked **15.1s** | 0.028s |
+  | Debian GNOME | `free(): invalid next size` → **SIGABRT**; also a `dbus_message_unref` refcount assertion and a SIGSEGV | no crash in 3 runs |
+  | Debian GNOME | 2.5-12.8s behind live input, 1 of 2 clicks kept, **SIGINT ignored in 1 run of 3** (SIGKILL needed) | no lag note, both clicks kept, clean exit 3/3 |
+  | KaOS niri | 2.1-12.7s behind, 1 of 2 clicks kept | both clicks kept, clean exit |
+
+  The worker now pumps that context in non-blocking slices and holds it for
+  none of them, and `AtspiEffectLog.dispatch_lock` serialises those slices
+  against the resolver's own accessibility reads (`_resolve`, `focused`,
+  `prime`) so no two threads dispatch libatspi at once. Releasing alone was
+  not enough -- the GNOME crashes are two threads inside one D-Bus
+  connection, not two threads taking turns.
+
+  The `MainLoop` is gone with it, and so is the start/stop ordering it
+  needed a guard source for: a pump that returns to its stop flag every
+  10ms is never inside a loop that has to be quit from outside. X11 capture
+  is untouched -- no log is created off native Wayland, so `_dispatching`
+  is a null context there -- and the full Xvfb record→generate→replay check
+  still passes on Debian and Mint.
+
+- **The live effect wait no longer holds the lock its own delivery needs.**
+  Found by CodeRabbit reviewing the fix above, and it was a real hole in it:
+  `_resolve` takes the dispatch lock for the whole resolve, and
+  `_effect_element_in` polls inside that for an effect which only the log's
+  pump can deliver -- so the wait was structurally incapable of succeeding,
+  and every effect arriving *during* it was behind the lock the waiter held.
+  Native-Wayland element naming still worked in the common case, because by
+  the time a lagging consumer resolves a click its effect is usually already
+  logged; what was lost was exactly the case the wait exists for, a toolkit
+  that reacts late. `_dispatch_released` now hands the whole held depth back
+  around the poll sleep and takes it again afterwards. Pinned by a test that
+  forces the ordering rather than racing it -- the first attempt let the pump
+  win before the resolve had started and passed with the fix removed.
+
+- **Three more accessibility-read boundaries take the dispatch lock**, also
+  from that review: `focused()` held it across its focus query but let
+  `_describe_element` read the live element outside it -- the half that reads
+  most -- so the body moved into `_focused_locked()` and the lock now spans
+  all of it; `element_text()` and `popup_dismissed_by()` are entry points
+  that re-read the live tree and were missed entirely, because the audit
+  behind the first version grepped for direct `self.session.` calls and
+  these reach it through helpers.
+
+- **A stopped effect log stops appending, which `stop()` already promised.**
+  Nothing enforced it, and a listener outlives the pump two ways: `stop()`
+  can return with listeners still registered when it cannot get the dispatch
+  lock, and -- needing no such expiry -- a *reader's* synchronous libatspi
+  call pumps the default context incidentally, which is the very fact this
+  class is built around. So an effect could still be delivered and appended
+  after `stop()` returned. `_on_event` now declines when `_stopping` is set,
+  and the pump re-checks that flag *after* acquiring the lock as well as
+  before, so a slice that was waiting behind a reader cannot dispatch once
+  more on the way out. The claim that retained listeners were "inert" is
+  withdrawn from the docstring that made it.
+
+- **`AtspiEffectLog.stop()` no longer deregisters listeners unserialised.**
+  It waits `_STOP_LOCK_TIMEOUT` for the dispatch lock so teardown cannot
+  race a dispatch, and where that wait expires it now leaves the listeners
+  registered rather than tearing them down anyway -- which would have traded
+  a hang for the crash the lock exists to prevent. **The worker's own exit
+  path owns that deferred cleanup** -- a third review round pointed out that
+  "a later `stop()` will release them" named no owner at all, since
+  `Recorder._close_context` drops its reference to the log the moment
+  `stop()` returns, so repeated recordings in one process would accumulate
+  registrations. The worker is the right owner because it is the other
+  contender for the lock: whatever held it finishes, the next slice sees
+  `_stopping`, and `_release_listeners` runs on the way out. The
+  failure-limit exit deliberately does not, since that log was never
+  stopped.
+
+- **The macOS live capture check can reach its replay verification.** It
+  called `gui.find_elements(...)`, which is the *backend* protocol's
+  spelling; `Session` has only `elements()`. So every run died with an
+  `AttributeError` at the point where it reads back what the replay did --
+  after recording, generating and validating cleanly, which is why it looked
+  like it was working. Confirmed broken and then fixed live on macOS Tahoe
+  26.7 and Sequoia 15.8.1, both of which now report `replay: PASS -- text,
+  click, toggle and radio all landed`. `win32-live-capture-check.py` carried
+  the same call in its diagnostic path and is fixed with it.
+
 ## [0.26.0] — 2026-12-18
 
 ### Changed
