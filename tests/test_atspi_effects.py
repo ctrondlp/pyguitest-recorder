@@ -577,7 +577,9 @@ def test_start_clears_the_flag_itself(monkeypatch):
     _stub_glib(monkeypatch)
 
     class _Thread:
-        def __init__(self, target=None, daemon=None):
+        def __init__(self, target=None, args=(), daemon=None):
+            # `args` because `start()` hands the worker the listener list its
+            # own generation registered -- see `_run`.
             pass
 
         def start(self):
@@ -876,3 +878,57 @@ def test_the_worker_waits_for_the_reader_rather_than_abandoning_cleanup():
     assert done.wait(timeout=5), "the worker never finished after the release"
     assert released == ["focus:"], "the listeners were never released"
     assert log._listeners == []
+
+
+def test_a_restart_cannot_strand_the_previous_generation_s_listeners():
+    """A `start()` landing mid-shutdown must not cancel the pending cleanup.
+
+    `stop()` sets `_stopping`, and the worker checks it on the way out to
+    decide whether to release. But the flag is mutable and `start()` clears
+    it, so a restart arriving while the worker was still on its way to that
+    check made it read "not stopping" and skip the cleanup entirely -- its
+    listeners left registered with nobody to retire them, and live again
+    under the new generation's cleared flag. Raised as an architecture
+    finding on PR #84.
+
+    Identity is what fixes it: each `start()` hands the worker the list it
+    registered, and a later one puts its own list on the instance, so
+    "superseded" is a fact no flag can erase.
+    """
+    log = AtspiEffectLog()
+    released = []
+
+    class _Listener:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def deregister(self, event_type):
+            released.append((self.tag, event_type))
+
+    class _Context:
+        def iteration(self, _may_block):  # pragma: no cover - stopping already
+            raise AssertionError("a finished worker should not pump")
+
+    log._context = _Context()
+
+    # Generation one, as `start()` would have handed it over.
+    first = [(_Listener("first"), "focus:")]
+    log._listeners = first
+    log._stopping.set()
+
+    # The restart lands before the worker reaches its exit check: the flag is
+    # cleared and a second generation's listeners take the instance slot.
+    log._stopping.clear()
+    second = [(_Listener("second"), "focus:")]
+    log._listeners = second
+
+    # Now the first worker finally gets there.
+    log._run(first)
+
+    assert released == [("first", "focus:")], (
+        "the superseded generation was not released, or the wrong one was"
+    )
+    assert log._listeners is second, "the live generation was replaced"
+    assert second[0][0].tag == "second" and log._listeners == second, (
+        "the new generation's listeners must be left registered"
+    )

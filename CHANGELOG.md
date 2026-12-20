@@ -107,6 +107,16 @@ pyguitest surface or needs a newer one.
   promise to take "the same code path `start()` takes rather than a lighter
   imitation of it". It now resolves the backend once, up front.
 
+- **A restart cannot strand the previous generation's listener cleanup.**
+  The worker decided whether to release by re-reading `_stopping`, which
+  `start()` clears -- so a restart landing while it was still on its way to
+  that check made it read "not stopping" and skip the cleanup altogether,
+  leaving its listeners registered with nobody to retire them and live again
+  under the new generation's cleared flag. Each `start()` now hands the worker
+  the list it registered and puts its own on the instance, so "superseded" is
+  an identity the flag cannot erase, and each owner releases exactly what it
+  created. Raised as an architecture finding on PR #84.
+
 - **Deferred listener cleanup keeps its owner.** The worker can leave `_pump`
   through the loop's own stop check without ever contending for `_dispatch`,
   so reaching its exit proved nothing about a reader having released the lock;

@@ -256,6 +256,13 @@ class AtspiEffectLog:
         except (ImportError, ValueError):
             return False
         self._context = GLib.MainContext.default()
+        # A list of this start's own, handed to the worker below rather than
+        # read back off the instance. That is what ties a deferred cleanup to
+        # the generation that created it: a later `start()` replaces
+        # `self._listeners` with a list of its own, so the worker still
+        # releases exactly what it registered and can neither strand those
+        # listeners nor deregister a newer generation's. See `_run`.
+        listeners: list[Any] = []
         try:
             Atspi.init()
             for event_type in _EVENTS:
@@ -263,17 +270,22 @@ class AtspiEffectLog:
                 listener.register(event_type)
                 # Kept as (listener, event_type) pairs so `stop` can
                 # deregister exactly what was registered.
-                self._listeners.append((listener, event_type))
+                listeners.append((listener, event_type))
         except Exception:  # noqa: BLE001 - a dead a11y bus degrades, not raises
-            self._listeners.clear()
+            for listener, event_type in listeners:
+                with contextlib.suppress(Exception):
+                    listener.deregister(event_type)
             return False
+        self._listeners = listeners
         # Cleared here, because `stop()` sets it and nothing else unsets it:
         # a second `start()` on the same instance would otherwise register
         # every listener, return True, and then have `_run` see the flag
         # still set and return without ever pumping -- a log that looks
         # started, holds its listeners, and dispatches nothing.
         self._stopping.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(
+            target=self._run, args=(listeners,), daemon=True
+        )
         self._thread.start()
         return True
 
@@ -335,9 +347,15 @@ class AtspiEffectLog:
         self._stopping.set()
         if self._thread is not None:
             self._thread.join(timeout=3)
-        self._release_listeners()
+        # The generation current at the moment of the stop, which is the one
+        # this call is about; the worker owns its own if they ever differ.
+        self._release_listeners(self._listeners)
 
-    def _release_listeners(self, timeout: float | None = _STOP_LOCK_TIMEOUT) -> bool:
+    def _release_listeners(
+        self,
+        listeners: list[Any] | None = None,
+        timeout: float | None = _STOP_LOCK_TIMEOUT,
+    ) -> bool:
         """Deregister every listener, under the dispatch lock. False if it waited out.
 
         Called from two places and idempotent between them, because either can
@@ -358,13 +376,19 @@ class AtspiEffectLog:
         lock through both bounded attempts would leave its listeners
         registered with no owner left to retire them.
         """
+        mine = self._listeners if listeners is None else listeners
+        if not mine:
+            # Already released, by whichever of the two owners got there
+            # first. Emptying the list is what makes the second call a no-op,
+            # and checking it before the lock keeps that cheap.
+            return True
         if not self._dispatch.acquire(timeout=-1 if timeout is None else timeout):
             return False
         try:
-            for listener, event_type in self._listeners:
+            for listener, event_type in mine:
                 with contextlib.suppress(Exception):
                     listener.deregister(event_type)
-            self._listeners.clear()
+            mine.clear()
         finally:
             self._dispatch.release()
         return True
@@ -437,7 +461,7 @@ class AtspiEffectLog:
         return earliest
 
     # -- listener thread ----------------------------------------------------
-    def _run(self) -> None:
+    def _run(self, listeners: list[Any] | None = None) -> None:
         """Pump the default context in slices until `stop`.
 
         One non-blocking iteration per slice, under `_dispatch`, then back to
@@ -480,7 +504,17 @@ class AtspiEffectLog:
             # Only on a stop: the failure-limit exit leaves a log that was
             # never stopped, whose listeners are still its caller's to
             # release. Idempotent with `stop()`'s call either way.
-            if self._stopping.is_set():
+            # Superseded counts as finished, not only stopped. The flag is
+            # mutable and `start()` clears it, so a restart landing while this
+            # thread was on its way here used to make it read "not stopping"
+            # and skip the cleanup altogether -- leaving its listeners
+            # registered with nobody left to retire them, and live again under
+            # the new generation's cleared flag. Identity cannot be cleared:
+            # a later `start()` puts its own list on the instance, so
+            # `self._listeners is not mine` is a fact about which generation
+            # is current. Raised as an architecture finding on PR #84.
+            mine = self._listeners if listeners is None else listeners
+            if self._stopping.is_set() or self._listeners is not mine:
                 # Unbounded on purpose, unlike `stop()`'s own attempt. The
                 # worker can leave `_pump` through the loop's own stop check
                 # without ever having contended for `_dispatch`, so arriving
@@ -496,7 +530,7 @@ class AtspiEffectLog:
                 # is the one place that can afford to wait for the reader to
                 # finish, which is what makes it an owner rather than a second
                 # guess.
-                self._release_listeners(timeout=None)
+                self._release_listeners(mine, timeout=None)
 
     def _pump(self) -> None:
         """The slice loop itself; see `_run` for what it is and is not allowed."""
