@@ -7,8 +7,11 @@ and is pinned here by populating the log directly.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
+from pyguitest_recorder.windows import atspi_effects
 from pyguitest_recorder.windows.atspi_effects import AtspiEffect, AtspiEffectLog
 
 
@@ -239,43 +242,98 @@ def test_start_degrades_to_false_when_atspi_cannot_initialise(monkeypatch):
     assert log._thread is None
 
 
-def test_stop_before_the_worker_starts_keeps_the_worker_out_of_the_loop():
-    """The shared-context ordering CodeRabbit found, pinned.
+def test_stop_before_the_worker_starts_keeps_the_worker_from_pumping():
+    """A stop that lands before the worker is scheduled still ends it.
 
-    The loop now runs on the *default* main context, so the idle source
-    `stop` attaches can be consumed by any other dispatcher of that context
-    -- another effect log, a host loop, pyguitest's own dogtail calls --
-    before this worker reaches `run()`. The callback removes the source, and
-    `run()` then re-arms the loop with no shutdown source left: the timed
-    join expires and the worker outlives the stop that was meant to end it.
-    With the old private context only this worker could dispatch the source,
-    so the ordering could not arise.
+    `stop()` sets `_stopping` and joins; the worker checks that flag before
+    its first slice as well as between them, because the thread may not have
+    run at all by the time `stop()` returned. A worker that missed the flag
+    would pump the default context for the life of the process, holding its
+    listeners -- reachable in practice, since `Recorder.start()` stops this
+    immediately when the capture backend fails to start.
 
-    `_stopping` is what closes it. This drives the ordering directly rather
-    than through GLib: `stop()` first, then the worker's own body, which must
-    decline to enter the loop. A loop that was entered would block here
-    forever on a real context, so the assertion is that `_run` returns at
-    all, plus the loop never being told to run.
+    Drives the ordering directly rather than through GLib: `stop()` first,
+    then the worker's own body, which must return without iterating.
     """
     log = AtspiEffectLog()
 
-    class _Loop:
+    class _Context:
         def __init__(self):
-            self.ran = False
+            self.iterations = 0
 
-        def run(self):  # pragma: no cover - a pass means this never runs
-            self.ran = True
+        def iteration(self, _may_block):  # pragma: no cover - must not run
+            self.iterations += 1
 
-        def quit(self):
-            pass
-
-    loop = _Loop()
-    log._loop = loop
-    log._context = None  # stop() skips the source when there is no context
+    context = _Context()
+    log._context = context
     log.stop()
     log._run()
-    assert not loop.ran, "the worker entered the loop after stop() had run"
+    assert context.iterations == 0, "the worker pumped after stop() had run"
     assert log._stopping.is_set()
+
+
+def test_the_worker_declines_to_pump_a_context_it_was_never_given():
+    """No context means nothing to pump, and the worker says so by returning.
+
+    `start()` always sets one, so this is only reachable by driving the
+    worker directly -- which the tests here do. It is pinned because the
+    alternative is silent and expensive: every slice raising AttributeError
+    into the pump's own except clause, retried a hundred times a second for
+    as long as the process lives.
+    """
+    log = AtspiEffectLog()
+    assert log._context is None
+    log._run()  # returns, rather than spinning on a context that is not there
+
+
+def test_a_context_that_can_never_be_iterated_stops_being_retried():
+    """A permanently broken context costs a bounded number of slices, not a run.
+
+    The pump swallows a failed iteration on purpose -- a reaped accessible
+    caught mid-dispatch is ordinary, and a pump that died on one would leave
+    the rest of the recording unnamed with nothing to explain it. The bound
+    is what keeps that from becoming a hundred wake-ups a second for the life
+    of the recording.
+    """
+    log = AtspiEffectLog()
+
+    class _Context:
+        def __init__(self):
+            self.iterations = 0
+
+        def iteration(self, _may_block):
+            self.iterations += 1
+            raise RuntimeError("this context cannot be iterated")
+
+    context = _Context()
+    log._context = context
+    log._run()
+    assert context.iterations == atspi_effects._PUMP_FAILURE_LIMIT + 1, (
+        "the pump retried a context that can never work more than its own bound"
+    )
+
+
+def test_one_failed_slice_does_not_end_the_pump():
+    """The transient case: a slice that raises is retried, not fatal.
+
+    The counter resets on any slice that succeeds, so it counts a broken
+    context rather than a busy one -- an effect arriving after a bad dispatch
+    still reaches the log.
+    """
+    log = AtspiEffectLog()
+    calls = []
+
+    class _Context:
+        def iteration(self, _may_block):
+            calls.append(len(calls))
+            if len(calls) == 1:
+                raise RuntimeError("one bad dispatch")
+            if len(calls) >= 3:
+                log._stopping.set()
+
+    log._context = _Context()
+    log._run()
+    assert len(calls) >= 3, "the pump gave up after a single failed slice"
 
 
 def test_the_listener_records_the_source_instead_of_walking_it():
@@ -486,30 +544,25 @@ def test_a_restarted_log_does_not_inherit_the_previous_stop(monkeypatch):
     _stub_glib(monkeypatch)
     log = AtspiEffectLog()
 
-    class _Loop:
+    class _Context:
         def __init__(self):
-            self.ran = False
+            self.iterations = 0
 
-        def run(self):
-            self.ran = True
+        def iteration(self, _may_block):
+            self.iterations += 1
+            # One slice is all this needs to prove the worker got going.
+            log._stopping.set()
 
-        def quit(self):
-            pass
-
-        def is_running(self):
-            return self.ran
-
-    log._loop = _Loop()
-    log._context = None
+    log._context = _Context()
     log.stop()
     assert log._stopping.is_set()
 
-    # What `start()` does to the flag before handing the worker its loop.
+    # What `start()` does to the flag before the worker begins pumping.
     log._stopping.clear()
-    restarted = _Loop()
-    log._loop = restarted
+    restarted = _Context()
+    log._context = restarted
     log._run()
-    assert restarted.ran, "a restarted worker declined to enter its loop"
+    assert restarted.iterations == 1, "a restarted worker never pumped"
 
 
 def test_start_clears_the_flag_itself(monkeypatch):
@@ -526,7 +579,9 @@ def test_start_clears_the_flag_itself(monkeypatch):
     _stub_glib(monkeypatch)
 
     class _Thread:
-        def __init__(self, target=None, daemon=None):
+        def __init__(self, target=None, args=(), daemon=None):
+            # `args` because `start()` hands the worker the listener list its
+            # own generation registered -- see `_run`.
             pass
 
         def start(self):
@@ -543,51 +598,395 @@ def test_start_clears_the_flag_itself(monkeypatch):
     assert not log._stopping.is_set(), "start() left the previous stop standing"
 
 
-def test_a_stop_landing_between_the_check_and_the_loop_still_quits(monkeypatch):
-    """The residual ordering: stop() after the guard, before `run()`.
+def test_a_stop_landing_mid_run_ends_the_pump_at_the_next_slice():
+    """A stop that arrives while the worker is pumping ends it promptly.
 
-    `_run`'s flag check cannot cover it on its own -- stop() can set the flag
-    while another dispatcher of the shared default context consumes stop()'s
-    idle source, which removes it, and `run()` then re-arms a loop with
-    nothing to end it. The worker therefore arms its own check inside the
-    loop; this drives that callback directly, in the state the race leaves.
+    This is what replaced an ordering the `MainLoop` version needed a guard
+    source for: a stop landing between the worker's flag check and `run()`
+    was lost, because the source meant to quit the loop could be consumed by
+    any other dispatcher of the shared default context first, after which the
+    loop re-armed with nothing left to end it. A pump that returns to the
+    flag every `_PUMP_INTERVAL` has nowhere for that ordering to hide -- the
+    worker is never inside a loop that has to be quit from outside.
     """
-    glib = _stub_glib(monkeypatch)
     log = AtspiEffectLog()
 
-    class _Loop:
-        def __init__(self, running=False):
-            self.quits = 0
-            self.running = running
+    class _Context:
+        def __init__(self):
+            self.iterations = 0
 
-        def quit(self):
-            self.quits += 1
+        def iteration(self, _may_block):
+            self.iterations += 1
+            if self.iterations == 2:
+                # A stop from another thread, landing mid-pump.
+                log.stop()
 
-        def is_running(self):
-            return self.running
-
-    loop = _Loop()
-    log._loop = loop
-    log._stopping.set()
-    assert log._quit_if_stopping() == glib.SOURCE_REMOVE
-    assert loop.quits == 1, "the in-loop check did not end a stopped loop"
-
-    # And it must not quit a loop nobody asked to stop.
-    other = AtspiEffectLog()
-    other._loop = _Loop()
-    other._quit_if_stopping()
-    assert other._loop.quits == 0
-
-    # The guard belongs to the context, not to the worker that attached it,
-    # so any other dispatcher can run it before `run()` is entered. Retiring
-    # then would empty the very window it covers, so while the loop is not
-    # running it reports "keep me" -- and retires once the loop is running,
-    # because stop() can quit a running loop directly.
-    waiting = AtspiEffectLog()
-    waiting._loop = _Loop(running=False)
-    assert waiting._quit_if_stopping() == glib.SOURCE_CONTINUE, (
-        "the guard retired while the loop was not yet running"
+    context = _Context()
+    log._context = context
+    log._run()
+    assert context.iterations == 2, (
+        "the pump kept going past the slice its stop landed in"
     )
-    entered = AtspiEffectLog()
-    entered._loop = _Loop(running=True)
-    assert entered._quit_if_stopping() == glib.SOURCE_REMOVE
+
+
+def test_the_pump_holds_the_dispatch_lock_for_each_slice():
+    """The other half of the fix: a slice runs under `dispatch_lock`.
+
+    Releasing the context between slices is what unblocks a synchronous
+    libatspi call on the consuming thread; holding this lock while a slice
+    dispatches is what stops the two running at once. Interleaving alone was
+    not enough -- GNOME aborted with a D-Bus refcount assertion -- so the
+    lock being held *during* the iteration is the property, not merely its
+    existence.
+    """
+    import threading
+
+    log = AtspiEffectLog()
+    seen = []
+
+    def grab() -> None:
+        # From *another* thread, because the lock is reentrant: asking from
+        # the pump's own thread succeeds whether or not the slice holds it,
+        # so it would pass with the `with` taken out -- which is the defect.
+        seen.append(log.dispatch_lock.acquire(blocking=False))
+        if seen[-1]:
+            log.dispatch_lock.release()
+
+    class _Context:
+        def iteration(self, _may_block):
+            other = threading.Thread(target=grab)
+            other.start()
+            other.join(timeout=5)
+            log.stop()
+
+    log._context = _Context()
+    log._run()
+    assert seen == [False], "another thread could dispatch during a pump slice"
+
+
+def test_a_stopped_log_declines_effects_it_is_still_registered_for():
+    """`stop()` promises to stop appending, and `_on_event` is what keeps it.
+
+    Two ways a listener outlives the pump: `stop()` returns with listeners
+    registered when it cannot get the dispatch lock, and -- needing no such
+    expiry -- a *reader's* synchronous libatspi call pumps the default context
+    incidentally, which is the fact this class is built around. So an effect
+    can still be delivered to a stopped log, and dropping it has to happen
+    here rather than by assuming nobody dispatches. Reported by CodeRabbit
+    against the version whose docstring called the retained listeners inert.
+    """
+    log = AtspiEffectLog()
+
+    class _Widget:
+        def get_name(self):
+            return "Late"
+
+        def get_role_name(self):
+            return "push button"
+
+        def get_process_id(self):
+            return 42
+
+    class _Event:
+        type = "object:state-changed:focused"
+        source = _Widget()
+
+    log._on_event(_Event())
+    assert len(log._effects) == 1, "a running log should record the effect"
+
+    log.stop()
+    log._on_event(_Event())
+    assert len(log._effects) == 1, "a stopped log appended after stop() returned"
+
+    # And a restart starts recording again -- `start()` clears the flag.
+    log._stopping.clear()
+    log._on_event(_Event())
+    assert len(log._effects) == 2, "a restarted log should record again"
+
+
+def test_a_slice_that_waited_for_the_lock_does_not_dispatch_after_stop():
+    """The pump re-checks `_stopping` after acquiring, not only before it.
+
+    The wait for `_dispatch` is unbounded, so a slice blocked behind a reader
+    could come out of that wait and dispatch once more -- after `stop()` had
+    already returned.
+
+    **The flag has to be set while the worker is already waiting**, which is
+    the whole point and is what a first version of this test got wrong: it
+    set `_stopping` before `_run()` started, so the loop's *pre*-lock check
+    returned immediately and the post-lock one was never reached -- the test
+    passed with the fix removed. Caught by CodeRabbit. The lock is therefore
+    gated here so the test can block the worker inside `acquire`, flip the
+    flag, and only then let it through; the handshake is explicit, with no
+    sleep deciding the ordering.
+    """
+    import threading
+
+    log = AtspiEffectLog()
+    dispatched = []
+    attempting = threading.Event()
+    allowed = threading.Event()
+    real = threading.RLock()
+
+    class _GatedLock:
+        """An RLock that announces the attempt and waits to be let through."""
+
+        def acquire(self, *args, **kwargs):
+            attempting.set()
+            allowed.wait(timeout=5)
+            return real.acquire(*args, **kwargs)
+
+        def release(self):
+            return real.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_exc):
+            self.release()
+
+    class _Context:
+        def iteration(self, _may_block):
+            dispatched.append(1)
+
+    log._context = _Context()
+    log._dispatch = _GatedLock()
+
+    worker = threading.Thread(target=log._run, daemon=True)
+    worker.start()
+    assert attempting.wait(timeout=5), "the worker never reached the lock"
+
+    # Now it is waiting inside acquire(), exactly where a reader would hold
+    # the lock. Stop lands here, then the worker is let through.
+    log._stopping.set()
+    allowed.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive(), "the worker did not finish after stop"
+
+    assert dispatched == [], (
+        "a slice that was waiting for the lock dispatched after stop() had "
+        "returned -- the flag is only checked before the acquire"
+    )
+
+
+def test_the_worker_releases_listeners_stop_had_to_leave_behind():
+    """The deferred cleanup has an owner: the worker's own exit path.
+
+    `stop()` leaves the listeners registered when its wait for the dispatch
+    lock expires, because deregistering unserialised is the crash this module
+    exists to prevent. Something still has to release them -- and it cannot be
+    "a later `stop()`", which was the earlier claim: `Recorder._close_context`
+    drops its reference to the log the moment `stop()` returns, so no later
+    `stop()` is ever made and repeated recordings in one process would
+    accumulate registrations. Reported by CodeRabbit.
+
+    Driven through the worker body directly, in the state that path leaves:
+    stopping set, listeners still held.
+    """
+    log = AtspiEffectLog()
+    released = []
+
+    class _Listener:
+        def deregister(self, event_type):
+            released.append(event_type)
+
+    class _Context:
+        def iteration(self, _may_block):  # pragma: no cover - stopping already
+            raise AssertionError("a stopped worker should not pump")
+
+    log._context = _Context()
+    log._listeners = [(_Listener(), "focus:")]
+    log._stopping.set()
+
+    log._run()
+
+    assert released == ["focus:"], "the worker left stop()'s listeners registered"
+    assert log._listeners == [], "the released listeners were not forgotten"
+
+
+def test_the_failure_exit_leaves_listeners_to_their_caller():
+    """Only a *stop* makes the worker release them.
+
+    The failure-limit exit leaves a log that was never stopped: its listeners
+    are still its caller's to release, and deregistering them here would
+    silently un-register a log that still reports itself started.
+    """
+    log = AtspiEffectLog()
+    released = []
+
+    class _Listener:
+        def deregister(self, event_type):  # pragma: no cover - must not run
+            released.append(event_type)
+
+    class _Context:
+        def iteration(self, _may_block):
+            raise RuntimeError("this context cannot be iterated")
+
+    log._context = _Context()
+    log._listeners = [(_Listener(), "focus:")]
+
+    log._run()
+
+    assert released == [], "a failure exit deregistered a log nobody stopped"
+    assert len(log._listeners) == 1
+
+
+def test_the_worker_waits_for_the_reader_rather_than_abandoning_cleanup():
+    """The deferred cleanup keeps the job until it actually gets the lock.
+
+    The worker can leave `_pump` through the loop's own stop check without
+    ever having contended for `_dispatch`, so arriving at the exit path proves
+    nothing about whether a reader still holds it. With both attempts bounded,
+    a reader holding the lock through `stop()`'s wait *and* the worker's left
+    the listeners registered with no owner left -- `Recorder` drops the log as
+    soon as `stop()` returns. Reported by CodeRabbit on PR #84.
+
+    Here the reader holds the lock while the worker exits, and releases it
+    only afterwards; the worker must still be the one that deregisters.
+    """
+    import threading
+
+    log = AtspiEffectLog()
+    released = []
+
+    class _Listener:
+        def deregister(self, event_type):
+            released.append(event_type)
+
+    class _Context:
+        def iteration(self, _may_block):  # pragma: no cover - stopping already
+            raise AssertionError("a stopped worker should not pump")
+
+    log._context = _Context()
+    log._listeners = [(_Listener(), "focus:")]
+    log._stopping.set()
+
+    # A reader holds the lock, as a resolve in flight would.
+    log._dispatch.acquire()
+    done = threading.Event()
+
+    def worker():
+        log._run()
+        done.set()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    # The worker is now waiting for the lock rather than giving up on it.
+    assert not done.wait(timeout=0.5), "the worker abandoned the cleanup"
+    assert released == [], "it deregistered while the reader held the lock"
+
+    log._dispatch.release()
+    assert done.wait(timeout=5), "the worker never finished after the release"
+    assert released == ["focus:"], "the listeners were never released"
+    assert log._listeners == []
+
+
+def test_a_restart_cannot_strand_the_previous_generation_s_listeners():
+    """A `start()` landing mid-shutdown must not cancel the pending cleanup.
+
+    `stop()` sets `_stopping`, and the worker checks it on the way out to
+    decide whether to release. But the flag is mutable and `start()` clears
+    it, so a restart arriving while the worker was still on its way to that
+    check made it read "not stopping" and skip the cleanup entirely -- its
+    listeners left registered with nobody to retire them, and live again
+    under the new generation's cleared flag. Raised as an architecture
+    finding on PR #84.
+
+    Identity is what fixes it: each `start()` hands the worker the list it
+    registered, and a later one puts its own list on the instance, so
+    "superseded" is a fact no flag can erase.
+    """
+    log = AtspiEffectLog()
+    released = []
+
+    class _Listener:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def deregister(self, event_type):
+            released.append((self.tag, event_type))
+
+    class _Context:
+        def iteration(self, _may_block):  # pragma: no cover - stopping already
+            raise AssertionError("a finished worker should not pump")
+
+    log._context = _Context()
+
+    # Generation one, as `start()` would have handed it over.
+    first = [(_Listener("first"), "focus:")]
+    log._listeners = first
+    log._stopping.set()
+
+    # The restart lands before the worker reaches its exit check: the flag is
+    # cleared and a second generation's listeners take the instance slot.
+    log._stopping.clear()
+    second = [(_Listener("second"), "focus:")]
+    log._listeners = second
+
+    # Now the first worker finally gets there.
+    log._run(first)
+
+    assert released == [("first", "focus:")], (
+        "the superseded generation was not released, or the wrong one was"
+    )
+    assert log._listeners is second, "the live generation was replaced"
+    assert second[0][0].tag == "second" and log._listeners == second, (
+        "the new generation's listeners must be left registered"
+    )
+
+
+def test_a_stop_after_the_failure_limit_exit_still_finds_an_owner(monkeypatch):
+    """The one path where neither `stop()` nor the worker can release.
+
+    `_pump` returning at the failure limit leaves `_stopping` clear, so the
+    worker's own exit path skips the release by design -- that log was never
+    stopped. If a `stop()` then arrives while a reader holds `_dispatch`
+    through its bounded wait, the worker is already dead and nothing retries:
+    the listeners stay registered after `Recorder._close_context` drops the
+    log. `stop()` now hands the job to a thread when no worker is left to owe
+    it. Reported on PR #84.
+
+    The reader is a *separate* thread on purpose: `_dispatch` is reentrant, so
+    a test holding it on the calling thread would simply be let through and
+    would prove nothing.
+    """
+    import threading
+
+    monkeypatch.setattr(atspi_effects, "_STOP_LOCK_TIMEOUT", 0.05)
+    log = AtspiEffectLog()
+    released = []
+
+    class _Listener:
+        def deregister(self, event_type):
+            released.append(event_type)
+
+    log._listeners = [(_Listener(), "focus:")]
+    # A worker that has already exited, as the failure limit leaves it.
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    log._thread = dead
+
+    holding, let_go = threading.Event(), threading.Event()
+
+    def reader():
+        with log._dispatch:
+            holding.set()
+            let_go.wait(timeout=10)
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    assert holding.wait(timeout=5), "the reader never took the lock"
+
+    log.stop()
+    assert released == [], "it deregistered while the reader held the lock"
+
+    # The handed-off owner takes it from there.
+    let_go.set()
+    for _ in range(200):
+        if released:
+            break
+        time.sleep(0.02)
+    assert released == ["focus:"], "nothing retried once the reader released"
+    assert log._listeners == []

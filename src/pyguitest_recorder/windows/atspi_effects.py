@@ -14,22 +14,42 @@ the widget. A plain push button is the one common control this cannot name --
 Qt publishes no observable event for its click -- which stays a coordinate.
 
 It is a gi.Atspi client of its own, independent of the resolver's pyguitest
-session, and runs its event loop in a daemon thread so it neither needs nor
-disturbs the main thread's synchronous AT-SPI queries. That loop runs on the
+session, and pumps its events in a daemon thread. That pump drives the
 **default** `GMainContext`, because that is where libatspi dispatches (a
-private one received nothing -- see `start`), which means the worker thread
-takes ownership of the default context while a recording is running.
+private one received nothing -- see `start`).
 
-For the recorder's own process that is uncontended: nothing else there runs
-a GLib loop. **Embedding this inside an application that has its own GLib or
-GTK main loop is not a supported configuration**, and the ownership is why:
-whichever thread acquires the default context first keeps it, so a host that
-starts a recording before entering its own loop would find that loop unable
-to acquire the context, and GLib callbacks -- GTK's included, which must run
-on the thread their objects were created on -- dispatching on this worker
-instead. A host whose loop is already running keeps ownership and dispatches
-these listeners itself, which works, but the recorder does not coordinate
-with a host loop and should not be asked to.
+**It pumps that context in slices and holds it for none of them, which is the
+whole reason this is safe.** The default context is not this log's to own:
+libatspi dispatches *synchronous* calls on it too, and in the recorder's
+process those are made constantly, from the consuming thread, by the
+resolver's pyguitest session. An earlier version ran a `GLib.MainLoop` over
+the context, which acquires it for the worker thread and keeps it for the
+life of the recording -- and the cost of that was measured across the fleet
+on 2026-12-19, on a two-click recording of a GTK window:
+
+| session | with the loop | with this pump |
+|---|---|---|
+| Pop!_OS COSMIC | first AT-SPI call blocked **15.1s** | 0.02s |
+| Debian GNOME | `free(): invalid next size` -> **SIGABRT** | no crash |
+| Debian GNOME | 2.5-12.8s behind, SIGINT ignored 1 run in 3 | 0.0s behind |
+| KaOS niri | 2.1-12.7s behind, 1 of 2 clicks kept | both kept |
+
+So the premise the loop rested on -- "nothing else in this process runs a
+GLib loop, so the acquisition is uncontended" -- was wrong in the way that
+matters: the contention is not between *loops*, it is for the context, and a
+synchronous libatspi call needs it exactly as much as a loop does. Two
+threads reaching for it at once cost seconds on a good day and corrupted
+D-Bus message refcounts on a bad one.
+
+`dispatch_lock` is the other half, and the pump is only safe with it: the
+resolver takes the same lock around its own AT-SPI work, so no two threads
+ever dispatch libatspi at the same time. The lock is reentrant because the
+resolver's locked entry points call one another.
+
+Embedding this inside an application that has its own GLib or GTK main loop
+is still not something the recorder coordinates with -- a host loop will
+dispatch these listeners itself, which works -- but it no longer *takes* the
+context away from one.
 
 Started and stopped by the recorder around a recording; absent (and
 harmless) everywhere else.
@@ -68,14 +88,38 @@ _EVENTS = (
 # through to the application and tied to no window at all.
 _WINDOW_ROLES = frozenset({"frame", "window", "dialog", "alert", "file chooser"})
 
-_GUARD_INTERVAL_MS = 25
-"""How often the startup guard re-checks, in milliseconds.
+_PUMP_INTERVAL = 0.01
+"""Seconds between pumps of the default context, in the worker thread.
 
-The guard covers the window between `_run` attaching it and `MainLoop.run()`
-being entered -- microseconds in practice -- so the interval only decides how
-soon a stop that lands inside that window is noticed. Small enough that the
-timed join in `stop` never waits on it, large enough that it cannot busy-spin
-the way an idle source returning SOURCE_CONTINUE would."""
+What it buys is latency on an effect: nothing dispatches libatspi's events
+until something iterates that context, so this is how long an effect can wait
+before it is logged. 10ms against an `_EFFECT_WINDOW` of 0.6s leaves the
+attribution window two orders of magnitude of headroom, and the figure is
+what a correctly dispatched effect was measured arriving in anyway (10-11ms,
+KDE, 2026-12-17).
+
+The floor on it is cost: the worker wakes this often for one non-blocking
+iteration, and only while a native-Wayland recording is running. The ceiling
+is `stop`, which waits on `_stopping` rather than on this, so shutdown does
+not pay it."""
+
+_STOP_LOCK_TIMEOUT = 3.0
+"""Seconds `stop` waits for the dispatch lock before releasing listeners anyway.
+
+Matched to the thread join beside it, and chosen for the same reason: both
+bound a wait on something that has already been told to end. The holder is
+either a pump slice (one non-blocking iteration) or a resolve on the
+consuming thread, and neither should take anywhere near this long -- see
+`stop` for why the expiry still goes ahead."""
+
+_PUMP_FAILURE_LIMIT = 100
+"""Consecutive failed pump slices before the worker gives up.
+
+At `_PUMP_INTERVAL` that is about a second of them: long enough that no
+transient -- a reaped accessible caught mid-dispatch -- reaches it, short
+enough that a context which cannot be iterated at all stops being retried a
+hundred times a second for the rest of the recording. Reset by any slice that
+succeeds, so it counts a broken context and not a busy one."""
 
 
 @dataclass(frozen=True)
@@ -150,21 +194,30 @@ class AtspiEffectLog:
         self._effects: deque[AtspiEffect] = deque(maxlen=maxlen)
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._loop: Any = None
         self._context: Any = None
         self._listeners: list[Any] = []
-        self._stopping = threading.Event()
-        """Set by `stop`, checked by the worker before it enters the loop.
+        self._dispatch = threading.RLock()
+        """Serialises libatspi dispatch between this log and its reader.
 
-        The idle source `stop` attaches cannot carry this alone now that the
-        loop runs on the *shared* default context: any other dispatcher of
-        that context -- a second effect log, a host application's own loop,
-        pyguitest's dogtail calls -- can consume the source before this
-        worker reaches `run()`, and the callback removes it. `run()` then
-        re-arms the loop with no shutdown source left, the timed join
-        expires, and the worker outlives the `stop()` that was supposed to
-        end it. With a private context only this worker could dispatch that
-        source, so the ordering could not arise; it can now."""
+        Held by the worker around each pump slice and by the resolver around
+        its own AT-SPI work, so the two never dispatch at once -- see the
+        module docstring for what happened when they could. Reentrant because
+        the resolver's locked entry points call one another (`resolve` ->
+        `nearest` -> the ancestry walk).
+
+        Owned here rather than by the resolver because the log is the thing
+        whose absence makes the lock unnecessary: off native Wayland no log
+        is created, so there is no second dispatcher and nothing to pay."""
+        self._stopping = threading.Event()
+        """Set by `stop`; the worker checks it before and between pump slices.
+
+        It is the whole shutdown mechanism now. While a `MainLoop` ran over
+        the shared default context this flag needed an idle source beside it
+        and still raced -- any other dispatcher of that context could consume
+        the source before the worker reached `run()`, after which the loop
+        re-armed with nothing left to quit it and the worker outlived its own
+        `stop`. A pump that returns to this check every `_PUMP_INTERVAL`
+        has no such window: there is no loop to be stuck inside."""
 
     def start(self) -> bool:
         """Begin listening. Returns False if AT-SPI cannot be started.
@@ -203,6 +256,13 @@ class AtspiEffectLog:
         except (ImportError, ValueError):
             return False
         self._context = GLib.MainContext.default()
+        # A list of this start's own, handed to the worker below rather than
+        # read back off the instance. That is what ties a deferred cleanup to
+        # the generation that created it: a later `start()` replaces
+        # `self._listeners` with a list of its own, so the worker still
+        # releases exactly what it registered and can neither strand those
+        # listeners nor deregister a newer generation's. See `_run`.
+        listeners: list[Any] = []
         try:
             Atspi.init()
             for event_type in _EVENTS:
@@ -210,56 +270,153 @@ class AtspiEffectLog:
                 listener.register(event_type)
                 # Kept as (listener, event_type) pairs so `stop` can
                 # deregister exactly what was registered.
-                self._listeners.append((listener, event_type))
+                listeners.append((listener, event_type))
         except Exception:  # noqa: BLE001 - a dead a11y bus degrades, not raises
-            self._listeners.clear()
+            for listener, event_type in listeners:
+                with contextlib.suppress(Exception):
+                    listener.deregister(event_type)
             return False
-        # The loop is created HERE, before the worker starts, so `stop` always
-        # has it: created inside the worker instead, a stop() racing a slow
-        # thread start found `_loop` still None, quit nothing, timed out the
-        # join and left the loop -- and the registered listeners -- running
-        # for the life of the process. Reachable in practice: Recorder.start()
-        # stops this immediately when the capture backend fails to start.
-        self._loop = GLib.MainLoop.new(self._context, False)
+        self._listeners = listeners
         # Cleared here, because `stop()` sets it and nothing else unsets it:
         # a second `start()` on the same instance would otherwise register
         # every listener, return True, and then have `_run` see the flag
-        # still set and return without ever running the loop -- a log that
-        # looks started, holds its listeners, and dispatches nothing. The
-        # flag only exists to close the window between `start()` and the
-        # worker reaching its loop, so a fresh start is exactly where it
-        # stops meaning anything. (Restarting worked before the default-
-        # context fix introduced the flag, so this is a regression it
-        # brought with it, not a pre-existing limit.)
+        # still set and return without ever pumping -- a log that looks
+        # started, holds its listeners, and dispatches nothing.
         self._stopping.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(
+            target=self._run, args=(listeners,), daemon=True
+        )
         self._thread.start()
         return True
 
-    def stop(self) -> None:
-        """Stop the event loop, release the listeners, stop appending."""
-        self._stopping.set()
-        loop, context = self._loop, self._context
-        if loop is not None and context is not None:
-            from gi.repository import GLib  # noqa: PLC0415
+    @property
+    def dispatch_lock(self) -> threading.RLock:
+        """The lock a reader must hold around its own AT-SPI calls.
 
-            # Quit via an idle source attached to the loop's context as
-            # well as setting `_stopping`: a bare loop.quit() that lands
-            # before run() begins is lost (run re-arms the loop), while the
-            # source fires as soon as *someone* dispatches that context. The
-            # two cover different orderings and neither covers both -- the
-            # source can be consumed by another dispatcher before this
-            # worker starts, which is what `_stopping` is for, and
-            # `_stopping` alone cannot interrupt a loop already running.
-            source = GLib.Idle()
-            source.set_callback(lambda *_a: loop.quit() or GLib.SOURCE_REMOVE)
-            source.attach(context)
+        See `_dispatch`. Exposed because the resolver is the reader and holds
+        no reference to this class otherwise; it takes this around the work
+        that reaches libatspi, which is what keeps the pump off the context
+        while a synchronous call is in flight.
+        """
+        return self._dispatch
+
+    def stop(self) -> None:
+        """Stop the pump, release the listeners, stop appending.
+
+        Setting the flag is the whole of ending the pump: the worker checks it
+        between slices and is never blocked inside a loop that has to be quit
+        from outside, so there is no ordering here for a start/stop race to
+        hide in. The join is bounded for the one case it cannot rule out -- a
+        slice waiting on `_dispatch` behind a long synchronous call -- and a
+        worker that outlives it is sleeping on `_stopping`, holding nothing.
+
+        **The deregistration takes `_dispatch`**, because a join that timed
+        out leaves the worker possibly mid-slice, and tearing listeners down
+        while a slice is dispatching them is the same two-threads-in-one-
+        D-Bus-connection the lock exists to prevent -- the shape that aborted
+        GNOME.
+
+        Bounded, because the lock can also be held by the *reader* -- a
+        resolve in flight on the consuming thread -- and this runs on the way
+        out of a recording, where blocking indefinitely would hang the exit.
+
+        **If that wait expires the listeners are left for the worker to
+        release**, rather than deregistered without the lock. Tearing them
+        down unserialised is the exact concurrent native access this whole
+        change exists to prevent, so doing it anyway would trade a hang for
+        the crash.
+
+        The worker is the owner because it is the other contender for the
+        lock: whatever was holding it finishes, the worker's next slice sees
+        `_stopping` and exits, and its own exit path releases the listeners
+        (see `_run`). An earlier version of this said "a later `stop()` can
+        still release them", which was no owner at all --
+        `Recorder._close_context` drops its reference to the log the moment
+        `stop()` returns, so no later `stop()` exists to make, and repeated
+        recordings in one process would accumulate registrations. Found by
+        CodeRabbit.
+
+        What is left behind is **not** inert, which an earlier version of
+        this docstring claimed: a reader's own synchronous libatspi call
+        pumps the default context incidentally -- the fact this whole class
+        is built around -- so a retained listener can still be delivered with
+        no pump running at all. `_on_event` therefore checks `_stopping`
+        itself, which is what actually keeps the promise in this method's
+        first line.
+        """
+        self._stopping.set()
         if self._thread is not None:
             self._thread.join(timeout=3)
-        for listener, event_type in self._listeners:
-            with contextlib.suppress(Exception):
-                listener.deregister(event_type)
-        self._listeners.clear()
+        # The generation current at the moment of the stop, which is the one
+        # this call is about; the worker owns its own if they ever differ.
+        mine = self._listeners
+        if self._release_listeners(mine):
+            return
+        worker = self._thread
+        if worker is not None and worker.is_alive():
+            # The worker is still on its way to its own exit path and will
+            # release them there, waiting out the reader for as long as it
+            # takes. Nothing to arrange.
+            return
+        # No worker left to owe it: either none was ever started, or it exited
+        # at the failure limit without `_stopping` set, so its own exit path
+        # skipped the release. `Recorder._close_context` drops this log as
+        # soon as this returns, so this is the last moment anything can hold
+        # the job -- hence a thread whose only purpose is to wait the reader
+        # out and deregister. Reported on PR #84.
+        threading.Thread(
+            target=self._release_listeners,
+            args=(mine,),
+            kwargs={"timeout": None},
+            daemon=True,
+        ).start()
+
+    def _release_listeners(
+        self,
+        listeners: list[Any] | None = None,
+        timeout: float | None = -1.0,
+    ) -> bool:
+        """Deregister every listener, under the dispatch lock. False if it waited out.
+
+        Called from two places and idempotent between them, because either can
+        be the one that gets there: `stop()` after its join, and the worker's
+        own exit path. Clearing `_listeners` is what makes the second call a
+        no-op.
+
+        The lock is required rather than best-effort -- deregistering while a
+        slice dispatches is the concurrent native access this module exists to
+        prevent -- so a wait that expires leaves the listeners alone and says
+        so in its return value.
+
+        **The two callers want different waits, which is what `timeout` is
+        for.** `stop()` is a public call on somebody's shutdown path and must
+        stay bounded. The worker is a daemon thread nothing is waiting on by
+        then, so it passes `None` and waits as long as the reader needs: one
+        of the two has to be willing to, or a recording whose reader held the
+        lock through both bounded attempts would leave its listeners
+        registered with no owner left to retire them.
+        """
+        mine = self._listeners if listeners is None else listeners
+        if not mine:
+            # Already released, by whichever of the two owners got there
+            # first. Emptying the list is what makes the second call a no-op,
+            # and checking it before the lock keeps that cheap.
+            return True
+        # `-1.0` means "the bounded default", read from the module constant at
+        # call time rather than bound into the signature, so the bound is the
+        # one the constant currently states. `None` means "wait as long as it
+        # takes", which only the owner that nothing is waiting on passes.
+        wait = _STOP_LOCK_TIMEOUT if timeout == -1.0 else timeout
+        if not self._dispatch.acquire(timeout=-1 if wait is None else wait):
+            return False
+        try:
+            for listener, event_type in mine:
+                with contextlib.suppress(Exception):
+                    listener.deregister(event_type)
+            mine.clear()
+        finally:
+            self._dispatch.release()
+        return True
 
     def nearest(
         self,
@@ -329,72 +486,132 @@ class AtspiEffectLog:
         return earliest
 
     # -- listener thread ----------------------------------------------------
-    def _run(self) -> None:
-        # Never enter the loop if stop() already ran: see `_stopping`. Checked
-        # here rather than only in stop() because the thread may not have been
-        # scheduled yet when stop() returned.
-        if self._stopping.is_set():
-            return
-        # And again *inside* the loop, because the check above is not the end
-        # of it: between it and `run()` below, stop() can set the flag while
-        # another dispatcher of the shared default context consumes stop()'s
-        # own idle source, which removes it -- `run()` then re-arms a loop
-        # with nothing left to end it and the timed join expires. This source
-        # fires on the loop's first dispatch, whoever drives it, so the
-        # ordering has nowhere left to hide.
-        from gi.repository import GLib  # noqa: PLC0415
+    def _run(self, listeners: list[Any] | None = None) -> None:
+        """Pump the default context in slices until `stop`.
 
-        # A timeout rather than an idle source, because the callback now
-        # declines to retire until the loop is running (see
-        # `_quit_if_stopping`): an idle returning SOURCE_CONTINUE would spin
-        # as fast as whatever dispatches the context, where a timeout costs
-        # one wake-up per interval and closes the same window.
-        armed = GLib.Timeout(_GUARD_INTERVAL_MS)
-        armed.set_callback(self._quit_if_stopping)
-        armed.attach(self._context)
-        # Runs the loop over the *default* context, which is where libatspi
-        # dispatches (see `start`). Nothing is pushed thread-default here:
-        # `MainLoop.run()` acquires the default context for this thread, and
-        # that is exactly the acquisition the events need.
-        #
-        # The ownership this takes is real and is documented at module level
-        # rather than papered over here: in the recorder's own process
-        # nothing else runs a GLib loop, so the acquisition is uncontended;
-        # inside a host application with its own loop it is not, and that
-        # configuration is unsupported. The earlier wording here claimed an
-        # embedder "has a loop of its own pumping the same events", which is
-        # only true once that loop is already running -- it says nothing
-        # about a host that starts a recording first and enters its loop
-        # afterwards.
-        self._loop.run()
+        One non-blocking iteration per slice, under `_dispatch`, then back to
+        `_stopping`. Three properties matter, in the order they were paid for:
 
-    def _quit_if_stopping(self, *_args: Any) -> Any:
-        """Quit the loop if `stop` ran before it started; see `_run`.
+        - **The context is released between slices**, so a synchronous
+          libatspi call on the consuming thread can acquire it. A `MainLoop`
+          here held it for the whole recording and that call waited seconds
+          for it (15.1s on COSMIC) -- see the module docstring's table.
+        - **Nothing dispatches libatspi concurrently**, because the reader
+          takes the same lock. Interleaving alone was not enough: GNOME died
+          with `free(): invalid next size` and a `dbus_message_unref`
+          refcount assertion, which is two threads inside the same D-Bus
+          connection, not two threads taking turns.
+        - **`may_block=False`**, because a blocking iteration would sit in
+          `poll()` holding both the lock and the context, which is the
+          original bug with extra steps. The wait that keeps this from
+          spinning is `_stopping.wait` below, which holds neither.
 
-        **Stays attached until the loop is actually running.** A GLib source
-        belongs to its context, not to the worker that attached it, so any
-        other dispatcher of the shared default context can run this callback
-        before the worker reaches `run()`. Removing itself then would retire
-        the guard inside the very window it exists to cover: `stop()` sets
-        the flag, that same dispatcher consumes `stop()`'s own idle source,
-        and the worker goes on to enter a loop with no shutdown source left
-        -- the timed join expires and the worker outlives the stop. So it
-        reports "keep me" while the loop is not yet running, and retires
-        only once `stop()` has a running loop it can quit directly, or once
-        stopping has been handled here.
+        Checked before the first slice as well as between them: the thread
+        may not have been scheduled when `stop()` returned.
         """
-        from gi.repository import GLib  # noqa: PLC0415
+        if self._context is None:
+            # `start()` always sets one, so this is a caller that drove the
+            # worker directly. Returning is the only honest answer -- there
+            # is nothing to pump -- and the alternative is what it replaced:
+            # an AttributeError per slice, swallowed below, forever.
+            return
+        try:
+            self._pump()
+        finally:
+            # The worker owns the cleanup `stop()` could not do. Where
+            # `stop()`'s own wait for the lock expired, it returned with the
+            # listeners still registered and nothing else will ever be asked
+            # to release them -- `Recorder._close_context` drops the log as
+            # soon as `stop()` returns. The contender for that lock was
+            # whatever this thread was behind, so by the time this thread is
+            # leaving, that holder is done and the lock is free.
+            #
+            # Only on a stop: the failure-limit exit leaves a log that was
+            # never stopped, whose listeners are still its caller's to
+            # release. Idempotent with `stop()`'s call either way.
+            # Superseded counts as finished, not only stopped. The flag is
+            # mutable and `start()` clears it, so a restart landing while this
+            # thread was on its way here used to make it read "not stopping"
+            # and skip the cleanup altogether -- leaving its listeners
+            # registered with nobody left to retire them, and live again under
+            # the new generation's cleared flag. Identity cannot be cleared:
+            # a later `start()` puts its own list on the instance, so
+            # `self._listeners is not mine` is a fact about which generation
+            # is current. Raised as an architecture finding on PR #84.
+            mine = self._listeners if listeners is None else listeners
+            if self._stopping.is_set() or self._listeners is not mine:
+                # Unbounded on purpose, unlike `stop()`'s own attempt. The
+                # worker can leave `_pump` through the loop's own stop check
+                # without ever having contended for `_dispatch`, so arriving
+                # here proves nothing about whether a reader still holds it --
+                # an earlier version assumed it did and left the listeners
+                # registered whenever both bounded attempts expired, with
+                # nothing holding the job afterwards (`Recorder` drops the log
+                # the moment `stop()` returns). Reported by CodeRabbit on
+                # PR #84.
+                #
+                # This thread is a daemon with nothing waiting on it by now --
+                # `stop()`'s join has already returned or timed out -- so it
+                # is the one place that can afford to wait for the reader to
+                # finish, which is what makes it an owner rather than a second
+                # guess.
+                self._release_listeners(mine, timeout=None)
 
-        if self._stopping.is_set():
-            if self._loop is not None:
-                self._loop.quit()
-            return GLib.SOURCE_REMOVE
-        loop = self._loop
-        if loop is not None and loop.is_running():
-            return GLib.SOURCE_REMOVE
-        return GLib.SOURCE_CONTINUE
+    def _pump(self) -> None:
+        """The slice loop itself; see `_run` for what it is and is not allowed."""
+        failures = 0
+        while not self._stopping.is_set():
+            try:
+                with self._dispatch:
+                    # Re-checked *after* acquiring, because the wait for the
+                    # lock is unbounded: a slice that blocked here while a
+                    # resolve held the lock would otherwise come out of that
+                    # wait and dispatch once more, after `stop()` had already
+                    # returned.
+                    if self._stopping.is_set():
+                        return
+                    self._context.iteration(False)
+            except Exception:  # noqa: BLE001 - see below
+                # A pump that dies on one bad dispatch takes every later
+                # effect with it and says nothing, so the recording would
+                # stop naming clicks halfway through with nothing to explain
+                # it -- and a reaped accessible mid-dispatch is ordinary. So
+                # a failure is retried on the next slice.
+                #
+                # Bounded, because the other kind of failure does not
+                # recover: a context that cannot be iterated at all would
+                # otherwise be retried a hundred times a second for the life
+                # of the recording. A second of them is far longer than any
+                # transient needs and costs nothing to allow.
+                #
+                # Giving up raises no note, and that is a deliberate limit
+                # rather than an oversight: this class has no channel to the
+                # recording's notes, and the outcome is already visible where
+                # it matters. Effects simply stop arriving, so clicks fall
+                # back to coordinates -- which the generated script shows
+                # directly and the targeting summary counts ("0% named an
+                # element"). A reader who cares has the answer; what they do
+                # not get is the *reason*, and a recording is worth more than
+                # a thread spinning to preserve one.
+                failures += 1
+                if failures > _PUMP_FAILURE_LIMIT:
+                    return
+            else:
+                failures = 0
+            self._stopping.wait(_PUMP_INTERVAL)
 
     def _on_event(self, event: Any) -> None:
+        # `stop()` promises to stop appending, and nothing used to enforce it.
+        # A listener outlives this object's pump in two ways: `stop()` can
+        # return with listeners still registered when it cannot get the
+        # dispatch lock, and -- the case that does not need that at all -- a
+        # *reader's* synchronous libatspi call pumps the default context
+        # incidentally, which is the whole reason the loop had to move onto
+        # that context in the first place. So a stopped log declines the
+        # effect here rather than relying on nobody dispatching it. `start()`
+        # clears the flag, so a restarted log appends again.
+        if self._stopping.is_set():
+            return
         widget = self._widget_of(event)
         if widget is None:
             return

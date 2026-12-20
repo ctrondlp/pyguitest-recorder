@@ -441,24 +441,54 @@ def app_state(display: str) -> list[tuple[str, str]] | None:
 def start_app(display: str) -> subprocess.Popen[bytes]:
     """Put something on the server that has a window and takes typing.
 
-    The last resort is this check's own GTK probe window rather than
-    xmessage: xmessage names its window "xmessage" whatever text it is given
-    and draws it well under MIN_APP_SIZE, so `app_rectangle` can never find
-    it by title or accept it by size -- that rung had silently never worked,
-    seen live on a KaOS box with neither zenity nor xterm installed, where
-    the *second* window (already this same GTK script) came up fine while
-    the primary app could not.
+    **`gtk_probe_window.py` first, because the claim under test is element
+    naming.** This check used to prefer zenity, whose entry dialog publishes
+    a label, an entry and two buttons -- and whose clickable area is mostly
+    none of them. Measured 2026-12-19 on four boxes (Debian, GhostBSD, KaOS,
+    Mint), every run reported `0 (0%) named an element` while replaying and
+    validating clean: the one thing a recorder exists to do was exercised at
+    zero by the check whose whole subject it is. The probe window is this
+    repository's own fixture for exactly that -- every widget carries an
+    explicit accessible name, and `linux-live-settings-check.py` already
+    drives it -- so the primary application is now that, and zenity and
+    xterm are the fallbacks for a box without PyGObject.
+
+    `check_app.py` stays the last resort rather than xmessage: xmessage names
+    its window "xmessage" whatever text it is given and draws it well under
+    MIN_APP_SIZE, so `app_rectangle` can never find it by title or accept it
+    by size -- that rung had silently never worked, seen live on a KaOS box
+    with neither zenity nor xterm installed, where the *second* window
+    (already that same GTK script) came up fine while the primary app could
+    not.
     """
-    probe = Path(__file__).resolve().parent / "check_app.py"
-    commands = [
-        ["zenity", "--entry", "--title=" + APP_TITLE, "--text=Name"],
-        ["xterm", "-T", APP_TITLE],
-    ]
+    here = Path(__file__).resolve().parent
+    probe = here / "gtk_probe_window.py"
+    plain = here / "check_app.py"
+    commands = []
     if probe.is_file():
         commands.append(
             [
                 sys.executable,
                 str(probe),
+                "--title",
+                APP_TITLE,
+                "--at",
+                "40",
+                "40",
+                "--size",
+                "520",
+                "400",
+            ]
+        )
+    commands += [
+        ["zenity", "--entry", "--title=" + APP_TITLE, "--text=Name"],
+        ["xterm", "-T", APP_TITLE],
+    ]
+    if plain.is_file():
+        commands.append(
+            [
+                sys.executable,
+                str(plain),
                 "--title",
                 APP_TITLE,
                 "--at",
@@ -482,8 +512,9 @@ def start_app(display: str) -> subprocess.Popen[bytes]:
         if app.poll() is None:
             return app
     raise Failure(
-        "no test application available (tried zenity, xterm, and this "
-        "check's own GTK probe window, which needs PyGObject)"
+        "no test application available (tried this check's own GTK probe "
+        "window and its plainer fallback, which need PyGObject, then zenity "
+        "and xterm)"
     )
 
 
@@ -584,16 +615,142 @@ def sweep_pointer(connection, xtest, motion, *, start, end, steps: int = 60) -> 
         time.sleep(0.005)
 
 
+def control_points(display: str, title: str) -> list[tuple[int, int]]:
+    """The screen centres of named controls in the probe window, to aim clicks at.
+
+    **Why the clicks are aimed rather than placed.** This check used to click
+    the window's centre and a point near its bottom edge, and on
+    `gtk_probe_window.py` both land in the *gaps* between stacked controls:
+    measured 2026-12-19 on Debian, GhostBSD, KaOS and Mint, every run
+    reported `0 (0%) named an element` -- with the resolver working
+    perfectly. The same fixture, probed directly on the same private Xvfb,
+    answers `element_at` correctly for all five of its named controls. So the
+    0% was never the resolver and never the toolkit: the pointer was simply
+    never over a control.
+
+    A fixed offset cannot fix that, because the layout moves with the theme
+    and the GTK version -- which is the same reason a recorded *script* names
+    elements instead of coordinates. So the points come from the tree.
+
+    Using pyguitest's element lookup to aim at what the *recorder* must name
+    is not circular: the lookup is a read of the accessibility tree, while
+    what is under test is whether the recorder's resolver names the click
+    that lands there. `linux-live-settings-check.py` aims the same way.
+
+    `Save` and `Enabled` only, deliberately: `Save` is a button with no
+    handler and `Enabled` a check box, so neither changes the scene that the
+    coordinates after them were computed against. `Confirm` is excluded for
+    exactly that reason -- it raises a modal dialog, and a scenario that
+    moves the thing it is clicking on invalidates everything after it (the
+    same reasoning the drag's own comment gives).
+
+    Empty where the tree cannot be read, where the fixture is not the probe
+    window, or where a control publishes no rectangle. The caller falls back
+    to its geometric points, so a box with no accessibility bus still runs
+    the rest of the check.
+    """
+    import pyguitest
+
+    was = os.environ.get("DISPLAY")
+    os.environ["DISPLAY"] = display
+    points: list[tuple[int, int]] = []
+    try:
+        with pyguitest.connect(backend=replay_backends()) as gui:
+            # **The process comes from the accessible frame, not from
+            # `find_window`.** `APP_TITLE` is a prefix of `SECOND_TITLE`
+            # ("Recorder Check" / "Recorder Check Two"), and asking the window
+            # list for the shorter one answered with the *other* window's
+            # process -- measured here: `find_window(APP_TITLE)` returned pid
+            # 17913 while this fixture's own buttons carried 17890, and 17913
+            # published `Apply`, which only the second window has. Every
+            # lookup scoped by that pid then found nothing, which is how this
+            # function reported "no named controls" while the bus was
+            # publishing all of them.
+            #
+            # An exact match on the frame's own name cannot make that mistake,
+            # and one source of truth for both halves (the pid and the
+            # controls) is the point. Uniqueness is required for the same
+            # reason `DesktopResolver._pid_from_tree` requires it: two frames
+            # with one caption would scope this to the wrong application, and
+            # unscoped is better than confidently wrong -- `role` plus `name`
+            # already resolves to one control per application here.
+            frames = [
+                frame
+                for frame in gui.elements(role="frame")
+                if (frame.name or "").strip() == title
+            ]
+            pid = getattr(frames[0], "pid", None) if len(frames) == 1 else None
+            # Role as well as name, the way `linux-live-settings-check.py`
+            # asks: a bare `name=` matches this fixture's `File > Save` menu
+            # item as well as its `Save` button -- two elements, and the menu
+            # item is not on screen to be clicked.
+            for name, role in (("Save", "push button"), ("Enabled", "check box")):
+                try:
+                    element = gui.element(
+                        role=role,
+                        name=name,
+                        predicate=lambda e, pid=pid: (
+                            pid is None or getattr(e, "pid", None) == pid
+                        ),
+                    )
+                    rect = gui.extents(element)
+                except Exception as exc:  # noqa: BLE001 - absent, not fatal
+                    print(f"   aim: {name!r} ({role}) not located ({exc})")
+                    continue
+                if rect is None:
+                    print(f"   aim: {name!r} publishes no rectangle")
+                    continue
+                x, y, width, height = rect
+                points.append((x + width // 2, y + height // 2))
+    except Exception as exc:  # noqa: BLE001 - reported, then fallen back from
+        print(f"   aim: the controls could not be located ({exc})")
+    finally:
+        if was is None:
+            os.environ.pop("DISPLAY", None)
+        else:
+            os.environ["DISPLAY"] = was
+    return points
+
+
 def send_input(
     display: str,
     rectangle: tuple[int, int, int, int],
     second: tuple[int, int, int, int] | None,
+    targets: list[tuple[int, int]] | None = None,
 ) -> None:
     """Synthesize the interaction the recorder is supposed to see.
 
     One of each kind the normalizer groups differently: a click, a word typed,
     a hotkey, a drag, a pause worth synchronizing on, a move to another window
     and back, a right click and a wheel notch.
+
+    `targets` are named controls to aim the two plain clicks at, from
+    `control_points`; without them both fall back to the window's own
+    geometry, which is what every other action here still uses. The right
+    click follows the second of them, as it always has -- it does not
+    reposition, so it lands on that control too, which costs nothing (a
+    check box ignores button 3) and exercises naming on a non-primary
+    button. The drag is the one that must *not* be aimed: dragging a control
+    would move the thing every coordinate after it was computed against.
+
+    **The typed run does not focus an entry first, and does not need to.**
+    Raised twice in review: clicking `Save` takes focus (GTK buttons focus on
+    click), so `Ada` cannot be going into the probe window's `Name` field.
+    It is not -- it goes to the *second* window's entry, and did so before
+    these clicks were aimed at anything. With no window manager the
+    last-mapped window holds focus, XTEST keys follow focus, and
+    `start_second_window` runs after `start_app`; `TYPED_TEXT` records the
+    same thing from when it was first measured. Four live runs across Debian,
+    GhostBSD, KaOS and Mint report `fields: [('Name', ''), ('Second',
+    'Ada')]` and `replay: PASS`, identical to the runs before the fixture
+    changed.
+
+    The case that would bite -- no second window, so the text has only this
+    window to land in -- cannot reach here aimed: `gtk_probe_window.py` and
+    `check_app.py` both need PyGObject, so a box without it has no probe
+    window to find `Save` in either, falls back to zenity, and gets the
+    geometric points. Aimed clicks and a missing second window are mutually
+    exclusive by that shared dependency.
     """
     from Xlib import XK, X
     from Xlib import display as xdisplay
@@ -663,7 +820,10 @@ def send_input(
         time.sleep(0.3)
 
     x, y, width, height = rectangle
-    point(x + width // 2, y + height // 2)
+    aimed = list(targets or ())
+    first = aimed[0] if aimed else (x + width // 2, y + height // 2)
+    last = aimed[1] if len(aimed) > 1 else (x + width // 2, y + height - 20)
+    point(*first)
     click()
     # Sixty positions across the window, before anything else is done: cheap to
     # ignore and the only thing that costs anything to record.
@@ -684,9 +844,9 @@ def send_input(
         click()
         # ...and back, which is the case a recording cannot replay without an
         # explicit raise: injected input goes wherever focus already is.
-        point(x + width // 2, y + height // 2)
+        point(*first)
         click()
-    point(x + width // 2, y + height - 20)
+    point(*last)
     click()
     click(3)
     # The drag comes last on purpose. Dragging a blank part of a window with
@@ -758,8 +918,13 @@ def check(display: str, record_motion: bool = False, do_replay: bool = True) -> 
             print(f"second window at:  {second}")
         except Failure as exc:
             print(f"second window unusable, switching uncovered: {exc}")
+    targets = control_points(display, APP_TITLE)
+    if targets:
+        print(f"aiming clicks at {len(targets)} named control(s): {targets}")
+    else:
+        print("no named controls to aim at; clicking window geometry instead")
     sender = threading.Thread(
-        target=send_input, args=(display, rectangle, second), daemon=True
+        target=send_input, args=(display, rectangle, second, targets), daemon=True
     )
     watchdog = threading.Timer(30.0, recorder.stop)
     sender.start()

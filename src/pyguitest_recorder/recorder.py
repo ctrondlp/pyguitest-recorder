@@ -249,6 +249,37 @@ class ContextReport:
     """Everything that degraded, in the words the recording would carry."""
 
 
+def _planned_capture_name(settings: Settings) -> str:
+    """The name `choose_backend` would build for these settings, without starting it.
+
+    Asked by `probe_context`, which has to describe the configuration a
+    recording would use rather than one the settings merely look like. It asks
+    `choose_backend` itself rather than re-deriving the answer, because there
+    are two roads to the evdev backend -- the XWayland preference and
+    xrecord's own refusal -- and the first version of this planned only the
+    first. On a pure Wayland session with no X server at all, `--doctor` then
+    still planned `xrecord` while a recording would use evdev: the same defect
+    on the branch that had not been touched. Reported on PR #84.
+
+    Building to read a name is safe and is the point: both capture backends
+    are inert until `start()` -- `X11CaptureBackend` holds its connections at
+    `None` and `WaylandCaptureBackend` opens no device -- so nothing is
+    captured, no consent dialog is raised, and `stop()` on an unstarted
+    backend is a no-op its own guards already cover. And asking the real
+    selector is the only way this cannot drift from it.
+    """
+    try:
+        planned = choose_backend(settings)
+    except CaptureUnavailable:
+        # Nothing can capture here. The probe still has a context to report
+        # on, so it gets the static name and the report says the rest.
+        return selected_backend_name(settings)
+    name: str = getattr(planned, "name", "") or selected_backend_name(settings)
+    with contextlib.suppress(Exception):
+        planned.stop()
+    return name
+
+
 def probe_context(settings: Settings) -> ContextReport:
     """Open the context a recording would use, report on it, and close it.
 
@@ -256,8 +287,18 @@ def probe_context(settings: Settings) -> ContextReport:
     imitation of it: a probe that answers differently from the real thing is
     worse than no probe. Capture is not started, so this takes no input and
     leaves no RECORD context behind.
+
+    **Which is why it resolves the backend first.** `auto` on a Wayland
+    session with XWayland now selects the evdev backend, and the context pair
+    follows from that -- the compositor's window tier plus `atspi`, not
+    `x11` + `atspi`. Left to `selected_backend_name`, which cannot probe, this
+    reported on the X11 pair and so answered for a configuration no recording
+    would use, breaking the promise in the paragraph above. Resolving it here
+    costs one XWayland probe and is allowed: this function already opens a
+    session.
     """
     recorder = Recorder(settings=settings)
+    recorder._planned_backend = _planned_capture_name(settings)
     notes: list[str] = []
     display = settings.display or os.environ.get("DISPLAY", "")
     session = recorder._open_session(display, notes)
@@ -378,11 +419,21 @@ def choose_backend(settings: Settings) -> CaptureBackend:
     though an X server genuinely can be present there (Xming, VcXsrv, WSLg).
     Selecting `xrecord` on such a machine would record only the X clients
     drawing into that server -- a recording of a phantom desktop, produced
-    with no error at all, which is the same trap a pure Wayland session is
-    for this same auto-selection on Linux. Naming a backend explicitly
-    bypasses that judgment call and asks for exactly what was named,
-    refusing outright on the wrong platform rather than silently degrading
-    to whichever backend the platform actually offers.
+    with no error at all.
+
+    A Wayland session running XWayland is that same trap, and
+    `_xrecord_would_be_a_phantom` is where `auto` now declines it: the
+    evdev backend reads below the compositor and sees every client, where
+    xrecord on XWayland sees only the X ones -- which on a native Wayland
+    desktop is usually nothing. A Wayland session with no X server at all
+    reaches the same backend by the other road, through xrecord's own
+    refusal and the fallback at the end of this function.
+
+    Naming a backend explicitly bypasses every one of those judgment calls
+    and asks for exactly what was named, refusing outright on the wrong
+    platform rather than silently degrading to whichever backend the
+    platform actually offers -- so `--backend xrecord` is how a Wayland
+    session records its XWayland clients through the X server after all.
     """
     name = selected_backend_name(settings)
     if not name:
@@ -393,22 +444,25 @@ def choose_backend(settings: Settings) -> CaptureBackend:
         return _choose_macos(settings)
     if name == "wayland":
         return _choose_wayland(settings)
+    if _xrecord_would_be_a_phantom(settings):
+        return _choose_wayland(settings)
     try:
         return _choose_xrecord(settings)
     except CaptureUnavailable:
-        # `auto` on a Linux desktop prefers xrecord, unchanged -- but where no
-        # X server is reachable because the session is Wayland (the case that
-        # used to end here with xrecord's refusal), the evdev backend can
-        # record instead, so one configuration serves every machine. Three
-        # gates, because the substitute reads machine-wide input devices:
-        # only for `auto`, never for an explicit `xrecord`; an explicit
-        # `display` keeps xrecord's own refusal, because it asked for an X
-        # server by name; and only where the session itself says it is
-        # Wayland -- an X11 session whose XRecord is merely broken, or a
-        # session-less shell, must get xrecord's own error rather than be
-        # silently switched to global capture. The wayland backend announces
-        # itself in the recording header (`Capture: wayland-evdev`), so the
-        # substitution is never silent.
+        # The other way a Wayland session reaches the evdev backend: no X
+        # server is reachable at all, so there was no display for
+        # `_xrecord_would_be_a_phantom` to recognise as XWayland and xrecord
+        # refused instead. Same four gates as that one bar the XWayland
+        # question, which cannot be asked of a display that is not there --
+        # and the same reason for them, that the substitute reads
+        # machine-wide input devices: `auto` only, never an explicit
+        # `xrecord`; an explicit `display` keeps xrecord's own refusal,
+        # because it asked for an X server by name; and only where the
+        # session itself says it is Wayland -- an X11 session whose XRecord
+        # is merely broken, or a session-less shell, must get xrecord's own
+        # error rather than be silently switched to global capture. The
+        # wayland backend announces itself in the recording header
+        # (`Capture: wayland-evdev`), so neither substitution is silent.
         if settings.backend != "auto" or settings.display is not None:
             raise
         if not _session_says_wayland():
@@ -418,6 +472,93 @@ def choose_backend(settings: Settings) -> CaptureBackend:
         if not wayland_available():
             raise
         return _choose_wayland(settings)
+
+
+def _xrecord_would_be_a_phantom(settings: Settings) -> bool:
+    """Whether `auto` picking xrecord here would record a desktop nobody is using.
+
+    `choose_backend` has always named this trap for Windows, and named a
+    Wayland session as the same one -- but it only ever guarded the case
+    where xrecord *fails*. Where the session runs XWayland,
+    xrecord succeeds, and the recording then holds only the input delivered to
+    X clients. On GNOME, KDE, COSMIC and Hyprland, which all start XWayland by
+    default, that is usually nothing at all: measured 2026-12-19 on GNOME,
+    Hyprland and COSMIC, two clicks on a native-Wayland GTK window produced
+    **0 events** under `auto` and were captured under `--backend wayland`.
+
+    The recording did say so -- a note names XWayland and names the flag --
+    but a correct recording beats a correct explanation of an empty one, and
+    the evdev backend is strictly the better reader here: it sees input below
+    the compositor, so it captures the XWayland clients too.
+
+    Narrow on purpose, because the substitute reads machine-wide input
+    devices. Four gates:
+
+    - `auto` only. An explicit `xrecord` asked for the X server by name.
+    - No explicit `display`, for the same reason, and because
+      `_choose_wayland` refuses one outright.
+    - The session says Wayland (`_session_says_wayland`), so an X11 session
+      is never diverted.
+    - **The X server actually is XWayland.** This is what keeps a real X
+      server reachable from a Wayland session -- a nested Xephyr holding the
+      application being recorded -- on xrecord, where it belongs: there,
+      xrecord records exactly the desktop that was meant. `None` (no display
+      to ask, or no x11 extra to ask with) is not XWayland for this purpose;
+      a pure Wayland session with no X server at all reaches xrecord's own
+      refusal and the fallback below, as it did before.
+
+    Availability is checked last because it is the expensive question and the
+    only one that can change between runs: where evdev cannot be read, the
+    answer is xrecord and its own error, not a refusal invented here.
+
+    **And the substitute has to be able to say where the pointer is.** The
+    evdev backend tracks a relative-only pointer from a seeded position that
+    never self-corrects -- its own note says a click "can be attributed to
+    the wrong window" -- while xrecord reports the X server's actual
+    `root_x`/`root_y` for an XWayland client. Substituting the first for the
+    second would trade an empty recording for a confidently misplaced one,
+    which is no trade at all. So where no absolute pointer device can
+    establish the position, xrecord keeps the recording
+    (`pointer_position_is_trustworthy`). This costs nothing on the desktops
+    the change is for: a pure Wayland session with no X server reaches the
+    evdev backend by the other road, through xrecord's own refusal, where a
+    seeded position beats no recording at all.
+
+    **`screencast_cursor` is deliberately not an exemption here**, though it
+    is the documented remedy for a relative-only desktop and the first
+    version of this gate accepted it. It is a *request*, not a position: the
+    portal helper spawns with the backend rather than at selection, consent
+    can be declined, and the stream can deliver nothing -- which is why the
+    backend carries notes for the spawn failure and for the never-delivered
+    case. Nothing here can know which it will be, and by the time it is known
+    the choice has been made and xrecord is gone. Probing it to find out is
+    not an option either: `_choose_wayland` keeps construction inert so that
+    no consent dialog is raised from selection or from `--doctor`. Where
+    somebody wants the cursor stream *and* native-Wayland capture on a
+    session that still has XWayland, naming `--backend wayland` asks for it
+    outright, which is what naming a backend is for. The setting keeps all
+    its value on the road where it is actually needed -- a pure Wayland
+    session, reached through xrecord's refusal, where the coordinates would
+    otherwise be seeded and there is no xrecord to lose.
+
+    Found by CodeRabbit on PR #84, and not reachable from the test fleet: every
+    VM there presents an absolute tablet beside its relative mouse, so every
+    live run had a real coordinate. A laptop with only a touchpad is the case
+    that fails, which is why `pointer_position_is_trustworthy` disqualifies a
+    touchpad the same way `_learn_abs_range` does.
+    """
+    if settings.backend != "auto" or settings.display is not None:
+        return False
+    if not _session_says_wayland():
+        return False
+    if _is_xwayland_display(os.environ.get("DISPLAY", "")) is not True:
+        return False
+    from .backends.wayland import available as wayland_available
+    from .backends.wayland import pointer_position_is_trustworthy
+
+    if not wayland_available():
+        return False
+    return pointer_position_is_trustworthy()
 
 
 def _session_says_wayland() -> bool:
@@ -737,6 +878,16 @@ class Recorder:
     """
 
     _backend: CaptureBackend | None = field(default=None, init=False)
+    _planned_backend: str = field(default="", init=False)
+    """The capture backend name a caller knows will be selected, where no
+    backend has been built yet.
+
+    Only `probe_context` sets it, and only because `--doctor` has to describe
+    the configuration a recording would actually use. `selected_backend_name`
+    deliberately cannot answer that on `auto`: telling XWayland from a real X
+    server needs a live probe, and everything reading a name off the settings
+    would then open display connections as a side effect. So the probe, which
+    is already allowed to look, looks once and says what it found."""
     _session: Any = field(default=None, init=False)
     _resolver: ContextResolver = field(default_factory=NullResolver, init=False)
     _effect_log: AtspiEffectLog | None = field(default=None, init=False)
@@ -1460,6 +1611,25 @@ class Recorder:
 
     # -- setup ---------------------------------------------------------------
 
+    def _backend_name(self) -> str:
+        """The capture backend this recording is about, however far along it is.
+
+        Three sources, most authoritative first: a built backend knows its own
+        name; a probe may have been told the name it will build
+        (`_planned_backend`); and failing both, the static answer the settings
+        can give without probing. The middle one exists because `--doctor`
+        used to describe `x11 + atspi` while a recording on the same session
+        would use the compositor backend and `atspi` -- its own docstring
+        promises the opposite, that it takes "the same code path `start()`
+        takes rather than a lighter imitation of it". Reported by CodeRabbit
+        on PR #84.
+        """
+        return (
+            getattr(self._backend, "name", "")
+            or self._planned_backend
+            or selected_backend_name(self.settings)
+        )
+
     def _on_windows(self) -> bool:
         """Whether what is being recorded is a native Windows desktop.
 
@@ -1470,9 +1640,7 @@ class Recorder:
         without starting capture), the settings answer instead, through the
         same selection rules `choose_backend` applies.
         """
-        name = getattr(self._backend, "name", "") or selected_backend_name(
-            self.settings
-        )
+        name = self._backend_name()
         return _windows_desktop(name)
 
     def _on_macos(self) -> bool:
@@ -1483,9 +1651,7 @@ class Recorder:
         yet. A Mac recording through `xrecord` is X11's to describe -- XQuartz
         is a display like any other -- and a Windows process is never macOS.
         """
-        name = getattr(self._backend, "name", "") or selected_backend_name(
-            self.settings
-        )
+        name = self._backend_name()
         return _macos_desktop(name)
 
     def _on_wayland(self) -> bool:
@@ -1496,9 +1662,7 @@ class Recorder:
         records the compositor's own screen space, which is what makes the
         context pair below the right one for it.
         """
-        name = getattr(self._backend, "name", "") or selected_backend_name(
-            self.settings
-        )
+        name = self._backend_name()
         return name in ("wayland", "wayland-evdev")
 
     def _context_backends(self) -> tuple[str, ...]:

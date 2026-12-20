@@ -223,7 +223,7 @@ def _describe(gui: pyguitest.Session, window_title: str) -> str:
         pointer = f"{type(error).__name__}"
     where = f"pointer {pointer}, active {getattr(active, 'title', None)!r}"
     try:
-        found = gui.find_elements(within=gui.window_element(window_title))
+        found = gui.elements(within=gui.window_element(window_title))
     except Exception as error:  # noqa: BLE001 - a description, not a check
         return f"{where}; could not read the tree ({type(error).__name__}: {error})"
     showing = ", ".join(f"{one.role}:{one.name!r}" for one in found[:25]) or "nothing"
@@ -269,7 +269,7 @@ def _element(
 
     Measured on Windows 11: a lookup that raises ElementNotFound one moment
     returns the element the next, with nothing about the window changed and no
-    input in between -- while `find_elements` on the same window finds the
+    input in between -- while `elements` on the same window finds the
     element the single lookup missed. The control that misses differs run to
     run, so a check that reported it as the product being wrong would be
     reporting its own race.

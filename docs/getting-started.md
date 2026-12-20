@@ -36,10 +36,11 @@ Recording needs X11 or XWayland on a Linux desktop, native Windows, or macOS.
 No ordinary Wayland *client* can observe another client's input *through* the
 compositor — a property of the platform, not a missing feature; see
 [developers/architecture.md](developers/architecture.md#wayland-capture-evdev-not-a-compositor-protocol)
-for why. Under a Wayland session the default backend reaches XWayland clients
-and nothing else, and says so rather than producing a file with silent gaps.
-There is one experimental exception, which reads input *below* the compositor
-rather than through it — see
+for why. Under a Wayland session the default reaches for the backend that
+reads input *below* the compositor instead, and falls back to one that sees
+XWayland clients and nothing else only where it cannot — saying which it used
+either way, rather than producing a file with silent gaps. That backend is
+still marked experimental; see
 [Recording on Wayland (experimental)](#recording-on-wayland-experimental).
 
 `--doctor` answers three questions: can input be captured at all, can clicks
@@ -76,9 +77,11 @@ the grant is in place. Nothing on Linux or Windows needs any of this.
 ## Recording on Wayland (experimental)
 
 The default backends above record X11, XWayland, native Windows and macOS.
-There is also an **experimental** `wayland` backend that records a native
-Wayland session by reading the kernel's input devices (`/dev/input/event*`)
-*below* the compositor — the one capture path that works on every compositor,
+On a Wayland session `auto` reaches instead for the **experimental** `wayland`
+backend described here, under the conditions set out below; where those are
+not met it stays on XWayland. That backend records a native Wayland session by
+reading the kernel's input devices (`/dev/input/event*`) *below* the
+compositor — the one capture path that works on every compositor,
 because it does not go through any of them. It does not weaken the platform's
 guarantee: it is not a Wayland client observing another client, it is a
 privileged process reading device nodes.
@@ -123,12 +126,38 @@ is captured — under the ACL route that new node is not readable and is
 skipped, so if your session involves hotplugged input devices, the group is
 the grant that actually covers them.
 
-With those in place no configuration is needed: `backend = "auto"` prefers
-`xrecord` wherever an X server is reachable, exactly as before, and falls back
-to this backend only on a session that is **actually Wayland** — never on an
-X11 session whose XRecord merely failed, which keeps `auto` from quietly
-turning into a machine-wide input reader there. So one configuration serves an
-X11 machine and a pure-Wayland one alike. Naming `backend = "wayland"` selects
+With those in place no configuration is needed: `backend = "auto"` keeps
+`xrecord` on an X11 session, and chooses this backend on a session that is
+**actually Wayland** — either because no X server is reachable at all, or
+because the only one is XWayland, where recording through XRecord would
+capture the X clients alone and nothing a native Wayland application
+received. It is never chosen on an X11 session whose XRecord merely failed,
+which keeps `auto` from quietly turning into a machine-wide input reader
+there; and it is not chosen over a *real* X server reached from a Wayland
+session — a nested Xephyr holding the application under test stays on
+`xrecord`, which is the desktop that was meant.
+
+One further condition, because the two backends do not know the pointer
+position equally well: XRecord reports the X server's own coordinate for an
+XWayland client, while this backend tracks a relative-only pointer from a
+seeded position that never self-corrects. Where no absolute pointer device
+can establish that position, `auto` leaves an XWayland session on `xrecord`
+rather than trade an empty recording for a misplaced one. A pure-Wayland
+session with no X server is unaffected: a tracked position beats no
+recording.
+
+`screencast_cursor` is **not** a way round that condition, although it is the
+remedy for the position itself. It is a request rather than a position: the
+portal helper starts with the backend rather than at selection, consent can
+be declined, and the stream can deliver nothing — so at the moment `auto`
+chooses, nothing can know whether it will work, and by the time anyone knows,
+`xrecord` is already gone. On a session that still has XWayland, ask for the
+substitution outright with `--backend wayland` if you want it; the setting
+then does its job on the recording you asked for. On a pure-Wayland session
+it needs no such help, because there is no `xrecord` to lose.
+
+So one configuration serves an X11 machine and a Wayland one alike, and
+`--backend xrecord` asks for the X server on purpose. Naming `backend = "wayland"` selects
 it outright, and `--backend wayland` does the same from the command line,
 overriding whatever the configuration file's `backend` says — which is what a
 recording driven over SSH needs, since a bare login exports neither
