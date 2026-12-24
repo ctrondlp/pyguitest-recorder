@@ -1754,6 +1754,58 @@ def test_a_pid_less_window_takes_its_scope_from_the_accessible_tree():
     assert None not in session.element_at_pids
 
 
+def test_a_recovered_pid_rides_the_window_ref():
+    # The deferred effect pass gates and verifies on the window's own pid
+    # (`_Deferred.pid`), so a ref recorded pid-less could neither defer nor
+    # have a live name revoked at the next press's boundary -- the recovered
+    # pid is written onto the WindowRef the resolve answers, and the
+    # recording's session.json carries the truer window either way.
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="TortureTest"),
+        frames=[FakeElement("frame", "TortureTest", pid=4321)],
+    )
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    target = r.resolve(150, 100)
+    assert target.window is not None
+    assert target.window.pid == 4321
+
+
+def test_the_effect_log_alone_is_reason_to_recover_a_pid():
+    # The menu rescue is strictly pid-verified, and on a pid-less window
+    # backend (KWin, COSMIC) the accessible tree is the only source of a pid
+    # to verify against -- so a live effect log widens the recovery gate
+    # even where elements are not being resolved. The retitle shape rides
+    # along: the stale title matches nothing, and the verified rescue names
+    # the menu item anyway.
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="Doc"),
+        frames=[FakeElement("frame", "Doc", pid=77)],
+    )
+    log = FakeEffectLog([_effect("Do Thing", "menu item", 1000.5, toplevel="Doc-DONE")])
+    r = DesktopResolver(
+        session=session,
+        elements=False,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+        effects=log,
+    )
+    r._EFFECT_WAIT = 0.0
+    target = r.resolve(150, 100, when=1000.4)
+    assert target.window is not None
+    assert target.window.pid == 77
+    assert target.element is not None
+    assert target.element.name == "Do Thing"
+
+
 def test_two_frames_with_one_title_scope_to_neither():
     # Two candidate processes for one title: scoping to the wrong one names a
     # widget in the wrong application, which is worse than the coordinate the
@@ -2499,8 +2551,11 @@ class FakeEffectLog:
         self._log = AtspiEffectLog()
         self._log._effects.extend(self.effects)
 
-    def nearest(self, after, within, toplevel, before=None):
-        return self._log.nearest(after, within, toplevel, before)
+    def nearest(self, after, within, toplevel, before=None, pid=None):
+        return self._log.nearest(after, within, toplevel, before, pid=pid)
+
+    def menu_open_before(self, at, pid):
+        return self._log.menu_open_before(at, pid)
 
     @property
     def dispatch_lock(self):
@@ -2536,6 +2591,135 @@ def _wayland_effect_resolver(log):
     # would only slow them, so turn it off.
     r._EFFECT_WAIT = 0.0
     return r
+
+
+def test_a_menu_effect_outranks_the_geometry_name_in_the_final_pass():
+    # Measured on KDE: with a recovered pid to scope by, the hit-test
+    # confidently named the label UNDER the open menu, and the replayed
+    # script clicked that label -- no menu, no action. An open menu overlays
+    # whatever geometry found, and the tree carries no stacking to say so;
+    # the gained menu effect is the causal truth. The menu's own gained
+    # effect at 1000.0 is the earlier click that opened it: the override
+    # demands proof the menu predates the press (`menu_open_before`), since
+    # without it the same branch renamed menu OPENERS -- see the test below.
+    r = _wayland_effect_resolver(
+        FakeEffectLog(
+            [
+                _effect("Actions", "menu", 1000.0),
+                _effect("Do Thing", "menu item", 1000.5),
+            ]
+        )
+    )
+    under = ElementRef(role="label", name="fixture body", selectable=False)
+    ref = r.attribute_effect_final(1000.4, "Target", element=under, pid=77)
+    assert ref is not None
+    assert (ref.role, ref.name) == ("menu item", "Do Thing")
+
+
+def test_a_menu_opener_is_not_renamed_to_the_menu_it_opened():
+    # The other side of the override: a press whose menu effects BEGIN after
+    # it is the menu's opener -- a menu button, or the right click that put
+    # up a context menu -- and the gained menu effect in its span is the
+    # menu opening, not the press choosing from it. Renaming the opener
+    # serialized the menu item in the button's place, and the generator then
+    # waited for an item that only exists after the click it preceded.
+    r = _wayland_effect_resolver(FakeEffectLog([_effect("Actions", "menu", 1000.5)]))
+    opener = ElementRef(role="push button", name="Actions", selectable=False)
+    assert r.attribute_effect_final(1000.4, "Target", element=opener, pid=77) is None
+
+
+def test_a_coordinate_menu_opener_keeps_its_coordinate():
+    # Same rule with no hit-test name at all: a coordinate click that opened
+    # a menu replays correctly as the coordinate (it lands on the opener),
+    # and renaming it to the first item the opening focused would select an
+    # item the menu has not shown yet.
+    r = _wayland_effect_resolver(
+        FakeEffectLog([_effect("Do Thing", "menu item", 1000.5, selectable=True)])
+    )
+    assert r.attribute_effect_final(1000.4, "Target", element=None, pid=77) is None
+
+
+def test_a_chooser_press_with_prior_menu_activity_is_still_renamed():
+    # A press inside an already-open menu whose hit test found nothing: the
+    # popup's own earlier hover selections are the pid's most recent effects
+    # before the press, so the override stands and the item names the click.
+    r = _wayland_effect_resolver(
+        FakeEffectLog(
+            [
+                _effect("Do Thing", "menu item", 1000.1, selectable=True),
+                _effect("Do Thing", "menu item", 1000.5, selectable=True),
+            ]
+        )
+    )
+    ref = r.attribute_effect_final(1000.4, "Target", element=None, pid=77)
+    assert ref is not None
+    assert (ref.role, ref.name) == ("menu item", "Do Thing")
+
+
+def test_a_menu_named_click_is_not_relitigated_by_the_menu_branch():
+    # The live path already named a menu item; the override exists for
+    # geometry names, not for renaming one menu element to another.
+    r = _wayland_effect_resolver(
+        FakeEffectLog([_effect("Do Thing", "menu item", 1000.5)])
+    )
+    live = ElementRef(role="menu item", name="Do Thing", selectable=None)
+    assert r.attribute_effect_final(1000.4, "Target", element=live, pid=77) is None
+
+
+def test_a_selectable_row_is_not_stolen_by_its_own_context_menu():
+    # A right-click on an ALREADY selected row changes no state and fires no
+    # row effect, so the context menu's gained effect is the earliest in the
+    # span -- and must not steal the row's name.
+    r = _wayland_effect_resolver(FakeEffectLog([_effect("Context", "menu", 1000.5)]))
+    row = ElementRef(role="list item", name="Cherry", selectable=True)
+    assert r.attribute_effect_final(1000.4, "Target", element=row, pid=77) is None
+
+
+def test_a_combo_opener_keeps_its_own_attribution():
+    # `_revealed_popup_owner` names the combo deliberately: the opening
+    # press chose nothing, and the popup's first-item effect (focused the
+    # moment it opens) must not rename the opener to an item.
+    r = _wayland_effect_resolver(
+        FakeEffectLog([_effect("Norway", "menu item", 1000.5)])
+    )
+    combo = ElementRef(role="combo box", name="Country", selectable=False)
+    assert r.attribute_effect_final(1000.4, "Target", element=combo, pid=77) is None
+
+
+def test_a_settled_selection_is_untouchable_inside_the_final_pass():
+    # The gate that used to live at the caller: a selection the live path
+    # settled is upgraded never, relitigated never -- and it has to hold
+    # INSIDE the pass now that every click is passed through it.
+    r = _wayland_effect_resolver(
+        FakeEffectLog([_effect("Other", "list item", 1000.5, selectable=True)])
+    )
+    settled = ElementRef(role="list item", name="Cherry", selectable=True)
+    assert r.attribute_effect_final(1000.4, "Target", element=settled, pid=77) is None
+
+
+def test_a_titleless_popup_click_names_from_effects_by_pid():
+    # A Qt menu on Wayland GNOME hit-tests to a popup WindowRef with no
+    # title and no geometry, so the title key could never tie its effects
+    # back -- measured live, with the clicked menu item sitting named in
+    # the log 8ms after the press and the gate dropping it. The window's
+    # pid is the fallback key; see `AtspiEffectLog.nearest`.
+    r = _wayland_effect_resolver(
+        FakeEffectLog([_effect("Do Thing", "menu item", 1000.5)])
+    )
+    popup = WindowRef(title="", app_id="", pid=77)
+    ref = r._effect_element_in(popup, 1000.4)
+    assert ref is not None
+    assert (ref.role, ref.name) == ("menu item", "Do Thing")
+
+
+def test_a_titleless_window_with_another_pid_names_nothing():
+    # The fallback stays inside the one application the popup belongs to:
+    # another process's effect is never this click's.
+    r = _wayland_effect_resolver(
+        FakeEffectLog([_effect("Do Thing", "menu item", 1000.5)])
+    )
+    ref = r._effect_element_in(WindowRef(title="", app_id="", pid=12), 1000.4)
+    assert ref is None
 
 
 def test_wayland_click_names_a_tab_from_the_effect_log():
@@ -2588,7 +2772,7 @@ def test_wayland_effect_arriving_late_but_within_the_window_is_caught():
             self.dispatch_lock = threading.RLock()
             """Matching the real log, which the resolver locks against."""
 
-        def nearest(self, after, within, toplevel, before=None):
+        def nearest(self, after, within, toplevel, before=None, pid=None):
             self.calls += 1
             if self.calls < 3:  # the effect "arrives" only after a few polls
                 return None
@@ -3408,18 +3592,26 @@ def test_a_run_of_moves_in_one_window_looks_the_window_up_once():
     assert {target.window.geometry for target in targets} == {(100, 50, 800, 600)}
 
 
-def test_every_move_still_reads_the_origin_it_is_rendered_against():
-    # Caching the rectangle along with the identity would answer for where the
-    # window *used* to be. Every coordinate is an offset into that origin, so a
-    # window that moved has to be noticed exactly as it was before.
+def test_a_moved_origin_is_noticed_at_the_next_refresh(clock):
+    # The snapshot the lookup was made with answers motion while it is fresh,
+    # rectangle included: re-reading the rectangle per move was itself a live
+    # geometry() call, which on KDE's kdotool backend is a subprocess per
+    # motion event -- the recorder fell minutes behind the hand making the
+    # recording. A window that moved is rendered against an origin at most
+    # MOTION_TRUST_SECONDS old, the same bound stacking already accepts, and
+    # the next refresh reads where it is now.
     session = CountingSession(geometry=(100, 50, 800, 600))
     made = resolver(session)
     made.resolve_window(300, 200)
+    reads = session.geometry_reads
     session._geometry = (250, 50, 800, 600)
     target = made.resolve_window(300, 200)
+    # Inside the trust window: the snapshot answers, and no geometry is read.
+    assert target.window.geometry == (100, 50, 800, 600)
+    assert session.geometry_reads == reads
+    clock.advance(resolver_module.MOTION_TRUST_SECONDS)
+    target = made.resolve_window(300, 200)
     assert target.window.geometry == (250, 50, 800, 600)
-    assert session.window_lookups == 1
-    assert session.geometry_reads == 2
 
 
 def test_a_move_that_leaves_the_window_looks_it_up_again():
@@ -3433,14 +3625,15 @@ def test_a_move_that_leaves_the_window_looks_it_up_again():
     assert session.window_lookups == 2
 
 
-def test_a_window_that_moved_off_the_point_is_looked_up_again():
-    # The cached window no longer covers the point, so the answer is stale even
-    # though the identity is not: whatever is under the pointer now is the
-    # window the coordinate belongs to.
+def test_a_window_that_moved_off_the_point_is_looked_up_at_refresh(clock):
+    # Once the snapshot expires, the re-read rectangle no longer covers the
+    # point and the question is asked of the desktop again: whatever is under
+    # the pointer now is the window the coordinate belongs to.
     session = CountingSession(geometry=(100, 50, 800, 600))
     made = resolver(session)
     made.resolve_window(300, 200)
     session._geometry = (0, 0, 40, 40)
+    clock.advance(resolver_module.MOTION_TRUST_SECONDS)
     made.resolve_window(300, 200)
     assert session.window_lookups == 2
 
@@ -4189,6 +4382,39 @@ def test_a_drifting_title_stays_one_window():
     # One note per window, not one per title: an editor retitling on
     # every keystroke put eight near-identical notes in one header.
     assert sum("renamed itself" in w for w in made.warnings) == 1
+
+
+def test_a_recycled_handle_is_a_new_window_not_a_rename():
+    # pyguitest's own Window contract: a handle names one window only for
+    # that window's lifetime, and both X resource ids and Hyprland's heap
+    # addresses genuinely come back. Close an app and relaunch it during a
+    # recording and the new window can take the old handle: served from the
+    # identity cache, it got the dead window's pinned title, a bogus
+    # "renamed itself" warning, an unstable marking -- and every click was
+    # recorded under a title the window never had, so the generated
+    # wait_for_window matched nothing at replay. A changed pid starts the
+    # identity over.
+    session = FakeSession(window=Handled(1, title="Old - Editor", pid=100))
+    made = resolver(session)
+    first = made.resolve(1, 2)
+    assert first.window.title == "Old - Editor"
+    session.window = Handled(1, title="New - Viewer", pid=200)
+    second = made.resolve(1, 2)
+    assert second.window.title == "New - Viewer"
+    assert second.window.title_stable is True
+    assert not any("renamed itself" in w for w in made.warnings)
+
+
+def test_without_a_pid_a_recycled_handle_stays_undetectable():
+    # No evidence, no verdict: where the backend publishes no pid (kdotool,
+    # COSMIC) a changed title on the same handle still reads as a rename,
+    # which is the old behaviour and the honest one.
+    session = FakeSession(window=Handled(1, title="Old - Editor", pid=None))
+    made = resolver(session)
+    made.resolve(1, 2)
+    session.window = Handled(1, title="New - Viewer", pid=None)
+    second = made.resolve(1, 2)
+    assert second.window.title == "Old - Editor"
 
 
 def test_the_first_title_is_the_one_kept():
@@ -4994,7 +5220,7 @@ def test_the_dispatch_lock_is_handed_back_while_waiting_for_an_effect():
             self.dispatch_lock = threading.RLock()
             self.calls = 0
 
-        def nearest(self, after, within, toplevel, before=None):
+        def nearest(self, after, within, toplevel, before=None, pid=None):
             self.calls += 1
             # The resolver is now in the wait, holding the lock.
             polling.set()

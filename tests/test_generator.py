@@ -306,11 +306,19 @@ def test_select_wins_over_a_click_action_where_selecting_is_the_act(window, role
 @pytest.mark.needs_ruff
 def test_a_selectable_menu_item_still_clicks(window):
     # AT-SPI marks menu items SELECTABLE; selecting one only highlights it.
+    # And through the WAITING locator: UIA only has a popup's content while
+    # the popup is open, and a Win32 menu animates open after the click on
+    # its opener returns -- the read-once gui.menu_item raced it, measured
+    # flaky across two identical replays on Windows 10. Bounded, so a menu
+    # that never opens fails in seconds instead of hanging the script.
     item = ElementRef(
         role="menu item", name="Open", actions=("click",), selectable=True
     )
     source = render(Click(target=Target(x=1, y=2, window=window, element=item)))
-    assert 'gui.menu_item("Open").click()' in source
+    assert (
+        'gui.expect_element(role=Role.MENU_ITEM, name="Open", timeout=10).click()'
+        in source
+    )
     assert ".select()" not in source
 
 
@@ -1579,6 +1587,29 @@ class TestHowMuchOfTheScriptAimsAtElements:
             Scroll(timestamp=1.0, target=Target(x=300, y=300, window=window), dy=-2)
         )
         assert "of 1 pointer action" in summary
+
+    def test_generate_with_targeting_surfaces_the_same_tally(self, window):
+        # The report is the file's own numbers, surfaced for the CLI run
+        # summary: both come from the one tally `render` keeps, so the two
+        # can never disagree -- the CLI re-deriving the classification from
+        # target fields is exactly the second copy that went stale.
+        from pyguitest_recorder.generator import generate_with_targeting
+
+        recording = Recording(
+            events=[
+                self._named(window),
+                Click(timestamp=2.0, target=Target(x=300, y=300, window=window)),
+                Scroll(timestamp=3.0, target=Target(x=40, y=40), dy=1),
+            ]
+        )
+        source, report = generate_with_targeting(recording, GeneratorOptions())
+        assert (report.named, report.window_relative, report.absolute) == (1, 1, 1)
+        assert "1 (33%)" in source.replace("\n#     ", " ")
+        assert [(d.kind, d.shape) for d in report.degraded] == [
+            ("click", "window-relative"),
+            ("scroll", "absolute"),
+        ]
+        assert (report.degraded[0].x, report.degraded[0].y) == (300, 300)
 
     def test_travel_is_not_an_action(self, window):
         # A motion run is how the pointer got there, not something it did to
@@ -5153,9 +5184,14 @@ def test_a_lookup_is_scoped_to_the_window_it_was_recorded_in(window):
     )
     source = render(Click(target=Target(x=1, y=2, window=window, element=element)))
     assert window_scope("TortureTest") in double_quoted(source)
-    assert 'gui.menu_item("Help", within=torturetest)' in source
+    # [^)]* spans ruff's wrapping: the scoped call is long enough to split.
+    assert re.search(
+        r'gui\.expect_element\(\s*role=Role\.MENU_ITEM,\s*name="Help",'
+        r"\s*within=torturetest,\s*timeout=10\s*\)",
+        source,
+    )
     # The bare, desktop-wide lookup must not appear at all.
-    assert 'gui.menu_item("Help")' not in source
+    assert 'name="Help", timeout=10)' not in source
     assert validate(source) == []
 
 

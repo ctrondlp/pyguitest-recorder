@@ -57,8 +57,38 @@ class FakeResolver:
         self.focus_calls += 1
         return self.focus
 
+    def prime(self):
+        pass
+
     def close(self):
         pass
+
+    # -- the protocol's effect surface, at the floor -------------------------
+    # Declared because the normalizer now calls these directly rather than
+    # feature-sniffing them (one misspelled sniff silently disabled the
+    # deferred-effect pass); a fake that misses one is a fake that hides a
+    # protocol break.
+
+    def names_clicks_from_effects(self):
+        return False
+
+    def resolve_hover(self, x, y, screen=0, when=None):
+        """A rest resolves as a press does here; nothing to spend."""
+        return self.resolve(x, y, screen, when, spend=False)
+
+    def effect_attribution_stands(self, when, until):
+        return True
+
+    def effect_selection_stands(self, when, until):
+        return True
+
+    def attribute_effect_final(
+        self, when, title, *, until=None, element=None, pid=None
+    ):
+        return None
+
+    def element_text(self, target):
+        return None
 
 
 @pytest.fixture

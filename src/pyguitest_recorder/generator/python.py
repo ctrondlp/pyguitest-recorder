@@ -91,7 +91,7 @@ __all__ = [
     "ValidationError",
 ]
 
-PROFILE = "pyguitest-0.38"
+PROFILE = "pyguitest-0.39"
 """The API profile this generator targets, recorded in the output header.
 
 Bumped with the pyguitest whose surface the emitted calls were actually
@@ -234,9 +234,18 @@ claim about which pyguitest `validate()` checked the emitted calls against,
 and the suite now runs against 0.38.0, so leaving it at 0.37 would make the
 header name a release this output was no longer verified on. A step that
 buys nothing is still a step that happened.
+
+0.39 is the other kind -- a requirement, not a pairing step. This generator
+renders a recorded Super/Windows chord as send_keys' `#` sigil, and below
+0.39.0 that sigil resolved to the `Meta_L` keysym on the x11, eiinput and
+xdotool transports -- level 2 of the *Alt* key on a default XKB keymap, so
+a recorded Super+E replayed as Alt+E there and as the real Super key
+everywhere else. 0.39.0 makes `#` the Super key on every backend
+(confirmed on the wire: Super_L keycode 133 against Alt_L 64 on a live
+X11 session), which is the one meaning a recording can rely on.
 """
 
-FLOOR = "0.38.0"
+FLOOR = "0.39.0"
 """The oldest pyguitest a generated script replays correctly on every platform.
 
 What `--require-version` writes into a script (`_require_version_line`), and
@@ -629,6 +638,23 @@ def _replaces_the_value(event: TextInput) -> bool:
 _SELECT_ROLES = frozenset(
     {"page tab", "tree item", "list item", "table row", "table cell"}
 )
+
+# Roles that live inside a menu, whose presence is transient on Windows: UIA
+# only has a popup's content while the popup is open, and a Win32 menu
+# animates open after the click on its opener returns -- so the read-once
+# locator the other roles use raced it. Measured on Windows 10 19045, two
+# identical replays of one recording: run A clicked 'Do Thing', run B raised
+# ElementNotFound on the same line. AT-SPI is unaffected either way (it
+# publishes menu content statically, closed or open), and the waiting form
+# resolves immediately there -- so the wait costs nothing where the race
+# cannot happen.
+_MENU_ROLES = frozenset({"menu", "menu item", "check menu item", "radio menu item"})
+
+_MENU_WAIT = 10.0
+"""Seconds a generated script waits for a menu's content to appear.
+
+Bounded, unlike `expect_element`'s own default: a menu that never opens
+should fail the script in seconds, not hang it."""
 
 # Role value -> the Role enum member name, for readable output.
 _ROLE_CONSTANTS = {
@@ -1139,6 +1165,53 @@ identity from the accessibility layer, which pyguitest does not expose
 today -- see the PR #3 review thread this was flagged in."""
 
 
+@dataclass(frozen=True)
+class DegradedAim:
+    """One pointer action the rendered script aims by coordinates.
+
+    A `TargetingReport` detail line: which action, where, and why it is not
+    aimed at an element -- the resolver's own reason where no element could
+    be named, and the rendering's where one could (a drag or a scroll
+    replays through the pointer whatever it was recorded over, and absolute
+    mode renders every point as a screen pair).
+    """
+
+    shape: str
+    """`"window-relative"` or `"absolute"` -- the coordinate form the
+    rendering chose, by `_renders_window_relative`'s rule."""
+
+    kind: str
+    """The action's event kind: `"click"`, `"drag"` or `"scroll"`."""
+
+    x: int
+    y: int
+    """Where it was recorded, in screen coordinates."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class TargetingReport:
+    """How `render` aimed the finished file's pointer actions.
+
+    The same tally `_targeting_summary` writes into the generated script,
+    surfaced for the CLI's run summary: counted from the generator's own
+    rendering decisions (the named ladder, `_renders_window_relative`, the
+    locator mode) rather than re-derived from the recording's targets --
+    a summary that classified those itself was a second copy of the rules
+    and disagreed with the file it described: an element-bearing click under
+    absolute mode, and every drag and scroll, render as coordinates while a
+    target-field census called them named.
+    """
+
+    named: int
+    window_relative: int
+    absolute: int
+    degraded: tuple[DegradedAim, ...]
+    """Each coordinate-rendered action, in file order. Empty when every
+    pointer action was aimed at an element, and when there are none."""
+
+
 @dataclass
 class _State:
     """Mutable bookkeeping for one render pass."""
@@ -1300,6 +1373,10 @@ class _State:
     coordinate, while what decides whether this script survives a layout
     change is how much of it is named at all. See `_targeting_summary`.
     """
+
+    degraded: list[DegradedAim] = field(default_factory=list)
+    """One entry per action counted into `aimed_relative`/`aimed_absolute`,
+    in file order -- the detail half of `TargetingReport`."""
 
     waited_scopes: set[tuple[str, str]] = field(default_factory=set)
     """The ancestors whose *presence* the script has already waited for.
@@ -1871,9 +1948,24 @@ class PythonGenerator:
     """Turn a `Recording` into pyguitest source."""
 
     def __init__(self, options: GeneratorOptions | None = None) -> None:
-        """Build a generator with the given options, or the defaults."""
+        """Build a generator with the given options, or the defaults.
+
+        Deliberately no `_session_methods()` snapshot here: an earlier
+        version stored one that nothing read, so every construction paid an
+        `import pyguitest` plus a `dir(Session)` walk -- and worse, the
+        attribute read as the surface emitted calls are checked against,
+        inviting a new emission gate to be wired to a construction-time
+        snapshot that could disagree with the render-time reads the real
+        checks (`render`, `validate`) make.
+        """
         self.options = options or GeneratorOptions()
-        self._api = _session_methods()
+        self.targeting = TargetingReport(
+            named=0, window_relative=0, absolute=0, degraded=()
+        )
+        """How the most recent `render` aimed the file's pointer actions.
+
+        Empty until a render has run; `generate_with_targeting` is the
+        public way to get a source and its report in one call."""
 
     def render(self, recording: Recording) -> str:
         """Return the complete generated module for `recording`."""
@@ -1931,6 +2023,12 @@ class PythonGenerator:
             # note about which locator one click fell back to.
             state.warnings.insert(0, _NO_CHECKS)
         source = self._assemble(recording, state)
+        self.targeting = TargetingReport(
+            named=state.aimed_semantic,
+            window_relative=state.aimed_relative,
+            absolute=state.aimed_absolute,
+            degraded=tuple(state.degraded),
+        )
         return _format(source) if self.options.format_output else source
 
     def _emit_motion_run(self, run: _MotionRun, state: _State) -> None:
@@ -2186,9 +2284,9 @@ class PythonGenerator:
             # named action (it counted a refused action-route click and a
             # cancelled disclosure pair as "named" before this).
             if handled is True:
-                self._tally_aim(event.target, state, semantic=True)
+                self._tally_aim(event.target, state, kind=event.kind, semantic=True)
             return
-        self._tally_aim(event.target, state)
+        self._tally_aim(event.target, state, kind=event.kind)
         if state.bare_click_pending:
             state.capabilities.add("TIMING")
             self._comment(
@@ -2972,7 +3070,16 @@ class PythonGenerator:
         state.capabilities.update({"POINTER_MOVE", "POINTER_BUTTON", "TIMING"})
         button = "" if event.button == 1 else f", button={event.button}"
         if _dragged_its_own_window(event):
-            self._tally_aim(None, state)
+            self._tally_aim(
+                None,
+                state,
+                kind=event.kind,
+                anchor=event.start,
+                reason=(
+                    "this drag moved the window it began in, so its endpoints "
+                    "are screen coordinates"
+                ),
+            )
             self._comment(
                 "this drag moved the window it began in, so its endpoints are "
                 "screen coordinates rather than offsets into a window that "
@@ -2998,7 +3105,34 @@ class PythonGenerator:
             and self._renders_window_relative(event.end)
             and not route_screen
         )
-        self._tally_aim(event.start if relative else None, state)
+        if relative:
+            self._tally_aim(event.start, state, kind=event.kind)
+        else:
+            # The anchor is the end that FORCED the classification: a drag
+            # can start window-relative and end on bare coordinates, and
+            # reporting the start would name the wrong half of the gesture.
+            # Both ends surviving means the route alone pinned it.
+            anchor = next(
+                (
+                    t
+                    for t in (event.start, event.end)
+                    if not self._renders_window_relative(t)
+                ),
+                event.start,
+            )
+            route_only = self._renders_window_relative(anchor)
+            self._tally_aim(
+                None,
+                state,
+                kind=event.kind,
+                anchor=anchor,
+                reason=(
+                    "the recorded route crossed out of the drag's own window, "
+                    "so the whole gesture is written in screen coordinates"
+                    if route_only
+                    else None
+                ),
+            )
         state.lines.append(f"gui.drag(({start}), ({end}){button}{route})")
         state.pointer = end
 
@@ -3054,7 +3188,7 @@ class PythonGenerator:
         if not event.dx and not event.dy:
             return
         state.capabilities.update({"POINTER_MOVE", "POINTER_SCROLL"})
-        self._tally_aim(event.target, state)
+        self._tally_aim(event.target, state, kind=event.kind)
         self._move(event.target, state)
         parts = []
         if event.dx:
@@ -3302,18 +3436,7 @@ class PythonGenerator:
         name = self._window_var(window, state)
         if name == state.focused_window:
             return
-        state.capabilities.add("WINDOW_ACTIVATE")
-        state.lines.append(f"gui.focus_window({name})")
-        state.focused_window = name
-        # The same invalidation `_emit_windowactivate` does, for the same
-        # reason and after the same call: raising a window can move it, so
-        # a cached origin and a cached pointer position both stop being
-        # trustworthy here. Without this, a window-relative click after a
-        # focus switch reused the origin read before the window moved, and
-        # a stale `state.pointer` could suppress the move the click needed.
-        state.geometry_for = None
-        state.geometry_origin = None
-        state.pointer = None
+        self._focus_window(name, state)
 
     def _emit_keystroke(self, event: KeyStroke, state: _State) -> None:
         """Render a single key tap."""
@@ -3342,17 +3465,32 @@ class PythonGenerator:
             )
             return
         name = self._window_var(event.window, state)
+        self._focus_window(name, state)
+
+    def _focus_window(self, name: str, state: _State) -> None:
+        """Emit `gui.focus_window(name)` and invalidate what a raise moves.
+
+        One helper for `_emit_windowactivate` and `_focus_before_typing`,
+        because the invalidation set is the load-bearing half and used to be
+        edited twice: when the next cached-position field joins `_State`
+        (as `geometry_origin` and `pointer` each did), a copy that misses it
+        reintroduces the documented bug -- a window-relative click after a
+        focus switch reusing the origin read before the window moved, or a
+        stale pointer suppressing the move a click needed.
+
+        focus_window, not activate_window: it waits for the window to stop
+        moving, asks more than once, and confirms the request was honored.
+        The two callers are the only places a generated script should do
+        that -- where the recording says the person deliberately switched
+        windows, and immediately before typing -- rather than on every
+        window it happens to bind, which is what dismissed an open menu by
+        raising the desktop underneath it.
+        """
         state.capabilities.add("WINDOW_ACTIVATE")
-        # focus_window, not activate_window: it waits for the window to stop
-        # moving, asks more than once, and confirms the request was honored.
-        # This is the one place a generated script should do that -- where
-        # the recording says the person deliberately switched windows --
-        # rather than on every window it happens to bind, which is what
-        # dismissed an open menu by raising the desktop underneath it.
         state.lines.append(f"gui.focus_window({name})")
         state.focused_window = name
-        # Raising a window can move it, so both the cached origin and the
-        # pointer position stop being trustworthy here.
+        # Raising a window can move it, so neither the cached origin nor the
+        # pointer position is trustworthy past this line.
         state.geometry_for = None
         state.geometry_origin = None
         state.pointer = None
@@ -3547,6 +3685,19 @@ class PythonGenerator:
             return None
         state.capabilities.add("ELEMENT_TREE")
         scope = self._scope_for(element, state)
+        if element.role in _MENU_ROLES:
+            # The waiting locator, not the read-once one: see _MENU_ROLES.
+            args = self._role_arg(element.role, state)
+            if scope is None:
+                return (
+                    f"gui.expect_element({args}, "
+                    f"name={_literal(element.name)}, timeout={_MENU_WAIT:g})"
+                )
+            within = self._ancestor_var(scope, state)
+            return (
+                f"gui.expect_element({args}, name={_literal(element.name)}, "
+                f"within={within}, timeout={_MENU_WAIT:g})"
+            )
         if scope is None:
             sugar = _SUGAR.get(element.role)
             if sugar is not None:
@@ -3733,7 +3884,14 @@ class PythonGenerator:
         )
 
     def _tally_aim(
-        self, target: Target | None, state: _State, *, semantic: bool = False
+        self,
+        target: Target | None,
+        state: _State,
+        *,
+        kind: str,
+        semantic: bool = False,
+        anchor: Target | None = None,
+        reason: str | None = None,
     ) -> None:
         """Record how one pointer action was aimed. See `_State.aimed_semantic`.
 
@@ -3742,13 +3900,40 @@ class PythonGenerator:
         `_renders_window_relative` for everything else, including the drag
         that moved its own window (no window left to offset against, so it
         renders in screen coordinates and counts as one).
+
+        A coordinate-rendered action also leaves a `DegradedAim` behind for
+        the run summary, anchored at `anchor` where the caller names the end
+        that forced the classification (a drag's) and at the target itself
+        otherwise. `reason` is the caller's own why, where it has a better
+        one than the default: the resolver's reason off the target where no
+        element could be named, and "replays through the pointer" where one
+        could -- a named element on a drag, a scroll, a right click or an
+        absolute-mode run does not make the rendered call aim at it.
         """
         if semantic:
             state.aimed_semantic += 1
-        elif target is not None and self._renders_window_relative(target):
+            return
+        if target is not None and self._renders_window_relative(target):
             state.aimed_relative += 1
+            shape = "window-relative"
         else:
             state.aimed_absolute += 1
+            shape = "absolute"
+        at = anchor if anchor is not None else target
+        if at is None:  # pragma: no cover - every caller passes one of the two
+            return
+        if reason is None:
+            if at.element is not None:
+                named = f" {at.element.name!r}" if at.element.name else ""
+                reason = (
+                    f"recorded on {at.element.role}{named}, which this "
+                    f"{kind} replays through the pointer"
+                )
+            else:
+                reason = at.reason or "no element could be named at that point"
+        state.degraded.append(
+            DegradedAim(shape=shape, kind=kind, x=at.x, y=at.y, reason=reason)
+        )
 
     def _point(self, target: Target, state: _State) -> str:
         """Render a coordinate pair, window-relative where that is possible."""
@@ -4744,6 +4929,19 @@ def _public_names(attribute: str) -> frozenset[str]:
 def generate(recording: Recording, options: GeneratorOptions | None = None) -> str:
     """Render `recording` as pyguitest source."""
     return PythonGenerator(options).render(recording)
+
+
+def generate_with_targeting(
+    recording: Recording, options: GeneratorOptions | None = None
+) -> tuple[str, TargetingReport]:
+    """Render `recording`, and say how its pointer actions were aimed.
+
+    The report carries the generator's own rendering decisions, which is the
+    one honest source for a summary of them -- see `TargetingReport`.
+    """
+    generator = PythonGenerator(options)
+    source = generator.render(recording)
+    return source, generator.targeting
 
 
 def validate(source: str) -> list[str]:

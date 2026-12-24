@@ -30,6 +30,7 @@ __all__ = [
     "RawKind",
     "CaptureBackend",
     "CaptureUnavailable",
+    "drain_from",
     "pending_from",
 ]
 
@@ -148,6 +149,24 @@ class CaptureBackend(Protocol):
 
     name: str
 
+    needs_cooperative_stop: bool
+    """Whether an async exception can kill this backend's consuming thread.
+
+    True for a backend whose consumer keeps unprotected per-call state an
+    exception delivered mid-request corrupts -- python-xlib's XRecord
+    connection is the measured case: interrupted mid-request, it believes
+    another thread is still receiving, and the tail collection that reuses
+    the connection spins forever (a recording that would not stop 90
+    seconds after SIGTERM). The Recorder reads this to decide whether an
+    interrupt must ask for a stop the way the stop key does, from another
+    thread, rather than raise into `run` -- by attribute rather than by
+    backend *name*, the same shape `pending`/`stop_pressed_at` take, so a
+    future backend with the same fragile consumer (a second X-based
+    capture, a D-Bus-pumping one with per-call connection state) declares
+    it next to the consumer that needs it instead of waiting for the
+    shared Recorder to learn its name.
+    """
+
     def start(self) -> None:
         """Begin capturing. Raises CaptureUnavailable if it cannot."""
 
@@ -217,3 +236,44 @@ def pending_from(source: queue.Queue[Any]) -> list[RawEvent]:
     with source.mutex:
         queued = list(source.queue)
     return [item for item in queued if isinstance(item, RawEvent)]
+
+
+def drain_from(source: queue.Queue[Any], sentinel: Any) -> Iterator[RawEvent]:
+    """`CaptureBackend.drain` over a backend's own event queue.
+
+    Yields what capture has already delivered, without waiting for more.
+    The queue is read once, up to the size it had when the first event was
+    asked for -- this is a generator, so `qsize()` runs at the first
+    `next()` rather than at the call. That bound is what ends an
+    interrupted run at the interrupt: draining until `Empty` absorbed
+    post-interrupt input for as long as input kept coming (measured against
+    live evdev with a producer still typing: bounded, 402 events in 1.49s
+    and the rest left in the queue; unbounded, 5043 events and still going
+    at a 16s safety cutoff).
+
+    `sentinel` is the backend's own end-of-stream marker, put back rather
+    than swallowed so a reader that calls `events` afterwards still
+    terminates. An error the pump queued is skipped: `events` raises it,
+    but here the run is already over and this exists to salvage what
+    arrived before the failure -- raising would throw away the events
+    queued behind it, which are the point.
+
+    Shared for `pending_from`'s reason: all four backends keep a plain
+    `queue.Queue`, and what an interrupted recording salvages has to mean
+    the same thing on each. The four hand copies had already diverged --
+    three byte-identical, and the wayland one with its own sentinel
+    spelling and no error-skip branch -- so a fix to the bound or the
+    re-queue made in one file left the other platforms salvaging a
+    different tail.
+    """
+    for _ in range(source.qsize()):
+        try:
+            item = source.get_nowait()
+        except queue.Empty:  # pragma: no cover - qsize raced a consumer
+            return
+        if item is sentinel:
+            source.put(sentinel)
+            return
+        if isinstance(item, Exception):
+            continue
+        yield item

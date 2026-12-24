@@ -344,8 +344,15 @@ dependencies = [
     # menu bar, a tooltip resolved under the pointer), so a script that names
     # one of those roles needs 0.29.0 and `validate()` against an older
     # pyguitest would reject it -- the floor earns its move rather than only
-    # pairing with the profile.
-    "pyguitest>=0.38.0",
+    # pairing with the profile. 0.39.0 is a requirement again, and of the
+    # sharpest kind: this generator renders a recorded Super/Windows chord
+    # as send_keys' `#` sigil, which below 0.39.0 resolved to `Meta_L` on
+    # the x11, eiinput and xdotool transports -- the Alt key on a default
+    # XKB keymap -- so a recorded Super+E replayed as Alt+E there and as
+    # the real Super key everywhere else: one generated line, two different
+    # chords, and `validate()` can never catch it. 0.39.0 makes `#` the
+    # Super key on every backend.
+    "pyguitest>=0.39.0",
     # tomllib is 3.11+; 3.10 reads the configuration file through tomli.
     "tomli>=2.0; python_version < '3.11'",
 ]

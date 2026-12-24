@@ -34,6 +34,111 @@ def test_nearest_binds_an_effect_just_after_the_press():
     assert got is not None and got.name == "Choosers"
 
 
+def test_nearest_matches_by_pid_where_the_toplevel_is_empty():
+    # The titleless-popup fallback: a Qt menu on Wayland GNOME hit-tests to
+    # a WindowRef with no title, so the title key could never tie its
+    # effects back. Pid matching never crosses applications (titles can),
+    # and an empty toplevel with no pid matches nothing at all.
+    log = AtspiEffectLog()
+    _put(log, at=1000.3, name="Do Thing", role="menu item", pid=42)
+    got = log.nearest(after=1000.2, within=0.6, toplevel="", pid=42)
+    assert got is not None and got.name == "Do Thing"
+    assert log.nearest(after=1000.2, within=0.6, toplevel="", pid=7) is None
+    assert log.nearest(after=1000.2, within=0.6, toplevel="") is None
+
+
+def test_a_matching_title_wins_before_pid_is_consulted():
+    # Title first: it ties the effect to the one window, where a pid reaches
+    # every window of the app. Only a title that matches NOTHING falls back.
+    log = AtspiEffectLog()
+    _put(log, at=1000.3, name="Right", role="push button", toplevel="Target", pid=42)
+    _put(
+        log, at=1000.25, name="Other", role="push button", toplevel="Elsewhere", pid=42
+    )
+    got = log.nearest(after=1000.2, within=0.6, toplevel="Target", pid=42)
+    assert got is not None and got.name == "Right"
+
+
+def test_menu_open_before_reads_the_pids_most_recent_effect():
+    # The application's last pre-press effect decides: a menu's gained effect
+    # (or a hover selection inside it) means the popup predates the press,
+    # and an ordinary widget's means no menu was up -- an open menu grabs its
+    # application's input, so nothing else of its fires in between.
+    log = AtspiEffectLog()
+    _put(log, at=1000.0, name="Actions", role="menu")
+    assert log.menu_open_before(1000.4, pid=77)
+    _put(log, at=1000.2, name="Save", role="push button")
+    assert not log.menu_open_before(1000.4, pid=77)
+
+
+def test_menu_open_before_is_strictly_before_and_pid_scoped():
+    log = AtspiEffectLog()
+    # The press's own instant belongs to its reactions, not to the past.
+    _put(log, at=1000.4, name="Actions", role="menu")
+    assert not log.menu_open_before(1000.4, pid=77)
+    # Another application's open menu says nothing about this pid's, and no
+    # pid at all is no evidence -- the caller keeps the hit test's answer.
+    _put(log, at=1000.1, name="Other Menu", role="menu", pid=42)
+    assert not log.menu_open_before(1000.4, pid=77)
+    assert not log.menu_open_before(1000.4, pid=None)
+    assert log.menu_open_before(1000.4, pid=42)
+
+
+def test_menu_open_evidence_survives_ring_eviction():
+    # The ring is a memory bound, not the attribution record: a menu left
+    # open while OTHER applications log maxlen effects has its opening
+    # effect evicted, and the ring scan then finds nothing of this pid's --
+    # which is no evidence, not evidence of no menu. The identified trail
+    # (`_menu_seen`) answers instead. The call order here is production's:
+    # the opener's attribution identified the menu effect (noting it), the
+    # flood evicted it, the chooser's `nearest` identifies its own
+    # post-press item first, and only then does the gate ask about the
+    # moment before the press -- a newest-wins record would by then hold
+    # the post-press answer.
+    log = AtspiEffectLog()
+    _put(log, at=1000.0, name="Actions", role="menu")
+    # The opener's own span query is what identifies (and notes) it.
+    assert log.nearest(after=999.9, within=0.6, toplevel="Target") is not None
+    for i in range(300):  # maxlen 256: the menu effect is evicted
+        _put(log, at=1001.0 + i * 0.001, name="Noise", role="push button", pid=42)
+    _put(log, at=1002.0, name="Do Thing", role="menu item", selectable=True)
+    assert log.nearest(after=1001.9, within=0.6, toplevel="Target") is not None
+    assert log.menu_open_before(1001.9, pid=77)
+    # Dismissal: once the application reacts with something that is not a
+    # menu, later presses are not under one.
+    _put(log, at=1003.0, name="Save", role="push button")
+    assert log.nearest(after=1002.9, within=0.6, toplevel="Target") is not None
+    assert not log.menu_open_before(1003.5, pid=77)
+
+
+def test_a_stale_title_falls_back_to_pid():
+    # The retitle shape, measured live: the very click being named changed
+    # the window's title (a menu action; a Save clearing the dirty marker),
+    # so the recorded title matches no effect's live ancestry ever again.
+    log = AtspiEffectLog()
+    _put(log, at=1000.3, name="Do Thing", role="menu item", toplevel="Doc-DONE", pid=42)
+    got = log.nearest(after=1000.2, within=0.6, toplevel="Doc", pid=42)
+    assert got is not None and got.name == "Do Thing"
+    assert log.nearest(after=1000.2, within=0.6, toplevel="Doc", pid=7) is None
+    # Strictly pid-verified: a lagging pump stamps effects at delivery, so
+    # another application's backlog can land inside this press's window and
+    # only the pid tells the two apart. With no pid at all (a pid-less
+    # window backend whose tree recovery also failed), the rescue stays off
+    # and the click keeps its coordinate.
+    assert log.nearest(after=1000.2, within=0.6, toplevel="Doc", pid=None) is None
+
+
+def test_the_stale_title_rescue_takes_menu_effects_only():
+    # The narrowing that keeps the window scoping honest: the same app's
+    # OTHER window can fire an unrelated focus/selection inside the press's
+    # span, and a blanket pid rescue would hand its name to this click. A
+    # list item is exactly that hazard; a menu effect cannot plausibly be
+    # the other window's.
+    log = AtspiEffectLog()
+    _put(log, at=1000.3, name="Elsewhere", role="list item", toplevel="Other", pid=42)
+    assert log.nearest(after=1000.2, within=0.6, toplevel="Target", pid=42) is None
+
+
 def test_nearest_takes_the_earliest_in_the_window():
     # The first reaction to the press is the target; later effects are its
     # consequences (a tab selected, then its first child focused).
@@ -220,6 +325,20 @@ def test_on_event_leaves_a_focus_effect_not_selectable():
     assert log._effects[0].selectable is False
 
 
+def test_on_event_discards_a_state_loss():
+    # A state LOST is never the reaction that names a press. Measured live
+    # on GNOME/Qt: choosing from a menu defocuses the menu's opener in the
+    # press's own instant, and that defocus (detail1=0, source 'Actions')
+    # outran the chosen item's own focus in the earliest-wins pick -- the
+    # click was named as its menu's OPENER and the replay re-opened the
+    # menu instead of choosing from it.
+    log = AtspiEffectLog()
+    opener = _FakeAccessible("Actions", "menu item")
+    log._on_event(_FakeAtspiEvent("object:state-changed:focused", opener, detail1=0))
+    log._on_event(_FakeAtspiEvent("object:state-changed:pressed", opener, detail1=0))
+    assert not log._effects
+
+
 def test_start_degrades_to_false_when_atspi_cannot_initialise(monkeypatch):
     """A dead accessibility bus must leave clicks on coordinates, not raise.
 
@@ -336,26 +455,33 @@ def test_one_failed_slice_does_not_end_the_pump():
     assert len(calls) >= 3, "the pump gave up after a single failed slice"
 
 
-def test_the_listener_records_the_source_instead_of_walking_it():
-    """The fix's own site: `_on_event` must not climb the ancestry.
+def test_the_listener_records_the_source_and_reads_nothing_off_it():
+    """The fix's own site: `_on_event` must not touch the accessible at all.
 
-    The test below pins that `nearest` walks lazily; this pins that the
-    listener does not walk at all, which is where the cost was. An effect it
-    records carries an empty `toplevel` and its source, for `_toplevel_of` to
-    resolve if anything ever asks.
+    First the ancestry walk moved to `nearest` (its cost was ~8.3s of a
+    measured 9.5s slowdown), and then the three identity reads followed it:
+    name, role and pid are three synchronous AT-SPI round trips, paid per
+    delivered event for every focus and selection change on the desktop,
+    under the dispatch lock the consuming thread needs -- the remaining
+    bulk of the overhead (the log still doubled a concurrent desktop-wide
+    query, 2.4s against 1.2s). An effect the listener records carries only
+    its source, stamp and selection kind; `_identify`/`_toplevel_of` fill
+    the rest for the handful of candidates a click actually consults.
     """
 
     class _Widget:
-        role_reads = 0
+        reads = 0
 
-        def get_name(self):
+        def get_name(self):  # pragma: no cover - a read here is the defect
+            type(self).reads += 1
             return "Confirm"
 
-        def get_role_name(self):
-            type(self).role_reads += 1
+        def get_role_name(self):  # pragma: no cover - ditto
+            type(self).reads += 1
             return "push button"
 
-        def get_process_id(self):
+        def get_process_id(self):  # pragma: no cover - ditto
+            type(self).reads += 1
             return 99
 
         def get_parent(self):  # pragma: no cover - a walk here is the defect
@@ -367,13 +493,85 @@ def test_the_listener_records_the_source_instead_of_walking_it():
 
     assert len(log._effects) == 1
     effect = log._effects[0]
-    assert effect.name == "Confirm"
+    assert _Widget.reads == 0, (
+        f"the listener made {_Widget.reads} synchronous read(s) off the "
+        f"accessible -- identity belongs to `nearest`'s candidates"
+    )
+    assert not effect.identified
+    assert effect.name == "" and effect.role == "" and effect.pid is None
     assert effect.toplevel == "", "the listener resolved the window ancestry"
     assert effect.source is widget, "the source was not kept for later"
-    assert _Widget.role_reads == 1, (
-        f"the widget's role was read {_Widget.role_reads} times -- more than "
-        f"the effect's own field needs, so something walked"
-    )
+
+
+def test_identity_is_read_once_per_candidate_in_nearest():
+    """`_identify` fills name/role/pid lazily, once, like `_toplevel_of`."""
+
+    class _Widget:
+        reads = 0
+
+        def __init__(self):
+            self._parent = None
+
+        def get_name(self):
+            type(self).reads += 1
+            return "Confirm"
+
+        def get_role_name(self):
+            type(self).reads += 1
+            return "push button"
+
+        def get_process_id(self):
+            type(self).reads += 1
+            return 99
+
+        def get_parent(self):
+            return self._parent
+
+    widget = _Widget()
+    log = AtspiEffectLog()
+    log._on_event(type("E", (), {"source": widget, "type": "focus:"})())
+    # Pinned before any window is asked: `_on_event` stamps the real
+    # monotonic clock, and a host ~16.5 minutes after boot reads inside
+    # [990.0, 990.6] -- the out-of-window probe below then flaked once,
+    # unreproducibly, by actually being in the window.
+    effect = log._effects[0]
+    object.__setattr__(effect, "at", 1000.0)
+    object.__setattr__(effect, "toplevel", "App")
+    # Out of the asked window: identity is never read at all.
+    assert log.nearest(after=990.0, within=0.6, toplevel="App") is None
+    assert _Widget.reads == 0
+    # In the window: read once, remembered, and a second ask costs nothing.
+    assert log.nearest(after=1000.0, within=0.6, toplevel="App") is not None
+    first = _Widget.reads
+    assert first == 3
+    assert log.nearest(after=1000.0, within=0.6, toplevel="App") is not None
+    assert _Widget.reads == first
+
+
+def test_a_source_that_stopped_answering_is_not_retried():
+    """A reaped accessible names nothing, once -- and stays that way."""
+
+    class _Gone:
+        reads = 0
+
+        def get_name(self):
+            type(self).reads += 1
+            raise RuntimeError("reaped")
+
+        def get_role_name(self):  # pragma: no cover - never reached
+            return ""
+
+        def get_process_id(self):  # pragma: no cover - never reached
+            return None
+
+    log = AtspiEffectLog()
+    log._on_event(type("E", (), {"source": _Gone(), "type": "focus:"})())
+    effect = log._effects[0]
+    object.__setattr__(effect, "at", 1000.0)
+    assert log.nearest(after=1000.0, within=0.6, toplevel="App") is None
+    assert _Gone.reads == 1
+    assert log.nearest(after=1000.0, within=0.6, toplevel="App") is None
+    assert _Gone.reads == 1, "a failed identity read was retried"
 
 
 def test_the_window_ancestry_is_walked_only_for_a_candidate():

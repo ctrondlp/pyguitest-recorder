@@ -553,9 +553,15 @@ class TestKeyVocabulary:
         vocab = _KeyVocabulary()
         assert vocab.name(vocab._vk["VK_A"], extended=False) == "a"
 
-    def test_an_unnamed_code_falls_back_to_hex(self):
+    def test_an_unnamed_code_is_unnamed_not_a_hex_spelling(self):
+        # "" is the macOS backend's answer to the same gap and the one
+        # `RawEvent.keysym`'s contract allows: a hex spelling like "0xfe"
+        # is in no replay backend's vocabulary and, being non-empty, slipped
+        # past the normalizer's unnamed-key guard -- the script carried
+        # `gui.tap_key('0xfe')` and raised `unknown key name` mid-run, where
+        # the empty spelling degrades to the guard's explanatory comment.
         vocab = _KeyVocabulary()
-        assert vocab.name(0xFE, extended=False) == "0xfe"
+        assert vocab.name(0xFE, extended=False) == ""
 
     def test_modifier_names_match_what_normalize_pys_modifiers_dict_expects(self):
         # The one thing this table exists for: analyzer/normalize.py's

@@ -3,6 +3,286 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
+## [0.28.0] — 2026-12-22
+
+The pyguitest floor and `PROFILE` move to **0.39.0 / pyguitest-0.39**, and
+this step is a requirement rather than a pairing one: the `#` sigil this
+generator renders a recorded Super/Windows chord into resolved to `Meta_L`
+below 0.39.0 on the x11, eiinput and xdotool transports -- the Alt key on a
+default XKB keymap -- so a recorded Super+E replayed as Alt+E there and as
+the real Super key on every other backend. One generated line, two
+different chords, invisible to `validate()`; 0.39.0 makes `#` the Super key
+everywhere (confirmed on the wire on live X11 and BSD sessions).
+
+### Added
+
+- **The run summary reports locator quality and whether any checks were
+  recorded.** The summary said how many events a recording held and never
+  how well they resolved, so the one fact that decides whether a recording
+  is worth keeping -- how many actions degraded to a coordinate -- was only
+  discoverable by reading the generated script. It now counts the pointer
+  actions as named, window-relative or absolute, names each degraded one
+  with its why (the resolver's own recorded reason where no element could
+  be named), and states how many checks were recorded -- or says plainly
+  that none were, since a recording without one replays the workflow
+  without verifying its outcome, and points at `--check-key`; a
+  shortcut-only recording gets the notice too, a `HotKey` being as much a
+  replay as a click. The counts are the generator's own rendering
+  decisions, surfaced from the same tally the script's targeting footer
+  prints (CodeRabbit caught the first version re-deriving them from the
+  recording's target fields, which called an element-bearing drag, scroll
+  or `--absolute-coordinates` click "named" while the file aimed it
+  through the pointer). Counts, not a portability claim: a named locator
+  can still be duplicated, localized or absent on another machine.
+- **`scripts/wayland-live-capture-check.py`: the Wayland counterpart of
+  the X11, win32 and macOS live checks**, and the last platform to get
+  one. The whole pipeline -- capture below the compositor, normalize,
+  generate, validate, replay -- runs against a real GTK3 probe
+  (`scripts/gtk3_wayland_probe.py`), and the replay is held to
+  consequences (the menu action retitles the probe, the button flips a
+  label), not to whether it raised. Every pointer action that kept a
+  coordinate is printed with the recorder's own reason. It drives the
+  probe with its own uinput device (on a wtype-ranked session,
+  `gui.type_text` injects through the virtual-keyboard protocol, which
+  evdev capture cannot see) and chooses the menu item with Down+Enter (a
+  popup's geometry is unknowable from outside -- COSMIC refuses its
+  extents typed, and pyguitest 0.39.0 refuses GTK's overlay-space answer
+  the same way). Validated green on GNOME, KDE and COSMIC.
+
+### Fixed
+
+- **An absolute device with a flat axis no longer takes `start()` down with
+  a `ZeroDivisionError`.** `_learn_abs_range` checked that ABS_X spanned
+  something and not that ABS_Y did, then seeded the pointer by scaling both
+  -- and a range is a divisor, so an axis whose `max` equals its `min` is a
+  division by zero rather than a narrow range. A device reporting a real X
+  range and a degenerate Y therefore crashed the evdev backend's startup
+  before a single device had been read, with a bare arithmetic error in
+  place of a typed `CaptureUnavailable`; one arriving on a mid-recording
+  rescan ended the capture early through the reader thread's own
+  `except` instead. Both axes are now required to span something, and a
+  device that fails the check keeps raw device units rather than being
+  scaled -- the same answer an unknown screen size already gets. The
+  absolute-pointer predicate `choose_backend` consults carried the same
+  one-axis asymmetry and now matches.
+- **A click inside a popup names its element from the effect log by pid.**
+  The effect pass tied effects to clicks by window title alone, which two
+  live-measured shapes on Wayland GNOME can never satisfy: a Qt menu
+  hit-tests to a popup surface (a WindowRef with no title and no geometry),
+  and a menu action that retitles its own window (a Save clearing the dirty
+  marker is the everyday case) makes the recorded title match no effect's
+  live ancestry ever again -- in both, the clicked menu item sat in the
+  log, correctly named 8ms after the press, and was dropped, so the click
+  rendered as a window-relative coordinate. A titleless window now matches
+  effects by the window's pid (never crossing applications, no ancestry
+  walk), and a title that matches nothing falls back to pid for MENU-role
+  effects only -- the narrowing that keeps the same application's second
+  window from lending an unrelated focus or selection to this click. The
+  rescue is strictly pid-verified (a lagging pump stamps effects at
+  delivery, so another application's backlog can land inside this press's
+  window, and only the pid tells the two apart): where the window backend
+  publishes no pid (KWin, COSMIC), the resolver recovers one from the
+  accessible tree -- the same unique-caption lookup that already scopes
+  coordinate searches there -- and writes it onto the recorded WindowRef,
+  which is also what lets such a click defer to the next-press boundary
+  check at all. No pid means no rescue, and the click keeps its coordinate.
+- **A gained menu effect outranks a geometry name.** An open menu overlays
+  whatever the scoped hit-test found beneath it, and the accessible tree
+  carries no stacking to say so: measured on KDE, a pid-scoped lookup
+  confidently named the label UNDER the open menu, and the replayed script
+  clicked that label -- no menu, no action. The post-capture pass now sees
+  every click (a live-settled selection stays untouchable inside it), and
+  a menu-role effect that fired for the press replaces a non-menu geometry
+  name. Three names are never overridden: a menu-role element, a combo box
+  (the opener is attributed deliberately -- the opening press chose
+  nothing), and a selectable element -- a right-click on an ALREADY
+  selected row changes no state and fires no row effect, so the context
+  menu's own gained effect would otherwise be the earliest in the span and
+  steal the row's name; `nearest`'s earliest-effect rule covers the
+  not-yet-selected row, whose own effect precedes its context menu's. And
+  the override demands proof the menu PREDATES the press (the pid's most
+  recent effect before it is a menu's -- an open menu grabs its
+  application's input, so nothing else of its fires meanwhile): a press
+  whose menu effects only begin after it is that menu's OPENER -- a menu
+  button, or the right click that put up a context menu -- and the menu
+  gaining inside its span is the menu opening, not the press choosing from
+  it (CodeRabbit caught it). Renaming the opener serialized the menu item
+  in the button's place, and the generator then waited on an item that
+  only exists after the click it was emitted ahead of. The predates-the-
+  press evidence survives the effect ring's eviction too (CodeRabbit,
+  round two): the ring is a memory bound, and a menu left open while
+  other applications logged 256 effects lost its opening effect to it --
+  so every identified effect also lands in a per-pid, stamp-ordered trail
+  (`_menu_seen`) the gate falls back on when the ring scan comes up
+  empty, kept as a trail rather than a newest-wins cell because `nearest`
+  identifies a press's own post-press reactions before the gate asks
+  about the moment before it.
+- **A state LOST is no longer logged as an effect.** The effect listener
+  checked `detail1` for `state-changed:selected` but not for `focused` or
+  `pressed`, so a widget LOSING a state was recorded as if it had reacted
+  to the press -- and choosing from a menu defocuses the menu's opener in
+  the press's own instant, so that defocus outran the chosen item's own
+  focus in the earliest-effect pick: measured live on GNOME/Qt, the click
+  was named as its own menu's OPENER ('Actions', not 'Do Thing') and the
+  replayed script re-opened the menu instead of choosing from it. Every
+  state change now counts only when gained; bare `focus:` is gain-only by
+  definition and unchanged.
+- **A recorded menu click replays through the waiting locator.** UIA only
+  has a popup's content while the popup is open, and a Win32 menu animates
+  open after the click on its opener returns -- so the generated script's
+  read-once `gui.menu_item(...)` raced it: two identical replays of one
+  recording on Windows 10, one clicked 'Do Thing', the other raised
+  ElementNotFound on the same line. Menu-role locators (menu, menu item,
+  check/radio menu item) now render as
+  `gui.expect_element(..., timeout=10)` -- bounded, so a menu that never
+  opens fails in seconds rather than hanging -- and AT-SPI sessions, which
+  publish menu content statically, resolve it immediately as before.
+- **A device that vanishes mid-hold no longer leaves its keys pressed in
+  the recording.** The kernel's input core never delivers removal releases
+  to an evdev reader -- the fd just answers ENODEV (measured live on
+  Ubuntu 26.10) -- while the compositor's libinput synthesizes them, so a
+  modifier pressed on a device whose creator then exited stayed down for
+  the recording's whole remaining length: the desktop typed a plain x
+  where the recording claimed ctrl+x, chording every later keystroke from
+  every other device. The wayland backend now synthesizes the same
+  releases libinput does when it drops a departed device -- keys and held
+  pointer buttons both, through the same path the SYN_DROPPED resync uses
+  -- and the recording carries a note saying so. Only for codes no OTHER
+  device still holds (CodeRabbit caught it): a seat's logical state is the
+  union over its devices, and with two keyboards holding Ctrl the release
+  emitted anyway dropped Ctrl from the normalizer's shared modifier set
+  while the surviving keyboard still held it -- the very next Ctrl+X
+  recorded as a plain x. The synthesized stamps are `time.monotonic()`
+  unconditionally, too: they are made locally at that moment and go
+  through `_decode_key` directly, past the realtime rebase in `_decode`,
+  so picking `time.time()` for a device whose EVIOCSCLOCKID was refused
+  put an epoch stamp into a monotonic stream and the decades between the
+  clocks rendered as one long `gui.wait(...)`. The removal path also
+  drains the surviving devices' kernel buffers BEFORE synthesizing
+  (CodeRabbit, round two): the consumer takes the queue in arrival order,
+  so a release queued first outran an older keystroke still buffered on
+  another keyboard -- an X typed under the departed Ctrl decoded after
+  Ctrl's release, the chord recorded as the plain x the desktop never
+  saw. And the note's count is taken before the release loop drains the
+  held set it reports on, which had it saying "still held 0". The drain
+  order's own residual is admitted rather than repaired (round three): a
+  keystroke typed after the desktop had already dropped the departed
+  keys but before the reader's next pass noticed the removal drains
+  ahead of the synthesized releases too, and the fds carry no removal
+  time to split the two cases -- so when the drain read anything while
+  the departed device still held keys the seat lost, the note says those
+  events may be recorded under a hold the desktop no longer had.
+- **`--exclude` keeps a drag's whole path out of the recording, not just
+  its endpoints.** With `record_motion` on, a drag between two public
+  windows whose route crossed an excluded one passed the check on its
+  endpoints alone -- the route's own waypoints carry window attributions,
+  so the private window's title landed in `session.json` and its points
+  rendered as `via=[...]` in the generated script: the exact window the
+  user asked to keep out. `windows_of` now reads the route too, so any
+  window a gesture touched excludes it.
+- **A restarted `Recorder` can be stopped again.** `stop()` latches itself
+  so a second stop is a no-op, but `start()` never reset the latch -- and
+  `start()`'s own failure path calls `stop()` -- so a reused Recorder
+  (public API) whose second recording ran could never be stopped: `run()`
+  read the stale flag, never claimed the context, and every later
+  `stop()`/`__exit__` returned at the guard with the capture backend still
+  recording input and the session and effect log never closed. A fresh
+  `start()` now begins a fresh lifecycle -- and that includes the
+  `abandon_tail()` latch, the same shape of flag: set by a second interrupt
+  and never cleared, it broke a reused Recorder's next recording off after
+  its first absorbed event, with a false "interrupted a second time" note
+  about a recording nobody interrupted. The recording itself is lifecycle
+  state too: its environment was already rebuilt per start, but the event
+  list rode along, so the second recording opened with the first one's
+  events in it -- and so are the per-run tallies the end-of-run notes
+  read (worst lag, injected keys, excluded events), which otherwise wrote
+  recording A's notes into recording B.
+- **Restarting the AT-SPI effect log cannot resurrect a superseded
+  worker.** A worker parked on the dispatch lock behind a long resolve
+  could outlive `stop()`'s bounded waits; `start()` then cleared the stop
+  flag before the worker ever observed it, so it woke under the new
+  generation, pumped forever, never ran the listener cleanup `stop()` had
+  deferred to it -- six listeners registered for the life of the process,
+  every effect appended twice. The pump is now generation-aware (a
+  superseded worker exits whatever the flag says, as its cleanup path
+  already did) and `start()` refuses over a still-live predecessor, the
+  same guard the capture backends keep.
+- **The effect log reads a widget's identity only for the effects a click
+  actually consults.** The listener paid three synchronous AT-SPI round
+  trips (name, role, pid) per delivered focus/selection event from every
+  application on the desktop, under the dispatch lock the consuming thread
+  needs -- the bulk of what remained after the ancestry walk moved out
+  (measured: the log still doubled a concurrent desktop-wide query, 2.4s
+  against 1.2s). Identity now defers into `nearest` with the same
+  memoisation the window walk uses, so the per-event cost is a timestamp
+  and an append.
+- **A key neither capture table can name portably degrades to the
+  explanatory comment instead of an unreplayable call.** The win32 backend
+  fell back to a hex spelling (`0xc` for keypad-5 with Num Lock off) and
+  the evdev table to the raw kernel name (`MUTE`, `code_248`); both are
+  non-empty, so they slipped past the normalizer's unnamed-key guard and
+  the generated `tap_key('MUTE')` raised `unknown key name` at replay on
+  every backend but the recording's own -- eiinput, the transport the
+  generated Wayland header recommends, included. Both now answer the empty
+  spelling the guard exists for; a key worth replaying earns a table entry
+  by passing `test_keysyms.py`'s every-resolver check.
+- **A lone Super/Windows-key tap is recorded as the keystroke it is.**
+  Tapping Super opens Start or the Activities overview and the capture
+  backends record the pair faithfully, but the normalizer consumed it as
+  pure modifier state -- no event, no comment -- so the click that followed
+  replayed against a desktop whose menu never opened. A press-and-release
+  with nothing consuming the modifier in between now emits the tap; a
+  chord, a click or a second modifier still consumes it -- and so does the
+  check chord, whose own modifier press seeds the same candidate: left
+  standing (CodeRabbit caught it), every swallowed check would have
+  replayed an extra bare Ctrl -- or, under `check_key="alt+1"`, an Alt tap
+  that opens the application's menu bar. The completed tap also bounds
+  earlier clicks' effect spans at its press, exactly as a real keypress
+  does, held buttons included (CodeRabbit again): left open, the menu an
+  Alt tap opens fired its effects into the preceding click's span, and
+  final attribution renamed that click to the menu -- emitted into the
+  script before the tap that opens it.
+- **A relaunched application no longer inherits the closed window's
+  identity.** The resolver pins a window's first title keyed on the live
+  window, which hashes by backend handle -- and pyguitest's own `Window`
+  contract says a handle names one window only for its lifetime: X resource
+  ids and Hyprland's heap addresses genuinely come back. Served as a cache
+  hit, the new window got the dead one's pinned title, a bogus "renamed
+  itself" warning, and every click recorded under a title it never had, so
+  the generated `wait_for_window` matched nothing at replay. A changed pid
+  now starts the identity over (where the backend publishes none, the old
+  behaviour stands -- there is no evidence to act on).
+- **Recording motion on KDE no longer falls minutes behind the hand making
+  it.** Even on a motion-cache hit, every pointer event re-described its
+  window with a live `geometry()` call -- on KDE a `kdotool` subprocess
+  (~50-200ms), so 125Hz motion generated roughly ten times real-time work:
+  the very fell-N-seconds-behind failure the cache was added for. The
+  snapshot now rides the cache for the same quarter-second trust bound
+  stacking already accepts. The evdev backend's 2-second device rescan
+  likewise stops re-probing every `/dev/input` node (a cheap glob finds the
+  new ones, and a genuinely new device is opened once, not twice), and the
+  trustworthy-pointer gate sweeps the nodes once, stopping at the first
+  absolute device.
+- **`auto` on XWayland explains itself when the evdev backend fails
+  late.** The diversion away from xrecord could raise the evdev failure
+  bare -- correct (falling back to xrecord would reproduce the measured
+  0-events phantom recording), but silent about why the working X server
+  was not used. The refusal now says the session runs XWayland, what
+  xrecord would and would not capture there, and that `--backend xrecord`
+  asks for it outright.
+
+### Documentation
+
+- **The Wayland live check is described beside its three siblings.** The
+  README's Status section carried a paragraph for each of the X11, win32 and
+  macOS checks and none for the new one, and `docs/developers/status.md` --
+  the page the other paragraphs send a reader to -- documented only the
+  Xvfb-backed X11 check. Both now name it, along with the three pieces of
+  measured Wayland physics that shape how anything must drive that backend:
+  injection through an explicit `UinputBackend` rather than `gui.type_text`,
+  keyboard rather than coordinates for a popup item, and settling before
+  recording because an a11y bridge attaches well after its window maps.
+
 ## [0.27.0] — 2026-12-19
 
 A minor rather than a patch for one reason: `auto` selects a different

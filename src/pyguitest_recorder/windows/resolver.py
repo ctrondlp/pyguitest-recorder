@@ -41,7 +41,7 @@ from ..platforms import (
     is_macos,
     is_windows,
 )
-from .atspi_effects import AtspiEffectLog
+from .atspi_effects import _MENU_EFFECT_ROLES, AtspiEffectLog
 
 __all__ = ["ContextResolver", "NullResolver", "DesktopResolver", "Observation"]
 
@@ -450,6 +450,19 @@ class _Lookup:
 
     at: float
 
+    described: WindowRef | None = None
+    """The snapshot `_describe` took when this lookup was made, geometry
+    included -- what `_recent_window` answers motion from while the lookup
+    is fresh. Re-describing per move was a live `session.geometry()` call
+    per pointer event, and on KDE that call is a `kdotool` subprocess
+    (fork+exec plus KWin's D-Bus scripting round trip, ~50-200ms): 125Hz
+    motion generated roughly ten times real-time work, the very fell-N-
+    seconds-behind failure the motion cache was added for. The staleness
+    this accepts is bounded by the same `MOTION_TRUST_SECONDS` the cache
+    already accepts for stacking: a window moved mid-motion is rendered
+    against an origin up to a quarter second old, until the next refresh
+    reads it again."""
+
 
 @dataclass(frozen=True)
 class _SeenToplevel:
@@ -533,6 +546,58 @@ class ContextResolver(Protocol):
     def close(self) -> None:
         """Release anything held open."""
 
+    # -- the effect surface -------------------------------------------------
+    #
+    # Declared here rather than feature-sniffed: the normalizer used to
+    # probe five of these by getattr at seven sites, so one misspelled
+    # sniff string or a resolver-side rename silently disabled the
+    # deferred-effect pass -- attribute_effect_final gates native-Wayland
+    # click naming at three of them -- with no warning anywhere (contrast
+    # _can_resolve_elements, which warns on every degradation). And the
+    # sniffs could drift out of step, half-applying the pipeline: a
+    # resolver implementing attribute_effect_final but not
+    # effect_attribution_stands passed some gates and failed others. On the
+    # protocol, a resolver that misses one fails its structural check and
+    # every type check at once, and the one honest capability question is
+    # `names_clicks_from_effects`.
+
+    def names_clicks_from_effects(self) -> bool:
+        """Whether an effect log is live behind this resolver.
+
+        The one gate for the deferred-effect pass: False means queueing
+        clicks for `attribute_effect_final` is a no-op, so the normalizer
+        queues none.
+        """
+
+    def resolve_hover(
+        self, x: int, y: int, screen: int = 0, when: float | None = None
+    ) -> Target:
+        """`resolve`, for a place the pointer rested rather than pressed.
+
+        The same answer, except it must not use up an open popup's
+        remembered layout -- see `DesktopResolver.resolve_hover`.
+        """
+
+    def effect_attribution_stands(self, when: float, until: float | None) -> bool:
+        """Whether the name given live for the press at `when` still stands."""
+
+    def effect_selection_stands(self, when: float, until: float | None) -> bool:
+        """Whether the selection evidence for the press at `when` still stands."""
+
+    def attribute_effect_final(
+        self,
+        when: float,
+        title: str,
+        *,
+        until: float | None = None,
+        element: ElementRef | None = None,
+        pid: int | None = None,
+    ) -> ElementRef | None:
+        """Name a click from the complete effect log, after capture, or None."""
+
+    def element_text(self, target: Target) -> str | None:
+        """What the element `target` names reads right now, or None."""
+
 
 @dataclass
 class NullResolver:
@@ -568,6 +633,52 @@ class NullResolver:
     def close(self) -> None:
         """Nothing is held open."""
 
+    def names_clicks_from_effects(self) -> bool:
+        """No effect log behind this floor, so nothing to defer clicks for."""
+        return False
+
+    def resolve_hover(
+        self,
+        x: int,
+        y: int,
+        screen: int = 0,
+        when: float | None = None,  # noqa: ARG002 - protocol arg; nothing to read
+    ) -> Target:
+        """A rest resolves exactly as a press here: a bare point."""
+        return Target(x=x, y=y, screen=screen)
+
+    def effect_attribution_stands(
+        self,
+        when: float,  # noqa: ARG002 - protocol arg
+        until: float | None,  # noqa: ARG002 - protocol arg
+    ) -> bool:
+        """Vacuously true: this floor never named anything to revoke."""
+        return True
+
+    def effect_selection_stands(
+        self,
+        when: float,  # noqa: ARG002 - protocol arg
+        until: float | None,  # noqa: ARG002 - protocol arg
+    ) -> bool:
+        """Vacuously true, for effect_attribution_stands' reason."""
+        return True
+
+    def attribute_effect_final(
+        self,
+        when: float,  # noqa: ARG002 - protocol arg
+        title: str,  # noqa: ARG002 - protocol arg
+        *,
+        until: float | None = None,  # noqa: ARG002 - protocol arg
+        element: ElementRef | None = None,  # noqa: ARG002 - protocol arg
+        pid: int | None = None,  # noqa: ARG002 - protocol arg
+    ) -> ElementRef | None:
+        """No effect log, no name to give."""
+        return None
+
+    def element_text(self, target: Target) -> str | None:  # noqa: ARG002 - protocol arg
+        """Nothing here can read a field."""
+        return None
+
 
 @dataclass
 class _Identity:
@@ -581,6 +692,16 @@ class _Identity:
     app_id_ambiguous: bool = False
     """Whether another window open at the moment this was identified shared
     this app_id -- see `_app_id_ambiguous`."""
+
+    pid: int | None = None
+    """The process that owned the window when it was first identified.
+
+    What tells a recycled handle from a retitled window -- see `_identify`:
+    pyguitest's own `Window` contract says a handle may be reused once a
+    window closes, so the cache key alone cannot promise the entry still
+    describes the same window. None where the backend publishes no pid
+    (kdotool, COSMIC), where the recycle stays undetectable and the old
+    behaviour stands."""
 
 
 @dataclass
@@ -1539,18 +1660,36 @@ class DesktopResolver:
             self._click_pid is None
             and window is not None
             and self.wayland
-            and self._element_at_scopes
-            # Nothing consumes the pid unless elements are actually being
-            # resolved: `_coordinate_element` skips the lookup entirely
-            # without this, so a coordinate-only hover would pay for a
-            # desktop-wide sweep whose answer is then discarded.
-            and self._resolves_elements
+            # Nothing consumes the pid unless something will actually read
+            # it: the element lookup (`_coordinate_element` scopes by it),
+            # or the effect log, whose menu rescue is strictly pid-verified
+            # -- see `AtspiEffectLog.nearest` -- and on the pid-less window
+            # backends (KWin, COSMIC) this recovery is the only pid it can
+            # ever be verified against. Without either, a coordinate-only
+            # hover would pay for a desktop-wide sweep whose answer is then
+            # discarded.
+            and (
+                (self._element_at_scopes and self._resolves_elements)
+                or self.effects is not None
+            )
         ):
             # kdotool and COSMIC publish no pid, which left every click in
             # those sessions unnameable by coordinate. The accessible tree
             # knows it; see `_pid_from_tree` for why only a unique caption
             # match is accepted and why nothing unread is narrowed past.
             self._click_pid = self._pid_from_tree(self._live_window)
+        if (
+            window is not None
+            and getattr(window, "pid", None) is None
+            and self._click_pid is not None
+        ):
+            # The recovered pid rides the WindowRef out of this resolve: the
+            # deferred effect pass gates and verifies on the window's own
+            # pid (see `_Deferred.pid`), so a ref recorded pid-less could
+            # neither defer nor have its live name revoked at the next
+            # press's boundary -- and the recording's session.json carries
+            # the truer window either way.
+            window = replace(window, pid=self._click_pid)
         element, reason = self._coordinate_element(x, y, window)
         if element is not None:
             return Target(x=x, y=y, screen=screen, window=window, element=element)
@@ -1619,7 +1758,12 @@ class DesktopResolver:
         Two documented assumptions. The title is treated as identifying: two
         windows that share one (two instances of an app) could cross-attribute
         an effect, so where no stable window id is available this is
-        best-effort rather than exact. And the press `when` and the effect's
+        best-effort rather than exact. A window with no title at all -- the
+        popup surface a Qt menu hit-tests to on Wayland GNOME, measured live
+        with its menu item's effect sitting named in the log 8ms after the
+        press -- falls back to the window's pid, which `nearest` documents:
+        within one application only, and never a cross-application match.
+        And the press `when` and the effect's
         stamp must be one clock -- both are `time.monotonic`: the effect log
         stamps with it directly, and the capture backend rebases the kernel's
         CLOCK_REALTIME event times onto it at capture (the same clock the
@@ -1631,7 +1775,11 @@ class DesktopResolver:
         if self.effects is None or window is None or when is None:
             return None
         title = getattr(window, "title", "") or ""
-        if not title:
+        # The window's own pid, or the one `_pid_from_tree` recovered for
+        # this very resolve where the window backend publishes none (KWin,
+        # COSMIC) -- either verifies the effect match the same way.
+        pid = getattr(window, "pid", None) or self._click_pid
+        if not title and not pid:
             return None
         # `time.monotonic()` directly, not the module `_now` seam the tests
         # freeze for popup timing: this is a real-wall-clock wait for an effect
@@ -1667,7 +1815,7 @@ class DesktopResolver:
         )
         while True:
             effect = self.effects.nearest(
-                after=when, within=self._EFFECT_WINDOW, toplevel=title
+                after=when, within=self._EFFECT_WINDOW, toplevel=title, pid=pid
             )
             if effect is not None:
                 # An element named from a *selection* effect is selectable by
@@ -1705,6 +1853,15 @@ class DesktopResolver:
             # something that cannot happen. See `_dispatch_released`.
             with self._dispatch_released():
                 time.sleep(0.03)
+
+    def names_clicks_from_effects(self) -> bool:
+        """Whether an effect log is live behind this resolver.
+
+        The deferred-effect pass's one gate (see the protocol): the
+        recorder wires `effects` only on native Wayland, and every effect
+        method below answers nothing without it.
+        """
+        return self.effects is not None
 
     def effect_attribution_stands(self, when: float, until: float | None) -> bool:
         """Whether the live effect name for the press at `when` survives its bound.
@@ -1769,6 +1926,7 @@ class DesktopResolver:
         *,
         until: float | None = None,
         element: ElementRef | None = None,
+        pid: int | None = None,
     ) -> ElementRef | None:
         """Name a click from the *complete* effect log, after capture.
 
@@ -1811,8 +1969,14 @@ class DesktopResolver:
         else leaves the click as the live path named it. The live path read
         the log in the few milliseconds between a row's focus effect and its
         selection effect; this is the second look that gap denied it.
+
+        A menu-role match may override the hit-test name only for a press
+        made while the menu was already up (`menu_open_before`): the same
+        effect in the span of the press that *opened* the menu is the menu
+        opening, and the press keeps the opener the hit test found -- see
+        the menu branch below.
         """
-        if self.effects is None or not title:
+        if self.effects is None or (not title and not pid):
             return None
         # Under the pump's lock like every other accessibility read here, and
         # this one is easy to miss: it runs *after* capture has ended, from
@@ -1826,10 +1990,66 @@ class DesktopResolver:
                 within=self._EFFECT_WINDOW_FINAL,
                 toplevel=title,
                 before=until,
+                pid=pid,
             )
-        if effect is None or not effect.selectable:
+        if effect is None:
+            return None
+        if effect.role in _MENU_EFFECT_ROLES and (
+            element is None
+            or (
+                element.role not in _MENU_EFFECT_ROLES
+                and element.role != "combo box"
+                and not element.selectable
+            )
+        ):
+            # A gained menu effect outranks a geometry name: an open menu
+            # overlays whatever the scoped hit-test found beneath it, and
+            # the accessible tree carries no stacking to say so. Measured on
+            # KDE, where the pid-scoped lookup confidently named the label
+            # UNDER the open menu and the replayed script then clicked that
+            # label -- no menu, no action. Three names are never overridden:
+            # a menu-role element (the live path already chose inside the
+            # menu); a combo box, which `_revealed_popup_owner` attributes
+            # deliberately -- the opening press chose nothing, and the
+            # popup's own first-item effect must not rename it; and a
+            # selectable element, because a right-click on an ALREADY
+            # selected row changes no state, fires no row effect, and the
+            # context menu's own gained effect would otherwise be the
+            # earliest and steal the name. (`nearest`'s earliest-effect rule
+            # covers the not-yet-selected row, whose own effect precedes its
+            # context menu's.) The measured under-menu label is
+            # selectable=False and stays overridable.
+            #
+            # And only for a press made while the menu was ALREADY up --
+            # which is the only situation where the hit test can have found
+            # the thing under the popup. A press whose menu effects begin
+            # after it is that menu's OPENER: a button or a coordinate that
+            # right-clicked up a context menu or dropped a menu button's
+            # popup, and the menu's gained effect -- or the first item's --
+            # landing in its span is the menu opening, not the press
+            # choosing from it. Renaming the opener serialized the menu
+            # item in its place, and the generator then waited for an item
+            # that only exists after the click it was emitted ahead of.
+            with self._dispatching():
+                menu_was_open = self.effects.menu_open_before(
+                    when, effect.pid if effect.pid is not None else pid
+                )
+            if not menu_was_open:
+                return None
+            return ElementRef(
+                role=effect.role,
+                name=effect.name,
+                pid=effect.pid,
+                selectable=True if effect.selectable else None,
+            )
+        if not effect.selectable:
             return None
         if element is not None:
+            if element.selectable is not None:
+                # The live path settled selection; this pass upgrades, it
+                # never relitigates. (The gate lived at the caller until the
+                # menu branch above needed to see every click.)
+                return None
             if effect.name != element.name or effect.role != element.role:
                 return None
             return replace(element, selectable=True)
@@ -2032,19 +2252,26 @@ class DesktopResolver:
         """The window the last lookup answered, if it is fresh and covers this point.
 
         A recorded move needs a window for one reason -- the origin its
-        coordinate is rendered against -- and a pointer crossing one window asks
-        the same question hundreds of times a second. The rectangle is read
-        afresh on every call rather than cached with the identity, so a window
-        that moved or resized is answered for where it is *now*, which is what
-        the rest of this file depends on: the origin a coordinate is rendered
-        against has to be the origin it had when the coordinate was captured.
-        Nothing else is re-derived -- the identity was settled the first time
-        this window was seen and deliberately does not move, see `_identify`.
+        coordinate is rendered against -- and a pointer crossing one window
+        asks the same question hundreds of times a second. The snapshot the
+        lookup was made with answers all of them while it is fresh,
+        rectangle included (`_Lookup.described`): re-reading the rectangle
+        per move was itself a live `session.geometry()` call, which on
+        KDE's kdotool backend is a subprocess per motion event -- the
+        recorder fell minutes behind the hand making the recording, with
+        the whole backlog held in memory. The origin staleness this trades
+        is bounded by the same `MOTION_TRUST_SECONDS` the cache already
+        accepts for stacking: containment alone cannot say whether a window
+        now covers the answered one either, and both wrongs end at the next
+        refresh. The identity was settled the first time this window was
+        seen and deliberately does not move at all -- see `_identify`.
         """
         lookup = self._recent_lookup(screen)
         if lookup is None or lookup.window is None:
             return None
-        described = self._describe(lookup.window)
+        described = lookup.described
+        if described is None:
+            described = self._describe(lookup.window)
         geometry = described.geometry
         if geometry is None:
             return None
@@ -3073,8 +3300,9 @@ class DesktopResolver:
         if window is None or window.pid in self.ignore_pids:
             self._motion_cache = _Lookup(screen, None, _now())
             return None
-        self._motion_cache = _Lookup(screen, window, _now())
-        return self._describe(window)
+        described = self._describe(window)
+        self._motion_cache = _Lookup(screen, window, _now(), described)
+        return described
 
     def _resolve_window(self, x: int, y: int, screen: int) -> Any:
         """One attempt at the hit-test / decoration / active-window chain."""
@@ -3198,6 +3426,27 @@ class DesktopResolver:
         """
         key = self._identity_key(window)
         known = self._identity.get(key)
+        if (
+            known is not None
+            and known.pid is not None
+            and window.pid is not None
+            and window.pid != known.pid
+        ):
+            # The handle was recycled, not the window retitled: pyguitest's
+            # `Window` docstring says a handle names one window only for
+            # that window's lifetime, and both X resource ids and Hyprland's
+            # heap addresses genuinely come back. Served as a hit, the dead
+            # window's pinned title stuck to an unrelated new window -- a
+            # bogus "renamed itself" warning, an unstable marking, and every
+            # click recorded under a title the window never had, so the
+            # generated wait_for_window matched nothing at replay. A changed
+            # pid is proof enough to start the identity over; the pid cache
+            # keyed the same way goes with it. Where either side publishes
+            # no pid there is no evidence to act on, and the old behaviour
+            # stands.
+            known = None
+            self._identity.pop(key, None)
+            self._pid_by_handle.pop(key, None)
         # Stripped, not just read raw: the same window's title has come back
         # with and without a trailing space from different backends on this
         # very desktop (KWin's own live caption, kdotool, and whatever X11
@@ -3214,9 +3463,13 @@ class DesktopResolver:
                 app_id=window.app_id or "",
                 title=title,
                 app_id_ambiguous=self._app_id_ambiguous(window, among),
+                pid=window.pid,
             )
             self._identity[key] = known
             return known
+        if known.pid is None and window.pid is not None:
+            # A pid learned late still guards every later hit.
+            known.pid = window.pid
         if not known.app_id and window.app_id:
             known.app_id = window.app_id
             known.app_id_ambiguous = self._app_id_ambiguous(window, among)

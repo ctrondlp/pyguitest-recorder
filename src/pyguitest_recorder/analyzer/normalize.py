@@ -268,6 +268,13 @@ class _Deferred:
     when: float
     title: str
     until: float | None = None
+    pid: int | None = None
+    """The window's pid: the match key where `title` is empty.
+
+    A popup surface (a Qt menu on Wayland GNOME) hit-tests to a WindowRef
+    with no title, so the title key alone dropped its clicks from the effect
+    pass entirely -- while the effect log held the clicked menu item, named
+    and in time, 8ms after the press."""
 
 
 @dataclass
@@ -346,6 +353,17 @@ class Normalizer:
     _held: dict[int, _Pending] = field(default_factory=dict, init=False)
     _typed: _Typed = field(default_factory=_Typed, init=False)
     _mods: set[str] = field(default_factory=set, init=False)
+    _lone_modifier: RawEvent | None = field(default=None, init=False)
+    """The modifier press that may yet be a lone tap -- see _on_key_release.
+
+    Set when a modifier goes down with nothing else held, cleared by
+    anything that *uses* it (a key, a click, a scroll, a second
+    modifier). A press-release pair that survives to the release with
+    this still set was a gesture of its own: tapping Super opens
+    Start/Activities, tapping Alt focuses the menu bar. Consuming it
+    as pure modifier state erased the gesture -- no event, no comment
+    -- so the following click replayed against a desktop whose menu
+    never opened, clicking whatever sat at that coordinate."""
     _click: Click | None = field(default=None, init=False)
     _click_at: float = field(default=0.0, init=False)
     _pending_effects: list[_Deferred] = field(default_factory=list, init=False)
@@ -550,12 +568,12 @@ class Normalizer:
             return []
         # A rest is asked the same question as a press, with one difference a
         # resolver may care about: it is not the act that chose anything. See
-        # `DesktopResolver.resolve_hover`; a resolver with no such distinction
-        # simply has no such method.
-        resolve = getattr(self.resolver, "resolve_hover", self.resolver.resolve)
+        # `DesktopResolver.resolve_hover`; a resolver with no such
+        # distinction answers it the same as `resolve` -- the method is on
+        # the protocol, not feature-sniffed, for the protocol's own reason.
         hover = MouseMove(
             timestamp=max(0.0, since - self.started),
-            target=resolve(settled[0], settled[1], screen),
+            target=self.resolver.resolve_hover(settled[0], settled[1], screen),
             dwell=round(rested, 2),
         )
         # A buffered click always predates this hover: a button press flushes
@@ -579,6 +597,8 @@ class Normalizer:
 
     def _on_button_press(self, raw: RawEvent) -> list[Event]:
         """Remember the press; a click is only known at release."""
+        # A click consumes a forming modifier tap: Super+click is a chord.
+        self._lone_modifier = None
         out: list[Event] = self._flush_text()
         target = self._target(raw)
         # A button going down bounds what came before it, the way a key
@@ -746,15 +766,16 @@ class Normalizer:
         hand and is settled at once; every other bound arrives later, through
         `_close_pending_effects`, which settles the clicks still waiting.
         """
-        if getattr(self.resolver, "attribute_effect_final", None) is None:
+        if not self.resolver.names_clicks_from_effects():
             return
         target = click.target
         if target.window is None:
             return
         title = target.window.title
-        if not title:
+        pid = target.window.pid
+        if not title and not pid:
             return
-        deferred = _Deferred(click, when, title, until)
+        deferred = _Deferred(click, when, title, until, pid=pid)
         if until is not None:
             self._settle(deferred)
             return
@@ -766,9 +787,11 @@ class Normalizer:
         An effect that fires after the user's next press is that press's
         reaction, however near the two are: a plain button clicked at t and a
         row clicked at t+0.6 whose selection lands at t+0.9 must leave the
-        button a button. Called for the press of a new click or drag and for
-        a non-modifier key -- the inputs that can select something -- and not
-        for a scroll, a lone modifier or the check chord, which cannot, so a
+        button a button. Called for the press of a new click or drag, for a
+        non-modifier key, and for a *completed* lone-modifier tap (at its
+        press stamp -- tapping Alt opens a menu as surely as a key selects a
+        row) -- the inputs that can cause an effect -- and not for a scroll,
+        a modifier merely going down or the check chord, which cannot, so a
         slow selection is not forfeited to an input that could not have been
         its cause. The last click of a recording keeps the full span.
 
@@ -818,7 +841,7 @@ class Normalizer:
         so the generator emits `.select()` for either. A click with no
         matching selection is left exactly as the live pass left it.
         """
-        if getattr(self.resolver, "attribute_effect_final", None) is None:
+        if not self.resolver.names_clicks_from_effects():
             self._pending_effects.clear()
             return
         for deferred in self._pending_effects:
@@ -843,15 +866,11 @@ class Normalizer:
         is read for a selection effect, which names a coordinate click or
         upgrades a focus-named one.
         """
-        attribute = getattr(self.resolver, "attribute_effect_final", None)
-        if attribute is None:
+        if not self.resolver.names_clicks_from_effects():
             return
-        stands = getattr(self.resolver, "effect_attribution_stands", None)
         target = deferred.click.target
-        if (
-            target.element is not None
-            and stands is not None
-            and not stands(deferred.when, deferred.until)
+        if target.element is not None and not self.resolver.effect_attribution_stands(
+            deferred.when, deferred.until
         ):
             target = self._rename(
                 deferred,
@@ -864,16 +883,13 @@ class Normalizer:
                     ),
                 ),
             )
-        selection = getattr(self.resolver, "effect_selection_stands", None)
         # Asked whatever the first answer was, so the resolver's record of
         # this press is consumed either way: a name the bound revoked above
         # leaves nothing for the selection check to act on, and skipping the
         # question left the resolver holding that press's selection stamp
         # for the rest of the recording -- one entry per revoked click, none
         # of them ever asked about again.
-        selected = (
-            True if selection is None else selection(deferred.when, deferred.until)
-        )
+        selected = self.resolver.effect_selection_stands(deferred.when, deferred.until)
         if target.element is not None and target.element.selectable and not selected:
             # The widget stands, its selection does not. Dropping the flag
             # rather than the name puts the click back in the state a
@@ -885,10 +901,16 @@ class Normalizer:
                 replace(target, element=replace(target.element, selectable=None)),
             )
         element = target.element
-        if element is not None and element.selectable is not None:
-            return
-        ref = attribute(
-            deferred.when, deferred.title, until=deferred.until, element=element
+        # No settled-selection early return here any more: the final pass
+        # also arbitrates menu overrides now, so it has to see every click
+        # -- the untouchability of a live-settled selection is its own rule
+        # inside `attribute_effect_final`.
+        ref = self.resolver.attribute_effect_final(
+            deferred.when,
+            deferred.title,
+            until=deferred.until,
+            element=element,
+            pid=deferred.pid,
         )
         if ref is not None:
             self._rename(deferred, replace(target, element=ref, reason=None))
@@ -926,6 +948,8 @@ class Normalizer:
         long menu scrolls it, it does not choose from it, and the press that
         does choose comes afterwards and needs that layout -- see `_target`.
         """
+        # A wheel consumes a forming modifier tap: Ctrl+scroll is a zoom.
+        self._lone_modifier = None
         out = self._flush_text()
         out.append(
             Scroll(
@@ -944,15 +968,31 @@ class Normalizer:
         if chord_matches(
             self.options.check_key, self._mods, raw.keysym, raw.base_keysym or ""
         ):
+            # The chord's own modifier press seeded a lone-tap candidate
+            # (`ctrl` went down with nothing else held), and the check must
+            # swallow the whole chord: left standing, the candidate matched
+            # the modifier's release and the swallowed check replayed as a
+            # bare Ctrl -- or, under `check_key="alt+1"`, an Alt tap that
+            # opens the application's menu bar.
+            self._lone_modifier = None
             return self._check(raw)
         modifier = MODIFIERS.get(raw.keysym)
         if modifier is not None:
+            # A candidate lone tap only when nothing else is already held: a
+            # second modifier joining the first is a chord forming, not a tap.
+            self._lone_modifier = raw if not self._mods else None
             self._mods.add(modifier)
             return []
+        # Any real key consumes whatever modifiers are down -- the tap, if
+        # one was forming, became a chord instead.
+        self._lone_modifier = None
         # A key that does something -- text, a hotkey, an arrow -- can select a
-        # row as surely as a click; a lone modifier (above) cannot. A button
-        # still held is not queued yet (its click is only known at release),
-        # so the bound is kept on the press and applied when it is.
+        # row as surely as a click; a modifier going down (above) cannot, and
+        # whether it was the start of a chord or of a tap is only known at its
+        # release, where `_on_key_release` applies this same bookkeeping for a
+        # tap that completed. A button still held is not queued yet (its click
+        # is only known at release), so the bound is kept on the press and
+        # applied when it is.
         self._close_pending_effects(raw.timestamp)
         for pending in self._held.values():
             if pending.keyed is None:
@@ -1064,10 +1104,49 @@ class Normalizer:
         return out
 
     def _on_key_release(self, raw: RawEvent) -> list[Event]:
-        """Release a held modifier; other releases carry no meaning here."""
+        """Release a held modifier; other releases carry no meaning here.
+
+        Except the release that completes a *lone tap* -- press and release
+        of one modifier with nothing consuming it in between. That is a
+        gesture, not modifier state: tapping Super opens Start/Activities,
+        tapping Alt focuses the menu bar, and the capture backends record
+        the pair faithfully on every platform. This used to discard it with
+        no event and no comment (where even an unnameable key leaves one),
+        so the click that followed replayed against a desktop whose menu
+        never opened, clicking whatever sat at that coordinate. Emitted as
+        the KeyStroke it is; `test_keysyms.py`'s every-resolver check
+        covers the MODIFIERS names like any other name the generator can
+        emit.
+        """
         modifier = MODIFIERS.get(raw.keysym)
         if modifier is not None:
             self._mods.discard(modifier)
+            lone, self._lone_modifier = self._lone_modifier, None
+            if lone is not None and lone.keysym == raw.keysym:
+                # A completed tap is an action, and gets the same next-action
+                # bookkeeping `_on_key_press` gives a real keypress: it
+                # bounds earlier clicks' effect spans and marks
+                # a held button as keyed. Left out, the menu an Alt tap opens
+                # fired its effects into the *preceding* click's still-open
+                # span, and final attribution renamed that click to the menu
+                # -- emitted into the script before the tap that opens it. At
+                # the press timestamp, which is when the gesture's effects can
+                # start and the stamp the emitted KeyStroke itself carries. A
+                # consumed chord or a check chord never reaches here (`lone`
+                # is cleared when either forms), so those stay unbounding.
+                self._close_pending_effects(lone.timestamp)
+                for pending in self._held.values():
+                    if pending.keyed is None:
+                        pending.keyed = lone.timestamp
+                out = self._flush_text()
+                out.append(
+                    KeyStroke(
+                        timestamp=self._at(lone),
+                        key=lone.keysym,
+                        target=self._key_target(lone),
+                    )
+                )
+                return out
         return []
 
     def _accumulate(self, raw: RawEvent) -> list[Event]:
@@ -1193,18 +1272,16 @@ class Normalizer:
         where it has.
 
         Costs one accessibility read per run of typing, not per keystroke, and
-        only on a desktop whose resolver can read an element at all: a resolver
-        without the method (the floor's, a test double's) answers None and the
-        generator renders exactly what it rendered before this existed.
+        only on a desktop whose resolver can read an element at all: a
+        resolver that cannot (the floor's) answers None on the protocol
+        method and the generator renders exactly what it rendered before
+        this existed.
         """
         if not _is_text_field(target.element):
             return None
-        read = getattr(self.resolver, "element_text", None)
-        if read is None:
-            return None
-        # Narrowed rather than trusted: the method is reached through getattr,
-        # so its return type is whatever the resolver in use says it is.
-        text = read(target)
+        text = self.resolver.element_text(target)
+        # Narrowed rather than trusted: the return type is whatever the
+        # resolver in use produced.
         return text if isinstance(text, str) else None
 
     def _flush_text(self) -> list[Event]:

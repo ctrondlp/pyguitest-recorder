@@ -71,7 +71,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from ..stopkey import StopKey
-from .base import CaptureUnavailable, RawEvent, RawKind, pending_from
+from .base import CaptureUnavailable, RawEvent, RawKind, drain_from, pending_from
 
 __all__ = ["MacosCaptureBackend", "available", "unavailable_reason"]
 
@@ -566,6 +566,12 @@ class MacosCaptureBackend:
 
     name = "macos"
 
+    needs_cooperative_stop = False
+    """The tap runs on its own thread and the consumer reads a plain queue
+    -- no per-call connection state an async exception can tear -- so an
+    interrupt may raise into `run`. See
+    `CaptureBackend.needs_cooperative_stop`."""
+
     def __init__(
         self,
         display: str | None = None,
@@ -896,24 +902,11 @@ class MacosCaptureBackend:
     def drain(self) -> Iterator[RawEvent]:
         """Yield what the tap has already delivered, without waiting for more.
 
-        Read once, up to the depth the queue had when this was called: draining until it
-        is empty would never return on a session still being used, and everything
-        captured before this call is what a run interrupted mid-flight is owed. The end
-        marker is put back so a later `events` still terminates, and a queued error is
-        skipped -- `events` raises it, and this exists to salvage what arrived ahead of
-        it.
+        `base.drain_from`, which carries the whole contract: the bound, the
+        sentinel re-queue and the error skip have to mean the same thing on
+        every backend, and the hand copies had begun to drift.
         """
-        for _ in range(self._queue.qsize()):
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:  # pragma: no cover - qsize raced a consumer
-                return
-            if item is _SENTINEL:
-                self._queue.put(_SENTINEL)
-                return
-            if isinstance(item, Exception):
-                continue
-            yield item
+        return drain_from(self._queue, _SENTINEL)
 
     def stop(self) -> None:
         """Stop the run loop, let the tap thread out, then drop the tap.

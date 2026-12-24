@@ -57,6 +57,7 @@ harmless) everywhere else.
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import threading
 import time
@@ -87,6 +88,16 @@ _EVENTS = (
 # them an effect inside a message box or a Save dialog was walked straight
 # through to the application and tied to no window at all.
 _WINDOW_ROLES = frozenset({"frame", "window", "dialog", "alert", "file chooser"})
+
+_MENU_EFFECT_ROLES = frozenset(
+    {"menu", "menu item", "check menu item", "radio menu item"}
+)
+"""The effects the stale-title pid rescue in `nearest` may accept.
+
+A menu is open exactly where the user is clicking, and menu clicks are the
+ones that retitle the window out from under their own attribution -- while
+any other role could as easily be the same application's second window
+reacting to something else inside the press's span. See `nearest`."""
 
 _PUMP_INTERVAL = 0.01
 """Seconds between pumps of the default context, in the worker thread.
@@ -175,6 +186,21 @@ class AtspiEffect:
     user's next input belongs to that input. Only the resolver's
     `effect_selection_stands` reads it."""
 
+    identified: bool = field(default=True, compare=False)
+    """Whether `name`/`role`/`pid` have been read off the source yet.
+
+    The listener records an effect with its source and *no* identity --
+    reading those three is three synchronous AT-SPI round trips, and paying
+    them per delivered event, for every focus and selection change from
+    every application on the desktop, while holding the dispatch lock the
+    consuming thread needs, was the bulk of what remained after the
+    ancestry walk moved to `nearest` (measured 2026-12-18: the log still
+    doubled a concurrent desktop-wide query, 2.4s against 1.2s). `nearest`
+    fills them through `_identify` for the handful of candidates its time
+    filter admits, exactly as `_toplevel_of` fills `toplevel`. True for an
+    effect built with its identity in hand -- the tests', and anything
+    replaying a stored log."""
+
 
 class AtspiEffectLog:
     """Collect AT-SPI effects on a private event loop; query by time + window."""
@@ -192,6 +218,25 @@ class AtspiEffectLog:
         would evict the earliest, and that is the residual the bound accepts.
         """
         self._effects: deque[AtspiEffect] = deque(maxlen=maxlen)
+        self._menu_seen: dict[int, list[tuple[float, bool]]] = {}
+        """Per pid, stamp-ordered: each *identified* effect's stamp and
+        whether it was menu-role -- the record `menu_open_before` falls back
+        on when the ring has evicted the evidence. Kept outside the ring
+        because the ring is a memory bound and this is not: a menu left open
+        while other applications log `maxlen` effects has its opening effect
+        evicted, while the question "was this pid's menu up at that press"
+        is still being asked. A trail rather than a newest-wins cell, since
+        the queries are historical -- `nearest` identifies (and so notes) a
+        press's own post-press reactions before the gate asks about the
+        moment before the press, and a single cell would by then hold the
+        newer answer. Written only on the consuming thread (identification
+        happens in the query scans, never in the listener), so it needs no
+        lock. Bounded per pid by `_MENU_TRAIL`, evicting the OLDEST -- every
+        query concerns a press whose span was just read, so what it needs is
+        the newest entry before that press, which old-end eviction never
+        touches. Dismissal needs no event of its own: the menu closing emits
+        nothing gain-only, but the next thing the application reacts to is
+        not a menu, and that newer non-menu entry answers later queries."""
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._context: Any = None
@@ -248,6 +293,25 @@ class AtspiEffectLog:
         inside `_EFFECT_WINDOW`: the delay was the next pump, not the
         toolkit.
         """
+        previous = self._thread
+        if previous is not None and previous.is_alive():
+            # A superseded worker can still be parked inside `_pump`'s
+            # unbounded wait for the dispatch lock, behind a long resolve --
+            # the very case whose `stop()` returned on a timed-out join.
+            # Clearing `_stopping` below while it waits would resurrect it
+            # under this new generation: its post-acquire re-check would
+            # read "not stopping", it would pump forever, its exit-path
+            # cleanup (the release `stop()` deferred to it) would never
+            # run, and every effect would be appended twice through the
+            # shared `_on_event`. The capture backends refuse a start over
+            # a live pump for the same reason (win32, x11); here a bounded
+            # wait gives the reader a chance to finish first, and a worker
+            # that outlives it means no effect naming this recording --
+            # clicks stay coordinates, which is the degradation `start`
+            # already promises over an error.
+            previous.join(timeout=_STOP_LOCK_TIMEOUT)
+            if previous.is_alive():
+                return False
         try:
             import gi  # noqa: PLC0415
 
@@ -424,6 +488,7 @@ class AtspiEffectLog:
         within: float,
         toplevel: str,
         before: float | None = None,
+        pid: int | None = None,
     ) -> AtspiEffect | None:
         """The earliest effect in [after, after+within] from window `toplevel`.
 
@@ -432,6 +497,34 @@ class AtspiEffectLog:
         react to a press is what the press did; later effects are its
         consequences. `toplevel` ties it to the clicked window by the window's
         own title, since the window backend may publish no pid to match on.
+
+        `pid` is the fallback where the title key cannot work, measured live
+        in two shapes on Wayland GNOME. A popup surface: a Qt menu hit-tests
+        to a WindowRef with an empty title and no geometry, so there is no
+        title to ask with -- while the clicked menu item sat in the log,
+        correctly named and ancestored, 8ms after the press. And a retitle:
+        the very click being named changed the window's title (a menu action
+        did here; a Save clearing the dirty marker is the everyday case), so
+        the recorded title matched no effect's *live* ancestry ever again.
+        So: `toplevel`, when given, is asked first and wins outright; only a
+        title that matches nothing falls back to the effect's own pid -- and
+        then only for MENU-role effects. The narrowing is what keeps the
+        guard this log's window scoping exists for: the same application's
+        *other* window can fire an unrelated focus or selection inside this
+        press's short span, and a blanket pid rescue would hand its name to
+        this click -- but a menu effect cannot plausibly be the other
+        window's, because a menu is open exactly where the user is clicking,
+        and menu clicks are the ones that retitle. The rescue is also
+        strictly pid-verified -- a lagging pump stamps effects at delivery,
+        so another application's backlog can land inside this press's
+        window, and only the pid tells the two apart; where the window
+        backend publishes none, the resolver recovers one from the
+        accessible tree before asking here. The empty-`toplevel` branch
+        (the popup surface) keeps the unrestricted-role pid match: there
+        was never a title to honor, and the click provably landed inside
+        the popup. Pid matching cannot cross applications at all (titles
+        can) and costs no ancestry walk. No pid and no matching title means
+        no match.
 
         `before` is an *exclusive* upper bound on top of the window -- the
         user's next input, for a caller that knows it. Exclusive because an
@@ -442,22 +535,48 @@ class AtspiEffectLog:
         one effect and handed back the name the gate had just removed.
         """
         with self._lock:
-            candidates = [
+            window_slice = [
                 e
                 for e in self._effects
-                if after <= e.at <= after + within
-                and (before is None or e.at < before)
-                and e.name
-                and e.role not in _WINDOW_ROLES
+                if after <= e.at <= after + within and (before is None or e.at < before)
             ]
+        # Identity is resolved HERE, outside the ring's lock and only for
+        # the effects the time filter admitted -- see
+        # `AtspiEffect.identified` for the measurement. The name/role
+        # predicates then run over real values.
+        for effect in window_slice:
+            self._identify(effect)
+            self._note_menu_state(effect)
+        candidates = [e for e in window_slice if e.name and e.role not in _WINDOW_ROLES]
         # The window ancestry is resolved HERE rather than in the listener,
         # and outside the lock. See `AtspiEffect.source` for the measurement:
         # walking it per delivered event cost ~8.3s of a 9.5s slowdown on a
         # concurrent AT-SPI query, for events that are almost all discarded.
         # The cheap predicates above have already thrown most of them out, so
         # only a handful of walks happen -- and never while holding the lock
-        # the listener needs to append.
-        candidates = [e for e in candidates if self._toplevel_of(e) == toplevel]
+        # the listener needs to append. The pid path walks nothing at all.
+        if toplevel:
+            titled = [e for e in candidates if self._toplevel_of(e) == toplevel]
+            if not titled and pid is not None:
+                # The menu rescue, and only PID-VERIFIED: an unverified one
+                # would let a lagging pump hand application B's delayed
+                # menu effect to a click in application A -- delivery
+                # stamps the effect, so a backlog from B lands inside A's
+                # press window. Where the window backend publishes no pid
+                # (KWin, COSMIC), the resolver recovers one from the
+                # accessible tree before asking here, see
+                # `_effect_element_in`; with no pid at all the rescue
+                # stays off and the click keeps its coordinate.
+                titled = [
+                    e
+                    for e in candidates
+                    if e.role in _MENU_EFFECT_ROLES and e.pid == pid
+                ]
+            candidates = titled
+        elif pid is not None:
+            candidates = [e for e in candidates if e.pid == pid]
+        else:
+            return None
         if not candidates:
             return None
         earliest = min(candidates, key=lambda e: e.at)
@@ -484,6 +603,82 @@ class AtspiEffectLog:
         if not earliest.selectable and selections:
             return replace(earliest, selectable=True, selected_at=min(selections))
         return earliest
+
+    def menu_open_before(self, at: float, pid: int | None) -> bool:
+        """Whether `pid` already had a menu up when the press at `at` landed.
+
+        The question the final pass's menu override turns on: a press made
+        while a menu is open chose from it -- the hit test names whatever
+        sits *under* the popup, and the menu effect is the causal truth --
+        while a press whose menu effects only begin after it is that menu's
+        OPENER, and renaming it to the menu it opened puts the menu's
+        locator into the script before the click that makes the menu exist.
+
+        Answered from this application's most recent effect before `at`,
+        newest first: an open menu grabs its application's input, so a menu
+        that was up has the menu's own gained effect -- or the hover
+        selections inside it -- as the last thing this pid logged, and an
+        application whose last pre-press effect is an ordinary widget's had
+        no menu up. Strictly before, since effects at the press's own
+        instant are its reactions. Pid-verified for `nearest`'s reason: the
+        ring holds every application's effects, and only the pid tells a
+        backlogged neighbour's apart. No pid means no evidence, and the
+        caller keeps the hit test's answer -- failing toward the name the
+        press demonstrably landed on. A source reaped before it could be
+        identified answers for no pid and is skipped the same way.
+
+        A ring that holds nothing of this pid's before `at` is not evidence
+        either way -- the ring is a memory bound, and a menu left open while
+        other applications logged `maxlen` effects has had its opening
+        effect EVICTED. `_menu_seen` is the record that survives that: every
+        identified effect updates it, so the opener click's own attribution
+        (which identified the menu's gained effect inside its span) has
+        already written the answer this scan can no longer reach.
+        """
+        if pid is None:
+            return False
+        with self._lock:
+            earlier = [e for e in self._effects if e.at < at]
+        # Identity resolved outside the ring's lock, exactly as `nearest`
+        # does, and lazily: the scan usually ends on the previous action's
+        # effects, which its own attribution already identified.
+        for effect in reversed(earlier):
+            self._identify(effect)
+            self._note_menu_state(effect)
+            if effect.pid != pid:
+                continue
+            return effect.role in _MENU_EFFECT_ROLES
+        trail = self._menu_seen.get(pid, [])
+        # The newest entry STRICTLY before `at`: entries at the press's own
+        # instant are its reactions. (at, False) sorts at-or-below every
+        # same-stamp entry, so bisecting on it excludes them all.
+        pos = bisect.bisect_left(trail, (at, False))
+        return trail[pos - 1][1] if pos else False
+
+    _MENU_TRAIL = 64
+    """Per-pid cap on `_menu_seen` entries, oldest evicted. Far more than a
+    press's gate ever looks back across: the entries newer than a queried
+    press are only that press's own just-identified reactions, and the
+    answer is the newest entry before it."""
+
+    def _note_menu_state(self, effect: AtspiEffect) -> None:
+        """Record one identified effect into `_menu_seen`, in stamp order.
+
+        Idempotent per effect -- the ring scans re-walk and re-note the same
+        effects every query, and the exact (stamp, state) pair is already on
+        record the second time. Unidentified or pid-less effects say
+        nothing.
+        """
+        if not effect.identified or effect.pid is None:
+            return
+        trail = self._menu_seen.setdefault(effect.pid, [])
+        entry = (effect.at, effect.role in _MENU_EFFECT_ROLES)
+        pos = bisect.bisect_left(trail, entry)
+        if pos < len(trail) and trail[pos] == entry:
+            return
+        trail.insert(pos, entry)
+        if len(trail) > self._MENU_TRAIL:
+            del trail[0]
 
     # -- listener thread ----------------------------------------------------
     def _run(self, listeners: list[Any] | None = None) -> None:
@@ -516,7 +711,7 @@ class AtspiEffectLog:
             # an AttributeError per slice, swallowed below, forever.
             return
         try:
-            self._pump()
+            self._pump(self._listeners if listeners is None else listeners)
         finally:
             # The worker owns the cleanup `stop()` could not do. Where
             # `stop()`'s own wait for the lock expired, it returned with the
@@ -557,18 +752,29 @@ class AtspiEffectLog:
                 # guess.
                 self._release_listeners(mine, timeout=None)
 
-    def _pump(self) -> None:
-        """The slice loop itself; see `_run` for what it is and is not allowed."""
+    def _pump(self, mine: list[Any]) -> None:
+        """The slice loop itself; see `_run` for what it is and is not allowed.
+
+        `mine` is this worker's own generation token -- the listener list
+        `start()` registered it with. The flag alone cannot end a
+        superseded worker, because it is mutable and a later `start()`
+        clears it; the identity check cannot be cleared (`start()` puts a
+        *new* list on the instance), so `self._listeners is not mine` ends
+        this worker however the flag has moved -- the same fact `_run`'s
+        exit path already turns on.
+        """
         failures = 0
-        while not self._stopping.is_set():
+        while not (self._stopping.is_set() or self._listeners is not mine):
             try:
                 with self._dispatch:
                     # Re-checked *after* acquiring, because the wait for the
                     # lock is unbounded: a slice that blocked here while a
                     # resolve held the lock would otherwise come out of that
                     # wait and dispatch once more, after `stop()` had already
-                    # returned.
-                    if self._stopping.is_set():
+                    # returned -- or, superseded and with the flag cleared by
+                    # a restart, come out of it and pump forever under the
+                    # new generation.
+                    if self._stopping.is_set() or self._listeners is not mine:
                         return
                     self._context.iteration(False)
             except Exception:  # noqa: BLE001 - see below
@@ -615,24 +821,25 @@ class AtspiEffectLog:
         widget = self._widget_of(event)
         if widget is None:
             return
-        try:
-            name = widget.get_name() or ""
-            role = widget.get_role_name() or ""
-            pid = widget.get_process_id()
-        except Exception:  # noqa: BLE001 - a reaped accessible is no effect
-            return
+        # Identity (name/role/pid) is NOT read here -- see
+        # `AtspiEffect.identified`: three synchronous round trips per
+        # delivered event, paid under the dispatch lock for events the time
+        # filter almost always discards, were the remaining bulk of the
+        # log's measured overhead. `nearest` reads them for the handful of
+        # candidates a click actually consults.
         with self._lock:
             self._effects.append(
                 AtspiEffect(
                     # time.monotonic, the pipeline's one clock -- press
                     # timestamps arrive rebased onto it, see AtspiEffect.at.
                     at=time.monotonic(),
-                    name=name,
-                    role=role,
-                    pid=pid,
+                    name="",
+                    role="",
+                    pid=None,
                     toplevel="",
                     source=widget,
                     selectable=self._is_selection(getattr(event, "type", "")),
+                    identified=False,
                 )
             )
 
@@ -677,11 +884,50 @@ class AtspiEffectLog:
                 if src.get_n_selected_children() > 0:
                     return src.get_selected_child(0)
                 return None
-            if "state-changed:selected" in etype:
-                return src if getattr(event, "detail1", 0) == 1 else None
+            if "state-changed:" in etype:
+                # Gained only, for every state. `selected` always filtered
+                # detail1, but `focused` and `pressed` fell through to the
+                # bare return below, so a state LOST was logged as an effect
+                # -- and a loss is never the reaction that names a press.
+                # Measured live on GNOME/Qt: choosing from a menu defocuses
+                # the menu's opener in the press's own instant, and that
+                # defocus (detail1=0, source 'Actions') outran the chosen
+                # item's own focus in the earliest-wins pick, so the click
+                # was named as its menu's opener and the replay re-opened
+                # the menu instead of choosing from it. The default is 1:
+                # only an explicit loss is a loss, and an event shape with
+                # no detail at all keeps the behavior it always had.
+                return src if getattr(event, "detail1", 1) != 0 else None
         except Exception:  # noqa: BLE001 - a selection iface that will not answer
             return None
-        return src  # focus:, state-changed:focused, state-changed:pressed
+        return src  # focus: -- gain-only by definition, it carries no detail
+
+    def _identify(self, effect: AtspiEffect) -> None:
+        """Fill `name`/`role`/`pid` from the source, once -- see `identified`.
+
+        The same deferral and the same memoisation as `_toplevel_of`:
+        assignment through `object.__setattr__` on the frozen dataclass,
+        safe because the effects live in a deque and nothing keys on the
+        fields being written. A source that no longer answers -- reaped
+        between the event and the click that asks -- is remembered as
+        identified with an empty name, which the caller's own `e.name`
+        filter discards; retrying it next pass would fail the same way.
+        """
+        if effect.identified or effect.source is None:
+            return
+        try:
+            name = effect.source.get_name() or ""
+            role = effect.source.get_role_name() or ""
+            pid = effect.source.get_process_id()
+        except Exception:  # noqa: BLE001 - a reaped accessible names nothing
+            # All three reset together: a partial read (a name without its
+            # role) would otherwise slip past the window-role filter, where
+            # the eager version dropped the whole event.
+            name, role, pid = "", "", None
+        object.__setattr__(effect, "name", name)
+        object.__setattr__(effect, "role", role)
+        object.__setattr__(effect, "pid", pid)
+        object.__setattr__(effect, "identified", True)
 
     def _toplevel_of(self, effect: AtspiEffect) -> str:
         """`effect`'s window name, walking its ancestry on first use.

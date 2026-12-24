@@ -29,10 +29,18 @@ from . import __version__
 from .analyzer import SyncOptions, infer_synchronization
 from .backends.base import CaptureUnavailable
 from .config import ConfigError, Settings, config_paths, load_settings
-from .generator import PROFILE, GeneratorOptions, generate, validate
+from .generator import (
+    PROFILE,
+    GeneratorOptions,
+    TargetingReport,
+    generate_with_targeting,
+    validate,
+)
 from .model import (
     Assertion,
     Event,
+    HotKey,
+    KeyStroke,
     MouseMove,
     Origin,
     Pause,
@@ -1495,7 +1503,7 @@ def _emit(
             )
     _warn_motion_without_waypoints(recording, settings)
     analyzed = _analyze(recording, settings)
-    source = generate(analyzed, _generator_options(settings))
+    source, targeting = generate_with_targeting(analyzed, _generator_options(settings))
     problems = validate(source)
     if save_session and settings.session_file:
         Recording(
@@ -1562,7 +1570,7 @@ def _emit(
             ),
             file=sys.stderr,
         )
-    _summarize(analyzed, problems)
+    _summarize(analyzed, problems, targeting)
     return 1 if problems else 0
 
 
@@ -1581,7 +1589,9 @@ def _recorded_span(recording: Recording) -> float:
     return max(stamps) - min(stamps) if stamps else 0.0
 
 
-def _summarize(recording: Recording, problems: list[str]) -> None:
+def _summarize(
+    recording: Recording, problems: list[str], targeting: TargetingReport
+) -> None:
     """Print what was recorded and anything that needs the user's attention."""
     observed = sum(1 for e in recording.events if e.origin is Origin.OBSERVED)
     inferred = len(recording.events) - observed
@@ -1597,10 +1607,64 @@ def _summarize(recording: Recording, problems: list[str]) -> None:
     span = _recorded_span(recording)
     if span >= 1.0:
         print(f"Recorded span: {span:.0f}s", file=sys.stderr)
+    _report_quality(recording, targeting)
     for note in recording.environment.notes:
         print(f"note: {note}", file=sys.stderr)
     for problem in problems:
         print(f"INVALID: {problem}", file=sys.stderr)
+
+
+def _report_quality(recording: Recording, targeting: TargetingReport) -> None:
+    """Say how the script aims its pointer actions, and whether checks exist.
+
+    The two things a reader needs before trusting a recording, printed while
+    they can still re-record: how many actions the generator aimed
+    semantically versus how many rendered as a coordinate -- each degraded
+    one named, with its why -- and whether any checks were recorded at all,
+    because a recording with none replays the workflow without verifying its
+    outcome. The counts are the generator's own (`TargetingReport`), not a
+    census of the recording's targets: an element on the target does not
+    mean the rendered call aims at it -- every drag and scroll, a right
+    click, and anything under --absolute-coordinates renders through the
+    pointer -- and classifying here from the target fields alone reported
+    those as named while the file said otherwise. Counts only; deliberately
+    not a portability claim, since a named locator can still be duplicated,
+    localized or absent on another machine.
+    """
+    total = targeting.named + targeting.window_relative + targeting.absolute
+    if total:
+        print(
+            f"Pointer actions: {total} -- {targeting.named} named, "
+            f"{targeting.window_relative} window-relative, "
+            f"{targeting.absolute} absolute",
+            file=sys.stderr,
+        )
+        for aim in targeting.degraded:
+            print(
+                f"  {aim.shape}: {aim.kind} at ({aim.x}, {aim.y}) -- {aim.reason}",
+                file=sys.stderr,
+            )
+    checks = sum(1 for event in recording.events if isinstance(event, Assertion))
+    # HotKey too: a shortcut-only recording (one Ctrl+S) holds neither a
+    # KeyStroke nor a TextInput, and it still replays a workflow whose
+    # outcome a check could verify.
+    acted = total > 0 or any(
+        isinstance(event, (HotKey, KeyStroke, TextInput)) for event in recording.events
+    )
+    if checks:
+        print(f"Checks recorded: {checks}", file=sys.stderr)
+    elif acted:
+        # Keyboard-only workflows need the notice exactly as pointer ones do
+        # -- a recording that only types and never checks is still a replay
+        # without a verdict. Only a recording with no actions at all is
+        # spared it, since there is nothing a check could assert on.
+        print(
+            "Checks recorded: none -- the script replays the workflow "
+            "without verifying its outcome; press the check key over a "
+            "control while recording (--check-key, default ctrl+1) to "
+            "assert on it.",
+            file=sys.stderr,
+        )
 
 
 def _doctor(settings: Settings) -> int:

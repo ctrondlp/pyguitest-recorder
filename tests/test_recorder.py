@@ -86,6 +86,34 @@ def test_a_successful_start_opens_the_session_and_the_backend() -> None:
     assert not session.closed
 
 
+def test_a_restarted_recorder_can_be_stopped_again() -> None:
+    # `stop` latches `_stopping` so a second stop is a no-op, but the latch
+    # used to outlive the recording: `start` never reset it, so a reused or
+    # restarted Recorder -- public API, and `start`'s own failure path calls
+    # `stop` -- could never be stopped again. Its next run never claimed the
+    # context and every later stop returned at the guard, with the capture
+    # backend still recording input and the session never closed.
+    first_session, second_session = FakeSession(), FakeSession()
+    first_backend, second_backend = FakeBackend(fails=False), FakeBackend(fails=False)
+    recorder = _recorder(first_session)
+    with mock.patch(
+        "pyguitest_recorder.recorder.choose_backend", return_value=first_backend
+    ):
+        recorder.start()
+    recorder.stop()
+    assert first_backend.stopped
+
+    recorder._open_session = mock.Mock(return_value=second_session)  # type: ignore[method-assign]
+    with mock.patch(
+        "pyguitest_recorder.recorder.choose_backend", return_value=second_backend
+    ):
+        recorder.start()
+    assert recorder._stopping is False
+    recorder.stop()
+    assert second_backend.stopped, "the second recording's capture was unstoppable"
+    assert second_session.closed, "the second recording's session leaked"
+
+
 def test_a_motion_setting_with_nothing_to_record_from_is_refused_here_too() -> None:
     # `Recorder` is public API, so the command line is not the only capture
     # path. The refusal lives on the record path rather than in
@@ -731,12 +759,38 @@ class TestLagFeedsTheNormalizer:
 class TestCooperativeInterrupts:
     """On X11 an interrupt stops capture; it is never raised into `run`."""
 
-    def test_only_the_x11_backend_asks_for_it(self):
-        for name, expected in (("xrecord", True), ("win32", False), ("macos", False)):
+    def test_the_backends_own_declaration_decides_it(self):
+        # By attribute, not by backend name: a future backend with the same
+        # fragile consumer (per-call connection state an async exception can
+        # tear mid-request) declares `needs_cooperative_stop` next to that
+        # consumer, instead of the shared Recorder having to learn its name
+        # -- the drift that silently handed raise-style interrupts to any
+        # rename or sibling and reproduced the 90s no-stop hang.
+        for declared in (True, False):
             recorder = Recorder(settings=Settings())
             recorder._backend = mock.Mock()
-            recorder._backend.name = name
-            assert recorder.cooperative_interrupts is expected, name
+            recorder._backend.needs_cooperative_stop = declared
+            assert recorder.cooperative_interrupts is declared
+
+    def test_every_backend_declares_it_and_only_xrecord_needs_it(self):
+        # The class attributes, read without constructing anything: the
+        # declaration must exist on each backend (a missing one would read
+        # as False through getattr and silently change interrupt behavior)
+        # and only python-xlib's consumer carries the fragility today.
+        from pyguitest_recorder.backends.macos import MacosCaptureBackend
+        from pyguitest_recorder.backends.wayland import WaylandCaptureBackend
+        from pyguitest_recorder.backends.win32 import Win32CaptureBackend
+        from pyguitest_recorder.backends.x11 import X11CaptureBackend
+
+        declared = {
+            X11CaptureBackend: True,
+            Win32CaptureBackend: False,
+            MacosCaptureBackend: False,
+            WaylandCaptureBackend: False,
+        }
+        for backend, expected in declared.items():
+            assert "needs_cooperative_stop" in vars(backend), backend.__name__
+            assert backend.needs_cooperative_stop is expected, backend.__name__
 
     def test_with_no_backend_it_is_not_cooperative(self):
         assert Recorder(settings=Settings()).cooperative_interrupts is False
@@ -763,6 +817,68 @@ class TestCooperativeInterrupts:
         )
         typed = "".join(getattr(e, "text", "") for e in recording.events)
         assert 0 < len(typed) < 6
+
+    def test_an_abandoned_tail_does_not_outlive_the_recording(self):
+        # The same latch shape `_stopping` had: `abandon_tail` set the flag
+        # and nothing cleared it, so a reused Recorder's next run broke off
+        # after its first absorbed event and carried a false "interrupted a
+        # second time" note about a recording nobody interrupted.
+        recorder = _recorder(FakeSession())
+
+        class Backend(FakeBackend):
+            def events(self_inner):
+                for i in range(3):
+                    yield RawEvent(
+                        kind="key_press", timestamp=1.0 + i, keysym="a", text="a"
+                    )
+
+        with mock.patch(
+            "pyguitest_recorder.recorder.choose_backend", return_value=Backend()
+        ):
+            recorder.start()
+        recorder.abandon_tail()
+        recorder.run()
+        recorder.stop()
+
+        recorder._open_session = mock.Mock(  # type: ignore[method-assign]
+            return_value=FakeSession()
+        )
+        with mock.patch(
+            "pyguitest_recorder.recorder.choose_backend", return_value=Backend()
+        ):
+            recorder.start()
+        assert recorder._abandon_tail is False
+        recording = recorder.run()
+        assert not any(
+            "interrupted a second time" in note for note in recording.environment.notes
+        )
+        assert "".join(getattr(e, "text", "") for e in recording.events) == "aaa"
+
+    def test_the_per_run_tallies_do_not_outlive_the_recording_either(self):
+        # The end-of-run notes read these: left standing, a lag or an
+        # injected F15 from recording A wrote A's note into recording B.
+        recorder = _recorder(FakeSession())
+        with mock.patch(
+            "pyguitest_recorder.recorder.choose_backend",
+            return_value=FakeBackend(fails=False),
+        ):
+            recorder.start()
+            recorder.stop()
+            recorder._worst_lag = 5.0
+            recorder._lag_reported_at = 123.0
+            recorder._injected_keys = ["F15"]
+            recorder._injected_text_keys = 4
+            recorder._excluded_events = 2
+            recorder._open_session = mock.Mock(  # type: ignore[method-assign]
+                return_value=FakeSession()
+            )
+            recorder.start()
+        assert recorder._worst_lag == 0.0
+        assert recorder._lag_reported_at == 0.0
+        assert recorder._injected_keys == []
+        assert recorder._injected_text_keys == 0
+        assert recorder._excluded_events == 0
+        recorder.stop()
 
     def test_a_stop_from_another_thread_still_consumes_what_was_queued(self):
         import threading

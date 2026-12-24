@@ -863,6 +863,26 @@ class TestWindowExclusion:
         event = WindowActivate(window=self._vault())
         assert len(windows_of(event)) == 1
 
+    def test_a_drag_route_through_an_excluded_window_is_excluded(self):
+        # The privacy leak the route check closes: a drag between two public
+        # windows whose recorded path crossed the vault passed the check on
+        # its endpoints alone, so the vault's own title landed in
+        # session.json and its waypoints rendered as via=[...] in the
+        # generated script -- the exact window the user asked to keep out.
+        from pyguitest_recorder.model import excluded, windows_of
+
+        event = Drag(
+            start=Target(x=1, y=2, window=WindowRef(title="Editor")),
+            end=Target(x=900, y=900, window=WindowRef(title="Terminal")),
+            route=(
+                Target(x=300, y=300, window=WindowRef(title="Editor")),
+                Target(x=500, y=500, window=self._vault()),
+                Target(x=700, y=700, window=WindowRef(title="Terminal")),
+            ),
+        )
+        assert "Secrets - KeePassXC" in [w.title for w in windows_of(event)]
+        assert excluded(event, ("*keepassxc*",))
+
     def test_an_unattributed_event_has_no_windows_and_never_matches(self):
         from pyguitest_recorder.model import excluded, windows_of
 

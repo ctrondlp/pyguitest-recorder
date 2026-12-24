@@ -62,7 +62,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 from ._xkb import XkbTranslator
-from .base import CaptureUnavailable, RawEvent, pending_from
+from .base import CaptureUnavailable, RawEvent, drain_from, pending_from
 
 if TYPE_CHECKING:
     from ._screencast import CursorSource
@@ -224,6 +224,37 @@ def drm_screen_size() -> tuple[int, int] | None:
     return None
 
 
+def _qualifying_device(evdev: ModuleType, e: Any, path: str) -> Any | None:
+    """Open `path` and hand back the device if it is a keyboard or pointer.
+
+    The open-and-ioctl probe `pick_devices`, `_rescan` and the trustworthy-
+    pointer check share -- each used to run its own copy, and two of them
+    ran it *twice* per device (a sweep inside `pick_devices` and a reopen
+    at the caller). The device comes back **open**, so a caller that wants
+    to keep it (the rescan) registers the very handle the probe read,
+    rather than paying a second open; a caller that only wanted the answer
+    closes it. None for a device that is unreadable, vanished between the
+    open and the ioctl (hotplug churn -- the rescan runs on the reader
+    thread, where an escaped OSError would end capture for the rest of the
+    run), or is neither a keyboard nor a pointer.
+    """
+    try:
+        dev = evdev.InputDevice(path)
+    except OSError:
+        return None  # not readable -- wrong permissions or gone
+    try:
+        caps = dev.capabilities()
+    except OSError:
+        with contextlib.suppress(OSError):
+            dev.close()
+        return None
+    if not _wants_device(e, caps):
+        with contextlib.suppress(OSError):
+            dev.close()
+        return None
+    return dev
+
+
 def pick_devices() -> list[str]:
     """Paths of the readable keyboard and pointer devices, buttons excluded."""
     evdev = _evdev()
@@ -231,21 +262,10 @@ def pick_devices() -> list[str]:
 
     chosen = []
     for path in evdev.list_devices():
-        try:
-            dev = evdev.InputDevice(path)
-        except OSError:
-            continue  # not readable -- wrong permissions or gone
-        try:
-            caps = dev.capabilities()
-        except OSError:
-            # Vanished between open and the ioctl (hotplug churn); the
-            # rescan that calls this runs on the reader thread, where an
-            # escaped OSError would end capture for the rest of the run.
-            with contextlib.suppress(OSError):
-                dev.close()
+        dev = _qualifying_device(evdev, e, path)
+        if dev is None:
             continue
-        if _wants_device(e, caps):
-            chosen.append(path)
+        chosen.append(path)
         with contextlib.suppress(OSError):
             dev.close()
     return chosen
@@ -311,7 +331,14 @@ def pointer_position_is_trustworthy() -> bool:
         return False
 
     has_absolute = False
-    for path in pick_devices():
+    # One pass over the device nodes, ended at the first absolute pointer:
+    # this used to iterate pick_devices() -- itself a full open-and-ioctl
+    # sweep -- and then re-open every picked device for the same capability
+    # reads, doubling a 10-30 node sweep to ~40-60 opens per backend
+    # selection and per --doctor probe, and kept sweeping after the answer
+    # was settled. The predicate below already requires pointer buttons, so
+    # asking every node directly filters exactly as the picked set did.
+    for path in evdev.list_devices():
         try:
             dev = evdev.InputDevice(path)
         except OSError:
@@ -327,10 +354,22 @@ def pointer_position_is_trustworthy() -> bool:
         if pointer_buttons and e.BTN_TOOL_FINGER not in keys and e.EV_ABS in caps:
             absinfo = dict(caps[e.EV_ABS])
             ax, ay = absinfo.get(e.ABS_X), absinfo.get(e.ABS_Y)
-            if ax is not None and ay is not None and ax.max > ax.min:
+            # Both axes carry a range, not just X. `_learn_abs_range`
+            # registers a device only when each axis has one to scale by, so
+            # a degenerate Y is a device this backend will not follow
+            # absolutely -- counting it here would claim an absolute source
+            # that nothing goes on to track.
+            if (
+                ax is not None
+                and ay is not None
+                and ax.max > ax.min
+                and ay.max > ay.min
+            ):
                 has_absolute = True
         with contextlib.suppress(OSError):
             dev.close()
+        if has_absolute:
+            return True
     return has_absolute
 
 
@@ -402,6 +441,12 @@ class WaylandCaptureBackend:
     """Capture raw input from evdev devices below the compositor."""
 
     name = "wayland-evdev"
+
+    needs_cooperative_stop = False
+    """The consumer here holds no per-call connection state an async
+    exception can tear mid-request -- evdev reads happen on the reader
+    thread, not the consumer -- so Ctrl-C may raise into `run` and the
+    bounded `drain` below ends the recording at the interrupt."""
 
     def __init__(
         self,
@@ -758,6 +803,18 @@ class WaylandCaptureBackend:
         VM's integration pointer) does; their ABS events are ignored outright
         and only their button clicks are recorded, stamped from the tracked
         or ScreenCast position like a relative mouse's.
+
+        **Each axis has to span something, and both are checked.** A range is
+        a divisor -- `_scale_abs` maps a device unit with
+        `(value - min) * (extent - 1) / (max - min)` -- so an axis whose `max`
+        equals its `min` is a division by zero rather than a narrow range.
+        Only X was guarded while the seed below reads both axes, so a device
+        with a real X range and a degenerate Y took `start()` down with a bare
+        `ZeroDivisionError` before a single device had been read, and a later
+        event on one ended the recording through `_run`'s thread-boundary
+        `except` instead. Leaving it unregistered passes the raw device units
+        through, which is the honest answer for a device whose geometry cannot
+        be mapped -- the same one an unknown screen size already gets.
         """
         try:
             caps = dev.capabilities()
@@ -781,7 +838,7 @@ class WaylandCaptureBackend:
             return
         absinfo = dict(caps[e.EV_ABS])
         ax, ay = absinfo.get(e.ABS_X), absinfo.get(e.ABS_Y)
-        if ax is None or ay is None or ax.max <= ax.min:
+        if ax is None or ay is None or ax.max <= ax.min or ay.max <= ay.min:
             return
         fd = dev.fileno()
         self._abs_ranges[fd] = (ax.min, ax.max, ay.min, ay.max)
@@ -826,16 +883,12 @@ class WaylandCaptureBackend:
 
         The end-of-stream marker is put back rather than swallowed, so a
         reader that calls `events` afterwards still terminates.
+        `base.drain_from` is the implementation, as on every sibling: this
+        backend's variant had drifted its own sentinel spelling (None) and
+        dropped the error-skip branch -- inert here, since the reader queues
+        no exceptions, but a drift all the same.
         """
-        for _ in range(self._queue.qsize()):
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:  # pragma: no cover - qsize raced a consumer
-                return
-            if item is None:
-                self._queue.put(None)
-                return
-            yield item
+        return drain_from(self._queue, None)
 
     def stop(self) -> None:
         """Stop the reader and release the devices. Safe to call more than once.
@@ -998,6 +1051,19 @@ class WaylandCaptureBackend:
                     watched.discard(key.data.path)
                     with contextlib.suppress(OSError):
                         key.data.close()
+                    # The survivors' buffered input first: the consumer takes
+                    # the queue in arrival order, so a synthesized release
+                    # enqueued now would outrun an OLDER keystroke still
+                    # sitting in another keyboard's kernel buffer -- an X
+                    # typed under the departed device's Ctrl then decoded
+                    # after Ctrl's release, and the chord recorded as a
+                    # plain x the desktop never saw.
+                    drained = self._drain_survivors(e, sel)
+                    # Before `_forget_fd`, which drops the held-key record
+                    # the synthesis reads. `drained` rides along so the
+                    # vanished-device note can admit the ambiguity the drain
+                    # order leaves -- see `_release_the_departed`.
+                    self._release_the_departed(e, key.fd, drained=drained)
                     # After the close, since the descriptor number is only
                     # free to be reissued once it is closed -- see `_forget_fd`.
                     self._forget_fd(key.fd)
@@ -1026,12 +1092,21 @@ class WaylandCaptureBackend:
         """
         import selectors  # noqa: PLC0415
 
-        for path in pick_devices():
+        # The cheap glob first, the probe only for paths not already
+        # watched: this used to run the whole pick_devices() sweep -- an
+        # open and a capability ioctl for every /dev/input node on the box
+        # -- every `_RESCAN_SECONDS`, on the same thread decoding live
+        # input, only to discard the watched ones; a ten-minute recording
+        # paid thousands of pointless device opens, and each genuinely new
+        # device was then opened a second time. `_qualifying_device` hands
+        # back the open handle its own probe read, so a new device costs
+        # exactly one open.
+        evdev = _evdev()
+        for path in evdev.list_devices():
             if path in watched:
                 continue
-            try:
-                dev = _evdev().InputDevice(path)
-            except OSError:
+            dev = _qualifying_device(evdev, e, path)
+            if dev is None:
                 continue
             try:
                 self._use_monotonic_clock(dev)
@@ -1187,6 +1262,124 @@ class WaylandCaptureBackend:
         return {
             code for code in range(e.KEY_MAX + 1) if buf[code // 8] & (1 << (code % 8))
         }
+
+    def _drain_survivors(self, e: Any, sel: Any) -> int:
+        """Decode what the remaining devices hold buffered; how many events.
+
+        Called on a device's departure, before `_release_the_departed`
+        synthesizes its releases: those are stamped and queued *now*, and
+        the consumer takes the queue in arrival order, so a keystroke an
+        older device buffered before the removal has to be decoded first or
+        the synthesized release outruns it. The departed device is already
+        unregistered, so the selector map is exactly the survivors; each
+        `read()` drains that device's kernel buffer to empty (python-evdev
+        raises BlockingIOError at the end, same as the main loop's read).
+        A survivor that raises OSError here just died too -- it is left
+        registered, so the next select pass hands it to the removal path
+        with its own held-key record still intact.
+
+        The count is for the vanished-device note, because this order has a
+        residual ambiguity of its own: a keystroke typed AFTER the desktop
+        had already released the departed device's keys but before this
+        reader noticed the removal (it only can on its next select pass)
+        drains here too, ahead of the synthesized release, and is recorded
+        under a hold the desktop no longer had. The fds carry no removal
+        time, so capture cannot split the two cases -- the note admits it
+        instead. See `_release_the_departed`.
+        """
+        drained = 0
+        for key in list(sel.get_map().values()):
+            try:
+                for ev in key.data.read():
+                    self._decode(e, ev, key.data.fileno())
+                    drained += 1
+            except OSError:  # BlockingIOError included: the buffer is empty
+                continue
+        return drained
+
+    def _release_the_departed(self, e: Any, fd: int, drained: int = 0) -> None:
+        """Release whatever a vanished device still held, as libinput does.
+
+        The kernel's input core releases a removed device's keys toward its
+        handlers, but an evdev reader is not one of them: measured live
+        (Ubuntu 26.10), a reader holding the fd gets ENODEV and never the
+        releases, so a modifier pressed on a device that then vanished
+        stayed down in the recording for its whole remaining length -- the
+        very next keystroke on any other device recorded as a chord (a
+        phantom ctrl+x on the torture probe) while the desktop, whose
+        libinput synthesizes exactly these releases on removal, typed a
+        plain x. The recording has to match what the desktop experienced,
+        so the releases are synthesized here too, through the same
+        `_SyntheticKey` path the SYN_DROPPED resync uses, and the recording
+        says so rather than silently repairing it.
+
+        Only for codes no *other* device still holds -- key or pointer
+        button alike, since `_held_keys` tracks both. A seat's logical state
+        is the union over its devices, which is how libinput reconciles a
+        removal too: with two keyboards holding Ctrl, the one that vanishes
+        takes its own claim away and nothing more, and a release emitted
+        anyway dropped Ctrl from the normalizer's shared modifier set while
+        the surviving keyboard still held it -- the very next Ctrl+X
+        recorded as a plain x. The departed device's own record needs no
+        per-code upkeep here: `_forget_fd`, right after this at the call
+        site, drops it whole.
+        """
+        import time  # noqa: PLC0415
+
+        held = self._held_keys.get(fd)
+        if not held:
+            return
+        # Monotonic unconditionally: these events are synthesized locally at
+        # this very moment, not read off the device, and they go through
+        # `_decode_key` directly -- past `_decode`, whose `_clock_offset`
+        # rebase is what makes a realtime-stamped device's events comparable.
+        # Picking `time.time()` for an fd absent from `_monotonic_fds` put an
+        # epoch stamp into a monotonic stream, and `_gap` then rendered the
+        # decades between the two clocks as a `gui.wait(...)`.
+        ts = time.monotonic()
+        elsewhere: set[int] = set()
+        for other_fd, codes in self._held_keys.items():
+            if other_fd != fd:
+                elsewhere |= codes
+        # `sorted` copies: `_decode_key` discards each code from the same set
+        # as it goes -- which is also why the count for the note is taken
+        # BEFORE the loop: read after it, `len(held)` is what remains, and
+        # the note understated a one-key hold as "still held 0".
+        released = [code for code in sorted(held) if code not in elsewhere]
+        total = len(held)
+        kept = total - len(released)
+        for code in released:
+            self._decode_key(e, _SyntheticKey(code, 0), ts, fd)
+        note = f"an input device vanished while it still held {total} key(s)/button(s)"
+        if released:
+            note += (
+                "; the releases the compositor synthesizes for a removed "
+                "device were added to this recording too, so nothing stays "
+                "held by a device that no longer exists"
+            )
+        if kept:
+            note += (
+                f" ({kept} left held: another device on the seat still "
+                f"holds {'them' if kept > 1 else 'it'})"
+            )
+        if released and drained:
+            # The ambiguity the drain order leaves, admitted rather than
+            # repaired: those events are recorded ahead of the synthesized
+            # releases, which is right for everything typed while the
+            # device was still attached -- but the desktop releases a
+            # removed device's keys the instant it goes, and this reader
+            # only notices on its next pass, so anything typed inside that
+            # gap is recorded under a hold the desktop had already dropped.
+            # The fds carry no removal time to split the two cases with.
+            note += (
+                f"; {drained} event(s) from the remaining devices were read "
+                f"during the removal and are recorded ahead of these "
+                f"releases -- any of them typed after the desktop had "
+                f"already dropped the departed device's keys (which this "
+                f"recorder can only notice after the fact) may be recorded "
+                f"under a hold the desktop no longer had"
+            )
+        self.notes.append(note)
 
     def _track_held(self, fd: int | None, code: int, value: int) -> None:
         """Record that a code went down or came up, for overrun reconciliation.

@@ -654,9 +654,26 @@ class _DeferringResolver:
     def resolve_window(self, x, y, screen=0):
         return Target(x=x, y=y, screen=screen, window=self.window)
 
-    def attribute_effect_final(self, when, title, *, until=None, element=None):
+    def names_clicks_from_effects(self):
+        return True
+
+    def effect_attribution_stands(self, when, until):
+        return True
+
+    def effect_selection_stands(self, when, until):
+        return True
+
+    def attribute_effect_final(
+        self, when, title, *, until=None, element=None, pid=None
+    ):
         self.calls.append((when, until, element))
         return self.ref if (self.ref and title == self.window.title) else None
+
+    def resolve_hover(self, x, y, screen=0, when=None):
+        return self.resolve(x, y, screen, when, spend=False)
+
+    def element_text(self, target):
+        return None
 
     def close(self):
         pass
@@ -783,6 +800,51 @@ def test_a_modifier_pressed_while_the_button_is_held_bounds_nothing(
     drain(normalizer, raws)
     normalizer.attribute_pending_effects()
     assert [(when, until) for when, until, _ in resolver.calls] == [(1.0, None)]
+
+
+def test_a_completed_lone_tap_bounds_the_deferred_click_before_it(
+    press, release, key, window
+):
+    # A modifier going down bounds nothing (the test above), but a completed
+    # tap is an action the same as any emitted KeyStroke: tapping Alt opens
+    # the application's menu, and left unbounded the earlier click's span
+    # reached the menu's gained effects and final attribution renamed a plain
+    # button to the menu its OWN Alt tap opened -- emitted into the script
+    # before the tap. Bounded at the tap's press, the stamp its KeyStroke
+    # carries.
+    resolver = _DeferringResolver(window, ref=None)
+    normalizer = Normalizer(resolver=resolver)
+    raws = [
+        press(1.0),
+        release(1.02),
+        key(1.5, "Alt_L"),
+        key(1.6, "Alt_L", kind="key_release"),
+    ]
+    events = drain(normalizer, raws)
+    assert any(isinstance(e, KeyStroke) and e.key == "Alt_L" for e in events)
+    normalizer.attribute_pending_effects()
+    assert [(when, until) for when, until, _ in resolver.calls] == [(1.0, 1.5)]
+
+
+def test_a_lone_tap_during_a_hold_marks_the_held_click_keyed(
+    press, release, key, window
+):
+    # The `_Pending.keyed` half of the same rule: the click is only queued at
+    # its release, after the tap has been handled, so `_close_pending_effects`
+    # at the tap finds nothing to bound -- the stamp has to be kept on the
+    # held press and applied when the click is queued, exactly as a real
+    # key's is.
+    resolver = _DeferringResolver(window, ref=None)
+    normalizer = Normalizer(resolver=resolver)
+    raws = [
+        press(1.0),
+        key(1.3, "Alt_L"),
+        key(1.35, "Alt_L", kind="key_release"),
+        release(1.5),
+    ]
+    drain(normalizer, raws)
+    normalizer.attribute_pending_effects()
+    assert [(when, until) for when, until, _ in resolver.calls] == [(1.0, 1.3)]
 
 
 def test_a_drag_bounds_the_deferred_click_before_it(press, release, window):
@@ -1148,21 +1210,26 @@ def test_a_revoked_click_name_is_dropped_from_the_typing_fallback(
     assert (typed.target.x, typed.target.y) == (0, 0)
 
 
-def test_a_click_already_known_selectable_or_not_is_not_deferred(
+def test_a_click_already_known_selectable_or_not_is_left_as_named(
     press, release, window
 ):
     # The live path settled both: a selection effect named a selectable row,
-    # and a hit-tested push button is known not selectable. Neither needs a
-    # second look.
+    # and a hit-tested push button is known not selectable. The final pass is
+    # still consulted -- it arbitrates menu overrides now, so it has to see
+    # every click -- but with nothing to say (ref=None) the click stays
+    # exactly what the live pass made it; the untouchability of a settled
+    # selection is `attribute_effect_final`'s own rule.
     for live in (
         ElementRef(role="list item", name="Cherry", selectable=True),
         ElementRef(role="push button", name="Save", selectable=False),
     ):
         resolver = _DeferringResolver(window, ref=None, live=live)
         normalizer = Normalizer(resolver=resolver)
-        drain(normalizer, [press(1.0), release(1.02)])
+        events = drain(normalizer, [press(1.0), release(1.02)])
         normalizer.attribute_pending_effects()
-        assert resolver.calls == []
+        assert len(resolver.calls) == 1
+        (click,) = [e for e in events if isinstance(e, Click)]
+        assert click.target.element == live
 
 
 def test_a_click_is_settled_as_soon_as_the_next_action_bounds_it(
@@ -1278,7 +1345,9 @@ def test_a_live_name_the_resolver_stands_by_is_kept(press, release, window):
     assert first.target.element == row
     assert first.target.reason is None
     assert resolver.asked == [(1.0, 1.3)]
-    assert resolver.calls == []  # known selectable: nothing left to ask the pass
+    # The final pass is consulted (it arbitrates menu overrides), but a
+    # settled selection is untouchable inside it -- the name stands.
+    assert len(resolver.calls) == 1
 
 
 def test_pause_is_emitted_after_the_click_that_preceded_it(press, release):
@@ -1381,6 +1450,26 @@ def test_the_check_key_records_a_check_instead_of_a_keystroke(key):
     assert [type(e).__name__ for e in events] == ["Assertion"]
     assert events[0].check == "text"
     assert events[0].expected == "Saved"
+
+
+def test_the_check_chords_own_modifier_is_not_also_a_tap(key):
+    # The chord's Ctrl press seeded a lone-tap candidate, and the matched
+    # check returned before the candidate was cleared -- so releasing Ctrl
+    # emitted a KeyStroke the replay then tapped into the application: a
+    # bare Ctrl under the default check key, or a menu-bar-opening Alt
+    # under check_key="alt+1". The chord is the recorder's own, and
+    # NormalizerOptions.check_key promises all of it is swallowed --
+    # releases included.
+    events = drain(
+        Normalizer(resolver=observed("label", "Status", text="Saved")),
+        [
+            key(1.0, "Control_L"),
+            key(1.05, "1"),
+            key(1.1, "1", kind="key_release"),
+            key(1.2, "Control_L", kind="key_release"),
+        ],
+    )
+    assert [type(e).__name__ for e in events] == ["Assertion"]
 
 
 def test_the_check_key_can_be_switched_off(key):
@@ -1790,6 +1879,63 @@ def test_shift_is_kept_in_a_combination_that_has_another_modifier(key):
     )
     assert [type(e).__name__ for e in events] == ["HotKey"]
     assert events[0].keys == ("ctrl", "shift", "S")
+
+
+def test_a_lone_super_tap_is_a_keystroke_not_silence(key):
+    # Tapping the Super/Windows key opens Start or the GNOME Activities
+    # overview, and the capture backends record the press-release pair
+    # faithfully on every platform -- but the normalizer consumed it as pure
+    # modifier state, with no event and no comment (where even an unnameable
+    # key leaves one). The click that followed then replayed against a
+    # desktop whose menu never opened, clicking whatever sat at that
+    # coordinate.
+    events = drain(
+        Normalizer(),
+        [
+            key(1.0, "Super_L"),
+            key(1.1, "Super_L", kind="key_release"),
+        ],
+    )
+    assert [type(e).__name__ for e in events] == ["KeyStroke"]
+    assert events[0].key == "Super_L"
+
+
+def test_a_modifier_used_by_a_chord_is_not_also_a_tap(key):
+    events = drain(
+        Normalizer(),
+        [
+            key(1.0, "Super_L"),
+            key(1.05, "e"),
+            key(1.1, "Super_L", kind="key_release"),
+        ],
+    )
+    assert [type(e).__name__ for e in events] == ["HotKey"]
+
+
+def test_a_modifier_consumed_by_a_click_is_not_a_tap(key, press, release):
+    events = drain(
+        Normalizer(),
+        [
+            key(1.0, "Control_L"),
+            press(1.05),
+            release(1.1),
+            key(1.2, "Control_L", kind="key_release"),
+        ],
+    )
+    assert not any(isinstance(e, KeyStroke) for e in events)
+
+
+def test_two_modifiers_down_together_are_a_forming_chord_not_taps(key):
+    events = drain(
+        Normalizer(),
+        [
+            key(1.0, "Control_L"),
+            key(1.05, "Super_L"),
+            key(1.1, "Super_L", kind="key_release"),
+            key(1.15, "Control_L", kind="key_release"),
+        ],
+    )
+    assert not any(isinstance(e, KeyStroke) for e in events)
 
 
 def test_shift_alone_is_still_text_not_a_hotkey(key):

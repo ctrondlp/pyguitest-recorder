@@ -445,7 +445,24 @@ def choose_backend(settings: Settings) -> CaptureBackend:
     if name == "wayland":
         return _choose_wayland(settings)
     if _xrecord_would_be_a_phantom(settings):
-        return _choose_wayland(settings)
+        try:
+            return _choose_wayland(settings)
+        except CaptureUnavailable as exc:
+            # The diversion's build can fail *after* its gate passed -- the
+            # evdev devices' ACL changed between the two reads, say. The
+            # session still runs XWayland, so silently falling back to
+            # xrecord here would hand back exactly the phantom this gate
+            # exists to refuse (measured: 0 events for clicks on a native
+            # Wayland window). What the refusal owes the user instead is
+            # the whole picture: why the working X server was not used,
+            # and how to ask for it anyway.
+            raise CaptureUnavailable(
+                f"{exc} (This session runs XWayland, so `auto` declined "
+                "xrecord: it would record only the X clients' input, which "
+                "on a native-Wayland desktop is usually nothing at all. To "
+                "record the XWayland clients through the X server anyway, "
+                "name it: --backend xrecord.)"
+            ) from exc
     try:
         return _choose_xrecord(settings)
     except CaptureUnavailable:
@@ -1001,6 +1018,36 @@ class Recorder:
         session is opened; `main()` catches `ConfigError` either way.
         """
         self.settings.validate_motion_for_capture()
+        with self._lifecycle:
+            # A fresh capture gets a fresh lifecycle. `stop` latches
+            # `_stopping` so a second stop is a no-op, but the latch used to
+            # outlive the recording: `start` never reset it, so a reused or
+            # restarted Recorder -- public API, and `start`'s own failure
+            # path calls `stop` -- could never be stopped again. Its next
+            # `run` read `already_stopped`, never claimed the context, and
+            # every later `stop`/`__exit__` returned at the guard with the
+            # capture backend still recording input and the session and
+            # effect log never closed. `_abandon_tail` is the same shape of
+            # latch (a second interrupt sets it, nothing cleared it): left
+            # standing, a reused Recorder's next run broke off after its
+            # first absorbed event and carried a false "interrupted a second
+            # time" note.
+            self._stopping = False
+            self._abandon_tail = False
+            # The recording is lifecycle state too: the environment and its
+            # notes were already rebuilt per start (below), but the event
+            # list rode along, so a reused Recorder's second recording
+            # opened with the first one's events already in it. And so are
+            # the per-run tallies the end-of-run notes read: left standing,
+            # a lag or an injected F15 from recording A wrote A's note into
+            # recording B. A new Recording object rather than clearing the
+            # old one in place, so a caller still holding A sees A.
+            self.recording = Recording()
+            self._worst_lag = 0.0
+            self._lag_reported_at = 0.0
+            self._injected_keys = []
+            self._injected_text_keys = 0
+            self._excluded_events = 0
         self._backend = choose_backend(self.settings)
         display = self.settings.display or os.environ.get("DISPLAY", "")
         # Notes are collected before the environment block replaces it, and
@@ -1306,18 +1353,24 @@ class Recorder:
     def cooperative_interrupts(self) -> bool:
         """Whether an interrupt must stop capture rather than raise into `run`.
 
-        True for X11. An exception delivered asynchronously to the consuming
-        thread lands wherever it happens to be, and on a recording that has
-        fallen behind that is almost always inside a python-xlib request --
-        python-xlib keeps per-connection bookkeeping it does not protect, so an
-        exception mid-request leaves the connection believing another thread is
-        still receiving. The tail collection that follows reuses that connection
-        and spins forever: reproduced with no recorder at all, three runs in
-        three, and live as a recording that would not stop 90 seconds after
-        SIGTERM. So on X11 a signal asks for a stop the way the stop key does,
-        from another thread, and `run` finishes normally.
+        Read off the backend's own `needs_cooperative_stop` -- a property of
+        its consumer, declared where that consumer lives, by attribute
+        rather than by backend *name* the way `pending`/`stop_pressed_at`
+        already are. The name comparison this replaces meant any future
+        backend sharing the fragility (a second X-based capture, a renamed
+        xrecord, a D-Bus-pumping one with per-call connection state)
+        silently got raise-style interrupts and reproduced the measured
+        hang: an exception delivered asynchronously to the consuming thread
+        lands wherever it happens to be, and on a recording that has fallen
+        behind that is almost always inside a python-xlib request --
+        per-connection bookkeeping it does not protect, so the connection
+        believes another thread is still receiving and the tail collection
+        that reuses it spins forever (a recording that would not stop 90
+        seconds after SIGTERM). Where this is True a signal asks for a stop
+        the way the stop key does, from another thread, and `run` finishes
+        normally.
         """
-        return getattr(self._backend, "name", "") == "xrecord"
+        return bool(getattr(self._backend, "needs_cooperative_stop", False))
 
     def abandon_tail(self) -> None:
         """Stop working through the backlog, keeping the recording as it stands.

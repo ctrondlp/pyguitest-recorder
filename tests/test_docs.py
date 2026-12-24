@@ -77,7 +77,18 @@ _NOT_OURS = frozenset({"--force-renderer-accessibility"})
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
 _TOC = re.compile(r"^- \[[^\]]+\]\(#([^)]+)\)$", re.MULTILINE)
 _HEADING = re.compile(r"^#{1,6} (.+)$", re.MULTILINE)
-_FLOOR = re.compile(r"pyguitest (\d+\.\d+\.\d+) or newer")
+# Both spellings a page can state the floor in: the prose form and the
+# pyproject pin form. The second was unchecked, so a README reference to
+# `pyguitest>=0.35.0` survived a five-file floor move to 0.38.0 -- the reader
+# following it to the pin's per-step rationale found no such line in the
+# file. (That reference is version-free now; this holds any future one to the
+# floor.) Two patterns, not one loose "pyguitest X.Y.Z" match: the docs also
+# *mention* historical releases ("fixed in pyguitest 0.14.0"), which are
+# statements about the past, not floor claims.
+_FLOOR_FORMS = (
+    re.compile(r"pyguitest (\d+\.\d+\.\d+) or newer"),
+    re.compile(r"pyguitest\s*>=\s*(\d+\.\d+\.\d+)"),
+)
 _PROFILE = re.compile(r"^Profile:\s+(\S+)$", re.MULTILINE)
 # The pre-0.2.0 shape: the helper called with the session as its first
 # argument, the way a copy written into the generated file had to be.
@@ -178,8 +189,10 @@ def test_documented_pyguitest_floor_matches_packaging():
     """The prose said 0.5.0 for a release after the floor had moved to 0.9.0."""
     floor = _declared_floor()
     for page in _PAGES:
-        for stated in _FLOOR.findall(_read(page)):
-            assert stated == floor, f"{page} says pyguitest {stated} or newer"
+        text = _read(page)
+        for pattern in _FLOOR_FORMS:
+            for stated in pattern.findall(text):
+                assert stated == floor, f"{page} states a pyguitest floor of {stated}"
 
 
 def test_the_generated_version_floor_is_the_packaging_floor():
