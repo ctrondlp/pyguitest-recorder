@@ -514,7 +514,10 @@ class TestADepartedDeviceReleasesWhatItHeld:
         assert ev.keysym == keysym_and_text(e.KEY_X, False)[0]
         assert b._held_keys[7] == {e.KEY_LEFTCTRL}
         (note,) = b.notes
-        assert "left held" in note
+        # The count is the hold at departure, taken BEFORE the release loop
+        # drains the set -- read after it, this said "still held 1".
+        assert "still held 2 key(s)/button(s)" in note
+        assert "1 left held" in note
 
     def test_a_pointer_button_held_elsewhere_is_preserved_too(self):
         # The same rule for buttons: `_held_keys` tracks both, and a phantom
@@ -579,6 +582,9 @@ class TestADepartedDeviceReleasesWhatItHeld:
             def unregister(self, fd: int) -> None:
                 pass
 
+            def get_map(self) -> dict:
+                return {}
+
             def select(self, timeout: float | None = None) -> list:
                 if self.fired:
                     b._stop.set()
@@ -593,6 +599,83 @@ class TestADepartedDeviceReleasesWhatItHeld:
             keysym_and_text(e.KEY_LEFTCTRL, False)[0]
         ]
         assert 9 not in b._held_keys
+
+    def test_a_survivors_buffered_keystroke_outranks_the_synthesized_release(self):
+        # The consumer takes the queue in arrival order: an X typed on the
+        # surviving keyboard while the departed device's Ctrl was still down
+        # sits in the survivor's kernel buffer when the removal is noticed,
+        # and a release synthesized first would outrun it -- the chord
+        # decoded as a plain x the desktop never saw. The removal path must
+        # drain the survivors before it synthesizes.
+        import types
+
+        b = WaylandCaptureBackend([])
+        b._decode(e, _FakeEvent(e.EV_KEY, e.KEY_LEFTCTRL, 1), 9)
+        _drain(b)
+
+        def dead_read():
+            raise OSError(19, "No such device")
+
+        dead = types.SimpleNamespace(
+            path="/dev/input/event9",
+            fileno=lambda: 9,
+            read=dead_read,
+            close=lambda: None,
+        )
+
+        survivor_buffer = [
+            _FakeEvent(e.EV_KEY, e.KEY_X, 1, ts=1000.0),
+            _FakeEvent(e.EV_KEY, e.KEY_X, 0, ts=1000.05),
+        ]
+
+        def survivor_read():
+            if not survivor_buffer:
+                raise BlockingIOError
+            drained, survivor_buffer[:] = list(survivor_buffer), []
+            return drained
+
+        survivor = types.SimpleNamespace(
+            path="/dev/input/event7",
+            fileno=lambda: 7,
+            read=survivor_read,
+            close=lambda: None,
+        )
+        b._devices = [dead, survivor]
+
+        class SurvivorSelector:
+            """Reports the dead device once; the survivor stays registered."""
+
+            def __init__(self) -> None:
+                self.fired = False
+                self.map = {
+                    7: types.SimpleNamespace(data=survivor, fd=7),
+                    9: types.SimpleNamespace(data=dead, fd=9),
+                }
+
+            def register(self, fd: int, events: int, data: object) -> None:
+                pass
+
+            def unregister(self, fd: int) -> None:
+                self.map.pop(fd, None)
+
+            def get_map(self) -> dict:
+                return self.map
+
+            def select(self, timeout: float | None = None) -> list:
+                if self.fired:
+                    b._stop.set()
+                    return []
+                self.fired = True
+                return [(self.map[9], 1)]
+
+        b._reader_loop(SurvivorSelector())
+        kinds = [(ev.kind, ev.keysym) for ev in _drain(b)]
+        ctrl = keysym_and_text(e.KEY_LEFTCTRL, False)[0]
+        assert kinds == [
+            ("key_press", "x"),
+            ("key_release", "x"),
+            ("key_release", ctrl),
+        ]
 
 
 class TestPartialDeviceOpen:

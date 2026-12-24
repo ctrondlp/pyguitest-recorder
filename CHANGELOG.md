@@ -108,7 +108,15 @@ everywhere (confirmed on the wire on live X11 and BSD sessions).
   gaining inside its span is the menu opening, not the press choosing from
   it (CodeRabbit caught it). Renaming the opener serialized the menu item
   in the button's place, and the generator then waited on an item that
-  only exists after the click it was emitted ahead of.
+  only exists after the click it was emitted ahead of. The predates-the-
+  press evidence survives the effect ring's eviction too (CodeRabbit,
+  round two): the ring is a memory bound, and a menu left open while
+  other applications logged 256 effects lost its opening effect to it --
+  so every identified effect also lands in a per-pid, stamp-ordered trail
+  (`_menu_seen`) the gate falls back on when the ring scan comes up
+  empty, kept as a trail rather than a newest-wins cell because `nearest`
+  identifies a press's own post-press reactions before the gate asks
+  about the moment before it.
 - **A state LOST is no longer logged as an effect.** The effect listener
   checked `detail1` for `state-changed:selected` but not for `focused` or
   `pressed`, so a widget LOSING a state was recorded as if it had reacted
@@ -149,7 +157,14 @@ everywhere (confirmed on the wire on live X11 and BSD sessions).
   through `_decode_key` directly, past the realtime rebase in `_decode`,
   so picking `time.time()` for a device whose EVIOCSCLOCKID was refused
   put an epoch stamp into a monotonic stream and the decades between the
-  clocks rendered as one long `gui.wait(...)`.
+  clocks rendered as one long `gui.wait(...)`. The removal path also
+  drains the surviving devices' kernel buffers BEFORE synthesizing
+  (CodeRabbit, round two): the consumer takes the queue in arrival order,
+  so a release queued first outran an older keystroke still buffered on
+  another keyboard -- an X typed under the departed Ctrl decoded after
+  Ctrl's release, the chord recorded as the plain x the desktop never
+  saw. And the note's count is taken before the release loop drains the
+  held set it reports on, which had it saying "still held 0".
 - **`--exclude` keeps a drag's whole path out of the recording, not just
   its endpoints.** With `record_motion` on, a drag between two public
   windows whose route crossed an excluded one passed the check on its

@@ -1051,6 +1051,14 @@ class WaylandCaptureBackend:
                     watched.discard(key.data.path)
                     with contextlib.suppress(OSError):
                         key.data.close()
+                    # The survivors' buffered input first: the consumer takes
+                    # the queue in arrival order, so a synthesized release
+                    # enqueued now would outrun an OLDER keystroke still
+                    # sitting in another keyboard's kernel buffer -- an X
+                    # typed under the departed device's Ctrl then decoded
+                    # after Ctrl's release, and the chord recorded as a
+                    # plain x the desktop never saw.
+                    self._drain_survivors(e, sel)
                     # Before `_forget_fd`, which drops the held-key record
                     # the synthesis reads.
                     self._release_the_departed(e, key.fd)
@@ -1253,6 +1261,28 @@ class WaylandCaptureBackend:
             code for code in range(e.KEY_MAX + 1) if buf[code // 8] & (1 << (code % 8))
         }
 
+    def _drain_survivors(self, e: Any, sel: Any) -> None:
+        """Decode what the remaining devices hold buffered, right now.
+
+        Called on a device's departure, before `_release_the_departed`
+        synthesizes its releases: those are stamped and queued *now*, and
+        the consumer takes the queue in arrival order, so a keystroke an
+        older device buffered before the removal has to be decoded first or
+        the synthesized release outruns it. The departed device is already
+        unregistered, so the selector map is exactly the survivors; each
+        `read()` drains that device's kernel buffer to empty (python-evdev
+        raises BlockingIOError at the end, same as the main loop's read).
+        A survivor that raises OSError here just died too -- it is left
+        registered, so the next select pass hands it to the removal path
+        with its own held-key record still intact.
+        """
+        for key in list(sel.get_map().values()):
+            try:
+                for ev in key.data.read():
+                    self._decode(e, ev, key.data.fileno())
+            except OSError:  # BlockingIOError included: the buffer is empty
+                continue
+
     def _release_the_departed(self, e: Any, fd: int) -> None:
         """Release whatever a vanished device still held, as libinput does.
 
@@ -1298,16 +1328,15 @@ class WaylandCaptureBackend:
             if other_fd != fd:
                 elsewhere |= codes
         # `sorted` copies: `_decode_key` discards each code from the same set
-        # as it goes. No flush -- key events emit directly, and the device's
-        # half-banked motion packet is discarded by `_forget_fd` exactly as a
-        # SYN_DROPPED packet is: half a coordinate is worse than none.
+        # as it goes -- which is also why the count for the note is taken
+        # BEFORE the loop: read after it, `len(held)` is what remains, and
+        # the note understated a one-key hold as "still held 0".
         released = [code for code in sorted(held) if code not in elsewhere]
-        kept = len(held) - len(released)
+        total = len(held)
+        kept = total - len(released)
         for code in released:
             self._decode_key(e, _SyntheticKey(code, 0), ts, fd)
-        note = (
-            f"an input device vanished while it still held {len(held)} key(s)/button(s)"
-        )
+        note = f"an input device vanished while it still held {total} key(s)/button(s)"
         if released:
             note += (
                 "; the releases the compositor synthesizes for a removed "

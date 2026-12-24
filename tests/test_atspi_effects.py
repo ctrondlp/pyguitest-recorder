@@ -84,6 +84,33 @@ def test_menu_open_before_is_strictly_before_and_pid_scoped():
     assert log.menu_open_before(1000.4, pid=42)
 
 
+def test_menu_open_evidence_survives_ring_eviction():
+    # The ring is a memory bound, not the attribution record: a menu left
+    # open while OTHER applications log maxlen effects has its opening
+    # effect evicted, and the ring scan then finds nothing of this pid's --
+    # which is no evidence, not evidence of no menu. The identified trail
+    # (`_menu_seen`) answers instead. The call order here is production's:
+    # the opener's attribution identified the menu effect (noting it), the
+    # flood evicted it, the chooser's `nearest` identifies its own
+    # post-press item first, and only then does the gate ask about the
+    # moment before the press -- a newest-wins record would by then hold
+    # the post-press answer.
+    log = AtspiEffectLog()
+    _put(log, at=1000.0, name="Actions", role="menu")
+    # The opener's own span query is what identifies (and notes) it.
+    assert log.nearest(after=999.9, within=0.6, toplevel="Target") is not None
+    for i in range(300):  # maxlen 256: the menu effect is evicted
+        _put(log, at=1001.0 + i * 0.001, name="Noise", role="push button", pid=42)
+    _put(log, at=1002.0, name="Do Thing", role="menu item", selectable=True)
+    assert log.nearest(after=1001.9, within=0.6, toplevel="Target") is not None
+    assert log.menu_open_before(1001.9, pid=77)
+    # Dismissal: once the application reacts with something that is not a
+    # menu, later presses are not under one.
+    _put(log, at=1003.0, name="Save", role="push button")
+    assert log.nearest(after=1002.9, within=0.6, toplevel="Target") is not None
+    assert not log.menu_open_before(1003.5, pid=77)
+
+
 def test_a_stale_title_falls_back_to_pid():
     # The retitle shape, measured live: the very click being named changed
     # the window's title (a menu action; a Save clearing the dirty marker),

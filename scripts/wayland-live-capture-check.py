@@ -52,6 +52,7 @@ python-evdev, and gi with GTK 3.
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import subprocess
@@ -191,23 +192,71 @@ def coordinate_fallbacks(recording: Recording) -> list[str]:
     return lines
 
 
+def typed_text_shape(source: str) -> str:
+    """How the script writes the typed text: "named", "withheld", or "".
+
+    Read off the AST, not with substrings or squeezed-whitespace regexes:
+    both of those changed or ignored the literals they were meant to check
+    (squeezing turned `set_text("A da")` and a field named "Na me" into the
+    accepted spellings, and `"SECRET_" in source` passed on the binding line
+    alone while an unattributed literal did the typing). The parse tree
+    survives any formatter wrapping and reads every literal exactly.
+
+    "named" demands the one attributed call: `.set_text("Ada")` whose
+    receiver is `text_field("Name", ...)`. "withheld" demands the text-
+    writing call itself take a `SECRET_n` variable. Any text-writing call
+    that carries a string literal not attributed to the Name field -- a
+    `type_text("Ada")` after a focus, a `set_text` on some other field --
+    disqualifies the script outright, because that is the exact unattributed
+    shape this check exists to fail.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return ""  # validate() already reports the syntax error itself
+    named = withheld = stray_literal = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in ("set_text", "type_text"):
+            continue
+        arg = node.args[0] if node.args else None
+        if isinstance(arg, ast.Name) and re.fullmatch(r"SECRET_\d+", arg.id):
+            withheld = True
+            continue
+        if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
+            continue
+        receiver = node.func.value
+        attributed = (
+            node.func.attr == "set_text"
+            and isinstance(receiver, ast.Call)
+            and isinstance(receiver.func, ast.Attribute)
+            and receiver.func.attr == "text_field"
+            and receiver.args
+            and isinstance(receiver.args[0], ast.Constant)
+            and receiver.args[0].value == "Name"
+        )
+        if attributed and arg.value == "Ada":
+            named = True
+        else:
+            stray_literal = True
+    if stray_literal:
+        return ""
+    if named:
+        return "named"
+    return "withheld" if withheld else ""
+
+
 def check_shapes(source: str) -> list[str]:
     """The locator forms a Wayland recording is expected to produce."""
     canon = source.replace("'", '"')  # formatting may be ruff-less here
     problems = []
     if 'button("Click Me"' not in canon:
         problems.append("the button click is not named")
-    # One call, not two substrings: the field and the literal have to appear
-    # in the same `text_field("Name"...).set_text("Ada")` expression, because
-    # the pair "a click that mentions the field somewhere" plus "a type_text
-    # that carries the literal" is exactly the unattributed shape this check
-    # exists to fail -- and it passed the two-substring version, since the
-    # focused entry still receives the text at replay. Whitespace is squeezed
-    # first so a formatter wrapping the call cannot split the match.
-    squeezed = re.sub(r"\s+", "", canon)
-    if re.search(r'text_field\("Name"[^()]*\)\.set_text\("Ada"\)', squeezed):
-        pass  # named, the ordinary outcome
-    elif "SECRET_" in source:
+    shape = typed_text_shape(source)
+    if shape == "named":
+        pass  # attributed to the entry, the ordinary outcome
+    elif shape == "withheld":
         print(
             "typed text: WITHHELD (focus distrusted under lag -- the "
             "documented fail-closed path; the replay supplies SECRET_1)"

@@ -57,6 +57,7 @@ harmless) everywhere else.
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import threading
 import time
@@ -217,6 +218,25 @@ class AtspiEffectLog:
         would evict the earliest, and that is the residual the bound accepts.
         """
         self._effects: deque[AtspiEffect] = deque(maxlen=maxlen)
+        self._menu_seen: dict[int, list[tuple[float, bool]]] = {}
+        """Per pid, stamp-ordered: each *identified* effect's stamp and
+        whether it was menu-role -- the record `menu_open_before` falls back
+        on when the ring has evicted the evidence. Kept outside the ring
+        because the ring is a memory bound and this is not: a menu left open
+        while other applications log `maxlen` effects has its opening effect
+        evicted, while the question "was this pid's menu up at that press"
+        is still being asked. A trail rather than a newest-wins cell, since
+        the queries are historical -- `nearest` identifies (and so notes) a
+        press's own post-press reactions before the gate asks about the
+        moment before the press, and a single cell would by then hold the
+        newer answer. Written only on the consuming thread (identification
+        happens in the query scans, never in the listener), so it needs no
+        lock. Bounded per pid by `_MENU_TRAIL`, evicting the OLDEST -- every
+        query concerns a press whose span was just read, so what it needs is
+        the newest entry before that press, which old-end eviction never
+        touches. Dismissal needs no event of its own: the menu closing emits
+        nothing gain-only, but the next thing the application reacts to is
+        not a menu, and that newer non-menu entry answers later queries."""
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._context: Any = None
@@ -526,6 +546,7 @@ class AtspiEffectLog:
         # predicates then run over real values.
         for effect in window_slice:
             self._identify(effect)
+            self._note_menu_state(effect)
         candidates = [e for e in window_slice if e.name and e.role not in _WINDOW_ROLES]
         # The window ancestry is resolved HERE rather than in the listener,
         # and outside the lock. See `AtspiEffect.source` for the measurement:
@@ -605,6 +626,14 @@ class AtspiEffectLog:
         caller keeps the hit test's answer -- failing toward the name the
         press demonstrably landed on. A source reaped before it could be
         identified answers for no pid and is skipped the same way.
+
+        A ring that holds nothing of this pid's before `at` is not evidence
+        either way -- the ring is a memory bound, and a menu left open while
+        other applications logged `maxlen` effects has had its opening
+        effect EVICTED. `_menu_seen` is the record that survives that: every
+        identified effect updates it, so the opener click's own attribution
+        (which identified the menu's gained effect inside its span) has
+        already written the answer this scan can no longer reach.
         """
         if pid is None:
             return False
@@ -615,10 +644,41 @@ class AtspiEffectLog:
         # effects, which its own attribution already identified.
         for effect in reversed(earlier):
             self._identify(effect)
+            self._note_menu_state(effect)
             if effect.pid != pid:
                 continue
             return effect.role in _MENU_EFFECT_ROLES
-        return False
+        trail = self._menu_seen.get(pid, [])
+        # The newest entry STRICTLY before `at`: entries at the press's own
+        # instant are its reactions. (at, False) sorts at-or-below every
+        # same-stamp entry, so bisecting on it excludes them all.
+        pos = bisect.bisect_left(trail, (at, False))
+        return trail[pos - 1][1] if pos else False
+
+    _MENU_TRAIL = 64
+    """Per-pid cap on `_menu_seen` entries, oldest evicted. Far more than a
+    press's gate ever looks back across: the entries newer than a queried
+    press are only that press's own just-identified reactions, and the
+    answer is the newest entry before it."""
+
+    def _note_menu_state(self, effect: AtspiEffect) -> None:
+        """Record one identified effect into `_menu_seen`, in stamp order.
+
+        Idempotent per effect -- the ring scans re-walk and re-note the same
+        effects every query, and the exact (stamp, state) pair is already on
+        record the second time. Unidentified or pid-less effects say
+        nothing.
+        """
+        if not effect.identified or effect.pid is None:
+            return
+        trail = self._menu_seen.setdefault(effect.pid, [])
+        entry = (effect.at, effect.role in _MENU_EFFECT_ROLES)
+        pos = bisect.bisect_left(trail, entry)
+        if pos < len(trail) and trail[pos] == entry:
+            return
+        trail.insert(pos, entry)
+        if len(trail) > self._MENU_TRAIL:
+            del trail[0]
 
     # -- listener thread ----------------------------------------------------
     def _run(self, listeners: list[Any] | None = None) -> None:
