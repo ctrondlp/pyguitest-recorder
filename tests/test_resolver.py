@@ -2554,6 +2554,9 @@ class FakeEffectLog:
     def nearest(self, after, within, toplevel, before=None, pid=None):
         return self._log.nearest(after, within, toplevel, before, pid=pid)
 
+    def menu_open_before(self, at, pid):
+        return self._log.menu_open_before(at, pid)
+
     @property
     def dispatch_lock(self):
         """The real log's lock, so `_dispatching` serialises here as it would live.
@@ -2595,12 +2598,60 @@ def test_a_menu_effect_outranks_the_geometry_name_in_the_final_pass():
     # confidently named the label UNDER the open menu, and the replayed
     # script clicked that label -- no menu, no action. An open menu overlays
     # whatever geometry found, and the tree carries no stacking to say so;
-    # the gained menu effect is the causal truth.
+    # the gained menu effect is the causal truth. The menu's own gained
+    # effect at 1000.0 is the earlier click that opened it: the override
+    # demands proof the menu predates the press (`menu_open_before`), since
+    # without it the same branch renamed menu OPENERS -- see the test below.
     r = _wayland_effect_resolver(
-        FakeEffectLog([_effect("Do Thing", "menu item", 1000.5)])
+        FakeEffectLog(
+            [
+                _effect("Actions", "menu", 1000.0),
+                _effect("Do Thing", "menu item", 1000.5),
+            ]
+        )
     )
     under = ElementRef(role="label", name="fixture body", selectable=False)
     ref = r.attribute_effect_final(1000.4, "Target", element=under, pid=77)
+    assert ref is not None
+    assert (ref.role, ref.name) == ("menu item", "Do Thing")
+
+
+def test_a_menu_opener_is_not_renamed_to_the_menu_it_opened():
+    # The other side of the override: a press whose menu effects BEGIN after
+    # it is the menu's opener -- a menu button, or the right click that put
+    # up a context menu -- and the gained menu effect in its span is the
+    # menu opening, not the press choosing from it. Renaming the opener
+    # serialized the menu item in the button's place, and the generator then
+    # waited for an item that only exists after the click it preceded.
+    r = _wayland_effect_resolver(FakeEffectLog([_effect("Actions", "menu", 1000.5)]))
+    opener = ElementRef(role="push button", name="Actions", selectable=False)
+    assert r.attribute_effect_final(1000.4, "Target", element=opener, pid=77) is None
+
+
+def test_a_coordinate_menu_opener_keeps_its_coordinate():
+    # Same rule with no hit-test name at all: a coordinate click that opened
+    # a menu replays correctly as the coordinate (it lands on the opener),
+    # and renaming it to the first item the opening focused would select an
+    # item the menu has not shown yet.
+    r = _wayland_effect_resolver(
+        FakeEffectLog([_effect("Do Thing", "menu item", 1000.5, selectable=True)])
+    )
+    assert r.attribute_effect_final(1000.4, "Target", element=None, pid=77) is None
+
+
+def test_a_chooser_press_with_prior_menu_activity_is_still_renamed():
+    # A press inside an already-open menu whose hit test found nothing: the
+    # popup's own earlier hover selections are the pid's most recent effects
+    # before the press, so the override stands and the item names the click.
+    r = _wayland_effect_resolver(
+        FakeEffectLog(
+            [
+                _effect("Do Thing", "menu item", 1000.1, selectable=True),
+                _effect("Do Thing", "menu item", 1000.5, selectable=True),
+            ]
+        )
+    )
+    ref = r.attribute_effect_final(1000.4, "Target", element=None, pid=77)
     assert ref is not None
     assert (ref.role, ref.name) == ("menu item", "Do Thing")
 

@@ -22,11 +22,18 @@ everywhere (confirmed on the wire on live X11 and BSD sessions).
   is worth keeping -- how many actions degraded to a coordinate -- was only
   discoverable by reading the generated script. It now counts the pointer
   actions as named, window-relative or absolute, names each degraded one
-  with the resolver's own recorded reason, and states how many checks were
-  recorded -- or says plainly that none were, since a recording without one
-  replays the workflow without verifying its outcome, and points at
-  `--check-key`. Counts, not a portability claim: a named locator can
-  still be duplicated, localized or absent on another machine.
+  with its why (the resolver's own recorded reason where no element could
+  be named), and states how many checks were recorded -- or says plainly
+  that none were, since a recording without one replays the workflow
+  without verifying its outcome, and points at `--check-key`; a
+  shortcut-only recording gets the notice too, a `HotKey` being as much a
+  replay as a click. The counts are the generator's own rendering
+  decisions, surfaced from the same tally the script's targeting footer
+  prints (CodeRabbit caught the first version re-deriving them from the
+  recording's target fields, which called an element-bearing drag, scroll
+  or `--absolute-coordinates` click "named" while the file aimed it
+  through the pointer). Counts, not a portability claim: a named locator
+  can still be duplicated, localized or absent on another machine.
 - **`scripts/wayland-live-capture-check.py`: the Wayland counterpart of
   the X11, win32 and macOS live checks**, and the last platform to get
   one. The whole pipeline -- capture below the compositor, normalize,
@@ -92,7 +99,16 @@ everywhere (confirmed on the wire on live X11 and BSD sessions).
   selected row changes no state and fires no row effect, so the context
   menu's own gained effect would otherwise be the earliest in the span and
   steal the row's name; `nearest`'s earliest-effect rule covers the
-  not-yet-selected row, whose own effect precedes its context menu's.
+  not-yet-selected row, whose own effect precedes its context menu's. And
+  the override demands proof the menu PREDATES the press (the pid's most
+  recent effect before it is a menu's -- an open menu grabs its
+  application's input, so nothing else of its fires meanwhile): a press
+  whose menu effects only begin after it is that menu's OPENER -- a menu
+  button, or the right click that put up a context menu -- and the menu
+  gaining inside its span is the menu opening, not the press choosing from
+  it (CodeRabbit caught it). Renaming the opener serialized the menu item
+  in the button's place, and the generator then waited on an item that
+  only exists after the click it was emitted ahead of.
 - **A state LOST is no longer logged as an effect.** The effect listener
   checked `detail1` for `state-changed:selected` but not for `focused` or
   `pressed`, so a widget LOSING a state was recorded as if it had reacted
@@ -123,7 +139,17 @@ everywhere (confirmed on the wire on live X11 and BSD sessions).
   every other device. The wayland backend now synthesizes the same
   releases libinput does when it drops a departed device -- keys and held
   pointer buttons both, through the same path the SYN_DROPPED resync uses
-  -- and the recording carries a note saying so.
+  -- and the recording carries a note saying so. Only for codes no OTHER
+  device still holds (CodeRabbit caught it): a seat's logical state is the
+  union over its devices, and with two keyboards holding Ctrl the release
+  emitted anyway dropped Ctrl from the normalizer's shared modifier set
+  while the surviving keyboard still held it -- the very next Ctrl+X
+  recorded as a plain x. The synthesized stamps are `time.monotonic()`
+  unconditionally, too: they are made locally at that moment and go
+  through `_decode_key` directly, past the realtime rebase in `_decode`,
+  so picking `time.time()` for a device whose EVIOCSCLOCKID was refused
+  put an epoch stamp into a monotonic stream and the decades between the
+  clocks rendered as one long `gui.wait(...)`.
 - **`--exclude` keeps a drag's whole path out of the recording, not just
   its endpoints.** With `record_motion` on, a drag between two public
   windows whose route crossed an excluded one passed the check on its
@@ -188,7 +214,12 @@ everywhere (confirmed on the wire on live X11 and BSD sessions).
   check chord, whose own modifier press seeds the same candidate: left
   standing (CodeRabbit caught it), every swallowed check would have
   replayed an extra bare Ctrl -- or, under `check_key="alt+1"`, an Alt tap
-  that opens the application's menu bar.
+  that opens the application's menu bar. The completed tap also bounds
+  earlier clicks' effect spans at its press, exactly as a real keypress
+  does, held buttons included (CodeRabbit again): left open, the menu an
+  Alt tap opens fired its effects into the preceding click's span, and
+  final attribution renamed that click to the menu -- emitted into the
+  script before the tap that opens it.
 - **A relaunched application no longer inherits the closed window's
   identity.** The resolver pins a window's first title keyed on the live
   window, which hashes by backend handle -- and pyguitest's own `Window`

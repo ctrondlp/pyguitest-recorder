@@ -802,6 +802,51 @@ def test_a_modifier_pressed_while_the_button_is_held_bounds_nothing(
     assert [(when, until) for when, until, _ in resolver.calls] == [(1.0, None)]
 
 
+def test_a_completed_lone_tap_bounds_the_deferred_click_before_it(
+    press, release, key, window
+):
+    # A modifier going down bounds nothing (the test above), but a completed
+    # tap is an action the same as any emitted KeyStroke: tapping Alt opens
+    # the application's menu, and left unbounded the earlier click's span
+    # reached the menu's gained effects and final attribution renamed a plain
+    # button to the menu its OWN Alt tap opened -- emitted into the script
+    # before the tap. Bounded at the tap's press, the stamp its KeyStroke
+    # carries.
+    resolver = _DeferringResolver(window, ref=None)
+    normalizer = Normalizer(resolver=resolver)
+    raws = [
+        press(1.0),
+        release(1.02),
+        key(1.5, "Alt_L"),
+        key(1.6, "Alt_L", kind="key_release"),
+    ]
+    events = drain(normalizer, raws)
+    assert any(isinstance(e, KeyStroke) and e.key == "Alt_L" for e in events)
+    normalizer.attribute_pending_effects()
+    assert [(when, until) for when, until, _ in resolver.calls] == [(1.0, 1.5)]
+
+
+def test_a_lone_tap_during_a_hold_marks_the_held_click_keyed(
+    press, release, key, window
+):
+    # The `_Pending.keyed` half of the same rule: the click is only queued at
+    # its release, after the tap has been handled, so `_close_pending_effects`
+    # at the tap finds nothing to bound -- the stamp has to be kept on the
+    # held press and applied when the click is queued, exactly as a real
+    # key's is.
+    resolver = _DeferringResolver(window, ref=None)
+    normalizer = Normalizer(resolver=resolver)
+    raws = [
+        press(1.0),
+        key(1.3, "Alt_L"),
+        key(1.35, "Alt_L", kind="key_release"),
+        release(1.5),
+    ]
+    drain(normalizer, raws)
+    normalizer.attribute_pending_effects()
+    assert [(when, until) for when, until, _ in resolver.calls] == [(1.0, 1.3)]
+
+
 def test_a_drag_bounds_the_deferred_click_before_it(press, release, window):
     resolver = _DeferringResolver(window, ref=None)
     normalizer = Normalizer(resolver=resolver)

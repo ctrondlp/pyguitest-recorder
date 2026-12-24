@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -196,7 +197,15 @@ def check_shapes(source: str) -> list[str]:
     problems = []
     if 'button("Click Me"' not in canon:
         problems.append("the button click is not named")
-    if 'text_field("Name"' in canon and '"Ada"' in canon:
+    # One call, not two substrings: the field and the literal have to appear
+    # in the same `text_field("Name"...).set_text("Ada")` expression, because
+    # the pair "a click that mentions the field somewhere" plus "a type_text
+    # that carries the literal" is exactly the unattributed shape this check
+    # exists to fail -- and it passed the two-substring version, since the
+    # focused entry still receives the text at replay. Whitespace is squeezed
+    # first so a formatter wrapping the call cannot split the match.
+    squeezed = re.sub(r"\s+", "", canon)
+    if re.search(r'text_field\("Name"[^()]*\)\.set_text\("Ada"\)', squeezed):
         pass  # named, the ordinary outcome
     elif "SECRET_" in source:
         print(

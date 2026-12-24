@@ -1588,6 +1588,29 @@ class TestHowMuchOfTheScriptAimsAtElements:
         )
         assert "of 1 pointer action" in summary
 
+    def test_generate_with_targeting_surfaces_the_same_tally(self, window):
+        # The report is the file's own numbers, surfaced for the CLI run
+        # summary: both come from the one tally `render` keeps, so the two
+        # can never disagree -- the CLI re-deriving the classification from
+        # target fields is exactly the second copy that went stale.
+        from pyguitest_recorder.generator import generate_with_targeting
+
+        recording = Recording(
+            events=[
+                self._named(window),
+                Click(timestamp=2.0, target=Target(x=300, y=300, window=window)),
+                Scroll(timestamp=3.0, target=Target(x=40, y=40), dy=1),
+            ]
+        )
+        source, report = generate_with_targeting(recording, GeneratorOptions())
+        assert (report.named, report.window_relative, report.absolute) == (1, 1, 1)
+        assert "1 (33%)" in source.replace("\n#     ", " ")
+        assert [(d.kind, d.shape) for d in report.degraded] == [
+            ("click", "window-relative"),
+            ("scroll", "absolute"),
+        ]
+        assert (report.degraded[0].x, report.degraded[0].y) == (300, 300)
+
     def test_travel_is_not_an_action(self, window):
         # A motion run is how the pointer got there, not something it did to
         # anything -- and counting it would swamp the proportion with travel.

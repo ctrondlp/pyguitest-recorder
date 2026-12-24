@@ -1969,6 +1969,12 @@ class DesktopResolver:
         else leaves the click as the live path named it. The live path read
         the log in the few milliseconds between a row's focus effect and its
         selection effect; this is the second look that gap denied it.
+
+        A menu-role match may override the hit-test name only for a press
+        made while the menu was already up (`menu_open_before`): the same
+        effect in the span of the press that *opened* the menu is the menu
+        opening, and the press keeps the opener the hit test found -- see
+        the menu branch below.
         """
         if self.effects is None or (not title and not pid):
             return None
@@ -2013,6 +2019,23 @@ class DesktopResolver:
             # covers the not-yet-selected row, whose own effect precedes its
             # context menu's.) The measured under-menu label is
             # selectable=False and stays overridable.
+            #
+            # And only for a press made while the menu was ALREADY up --
+            # which is the only situation where the hit test can have found
+            # the thing under the popup. A press whose menu effects begin
+            # after it is that menu's OPENER: a button or a coordinate that
+            # right-clicked up a context menu or dropped a menu button's
+            # popup, and the menu's gained effect -- or the first item's --
+            # landing in its span is the menu opening, not the press
+            # choosing from it. Renaming the opener serialized the menu
+            # item in its place, and the generator then waited for an item
+            # that only exists after the click it was emitted ahead of.
+            with self._dispatching():
+                menu_was_open = self.effects.menu_open_before(
+                    when, effect.pid if effect.pid is not None else pid
+                )
+            if not menu_was_open:
+                return None
             return ElementRef(
                 role=effect.role,
                 name=effect.name,

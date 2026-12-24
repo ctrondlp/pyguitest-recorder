@@ -583,6 +583,43 @@ class AtspiEffectLog:
             return replace(earliest, selectable=True, selected_at=min(selections))
         return earliest
 
+    def menu_open_before(self, at: float, pid: int | None) -> bool:
+        """Whether `pid` already had a menu up when the press at `at` landed.
+
+        The question the final pass's menu override turns on: a press made
+        while a menu is open chose from it -- the hit test names whatever
+        sits *under* the popup, and the menu effect is the causal truth --
+        while a press whose menu effects only begin after it is that menu's
+        OPENER, and renaming it to the menu it opened puts the menu's
+        locator into the script before the click that makes the menu exist.
+
+        Answered from this application's most recent effect before `at`,
+        newest first: an open menu grabs its application's input, so a menu
+        that was up has the menu's own gained effect -- or the hover
+        selections inside it -- as the last thing this pid logged, and an
+        application whose last pre-press effect is an ordinary widget's had
+        no menu up. Strictly before, since effects at the press's own
+        instant are its reactions. Pid-verified for `nearest`'s reason: the
+        ring holds every application's effects, and only the pid tells a
+        backlogged neighbour's apart. No pid means no evidence, and the
+        caller keeps the hit test's answer -- failing toward the name the
+        press demonstrably landed on. A source reaped before it could be
+        identified answers for no pid and is skipped the same way.
+        """
+        if pid is None:
+            return False
+        with self._lock:
+            earlier = [e for e in self._effects if e.at < at]
+        # Identity resolved outside the ring's lock, exactly as `nearest`
+        # does, and lazily: the scan usually ends on the previous action's
+        # effects, which its own attribution already identified.
+        for effect in reversed(earlier):
+            self._identify(effect)
+            if effect.pid != pid:
+                continue
+            return effect.role in _MENU_EFFECT_ROLES
+        return False
+
     # -- listener thread ----------------------------------------------------
     def _run(self, listeners: list[Any] | None = None) -> None:
         """Pump the default context in slices until `stop`.

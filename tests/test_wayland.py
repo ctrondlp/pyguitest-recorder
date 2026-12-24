@@ -495,6 +495,58 @@ class TestADepartedDeviceReleasesWhatItHeld:
         assert _drain(b) == []
         assert e.KEY_LEFTSHIFT in b._held_keys[7]
 
+    def test_a_code_another_device_still_holds_is_not_released(self):
+        # Two keyboards holding Ctrl: the one that vanishes takes only its
+        # own claim away. The seat's logical state is the union over its
+        # devices -- libinput's reconciliation too -- and a release emitted
+        # anyway dropped Ctrl from the normalizer's shared modifier set
+        # while the surviving keyboard still held it, so the very next
+        # Ctrl+X recorded as a plain x. The departed device's X, held
+        # nowhere else, still gets its release.
+        b = WaylandCaptureBackend([])
+        b._decode(e, _FakeEvent(e.EV_KEY, e.KEY_LEFTCTRL, 1), 7)
+        b._decode(e, _FakeEvent(e.EV_KEY, e.KEY_LEFTCTRL, 1), 9)
+        b._decode(e, _FakeEvent(e.EV_KEY, e.KEY_X, 1), 9)
+        _drain(b)
+        b._release_the_departed(e, 9)
+        (ev,) = _drain(b)
+        assert ev.kind == "key_release"
+        assert ev.keysym == keysym_and_text(e.KEY_X, False)[0]
+        assert b._held_keys[7] == {e.KEY_LEFTCTRL}
+        (note,) = b.notes
+        assert "left held" in note
+
+    def test_a_pointer_button_held_elsewhere_is_preserved_too(self):
+        # The same rule for buttons: `_held_keys` tracks both, and a phantom
+        # BTN_LEFT release turned the surviving device's hold into a click.
+        b = WaylandCaptureBackend([])
+        b._decode(e, _FakeEvent(e.EV_KEY, e.BTN_LEFT, 1), 7)
+        b._decode(e, _FakeEvent(e.EV_KEY, e.BTN_LEFT, 1), 9)
+        _drain(b)
+        b._release_the_departed(e, 9)
+        assert _drain(b) == []
+        assert e.BTN_LEFT in b._held_keys[7]
+        (note,) = b.notes
+        assert "left held" in note
+
+    def test_a_synthesized_release_is_stamped_monotonic_without_the_ioctl(self):
+        # The fd never made it into `_monotonic_fds` (EVIOCSCLOCKID refused),
+        # so the device's own stamps arrive realtime and are rebased in
+        # `_decode` -- but a synthesized release goes through `_decode_key`
+        # directly, past that rebase. Picking `time.time()` for such an fd
+        # put an epoch stamp into a monotonic stream, and the normalizer's
+        # `_gap` rendered the decades between the two clocks as a wait.
+        b = WaylandCaptureBackend([])
+        b._decode(e, _FakeEvent(e.EV_KEY, e.KEY_LEFTCTRL, 1), 9)
+        _drain(b)
+        assert 9 not in b._monotonic_fds
+        before = time.monotonic()
+        b._release_the_departed(e, 9)
+        after = time.monotonic()
+        (ev,) = _drain(b)
+        assert ev.kind == "key_release"
+        assert before <= ev.timestamp <= after
+
     def test_the_reader_loops_removal_path_releases_before_it_forgets(self):
         # Through the real removal handler, not the helper: the synthesis
         # reads the held-key record that `_forget_fd` drops, so the order of

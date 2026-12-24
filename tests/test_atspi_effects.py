@@ -59,6 +59,31 @@ def test_a_matching_title_wins_before_pid_is_consulted():
     assert got is not None and got.name == "Right"
 
 
+def test_menu_open_before_reads_the_pids_most_recent_effect():
+    # The application's last pre-press effect decides: a menu's gained effect
+    # (or a hover selection inside it) means the popup predates the press,
+    # and an ordinary widget's means no menu was up -- an open menu grabs its
+    # application's input, so nothing else of its fires in between.
+    log = AtspiEffectLog()
+    _put(log, at=1000.0, name="Actions", role="menu")
+    assert log.menu_open_before(1000.4, pid=77)
+    _put(log, at=1000.2, name="Save", role="push button")
+    assert not log.menu_open_before(1000.4, pid=77)
+
+
+def test_menu_open_before_is_strictly_before_and_pid_scoped():
+    log = AtspiEffectLog()
+    # The press's own instant belongs to its reactions, not to the past.
+    _put(log, at=1000.4, name="Actions", role="menu")
+    assert not log.menu_open_before(1000.4, pid=77)
+    # Another application's open menu says nothing about this pid's, and no
+    # pid at all is no evidence -- the caller keeps the hit test's answer.
+    _put(log, at=1000.1, name="Other Menu", role="menu", pid=42)
+    assert not log.menu_open_before(1000.4, pid=77)
+    assert not log.menu_open_before(1000.4, pid=None)
+    assert log.menu_open_before(1000.4, pid=42)
+
+
 def test_a_stale_title_falls_back_to_pid():
     # The retitle shape, measured live: the very click being named changed
     # the window's title (a menu action; a Save clearing the dirty marker),

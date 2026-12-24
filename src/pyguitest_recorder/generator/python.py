@@ -1165,6 +1165,53 @@ identity from the accessibility layer, which pyguitest does not expose
 today -- see the PR #3 review thread this was flagged in."""
 
 
+@dataclass(frozen=True)
+class DegradedAim:
+    """One pointer action the rendered script aims by coordinates.
+
+    A `TargetingReport` detail line: which action, where, and why it is not
+    aimed at an element -- the resolver's own reason where no element could
+    be named, and the rendering's where one could (a drag or a scroll
+    replays through the pointer whatever it was recorded over, and absolute
+    mode renders every point as a screen pair).
+    """
+
+    shape: str
+    """`"window-relative"` or `"absolute"` -- the coordinate form the
+    rendering chose, by `_renders_window_relative`'s rule."""
+
+    kind: str
+    """The action's event kind: `"click"`, `"drag"` or `"scroll"`."""
+
+    x: int
+    y: int
+    """Where it was recorded, in screen coordinates."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class TargetingReport:
+    """How `render` aimed the finished file's pointer actions.
+
+    The same tally `_targeting_summary` writes into the generated script,
+    surfaced for the CLI's run summary: counted from the generator's own
+    rendering decisions (the named ladder, `_renders_window_relative`, the
+    locator mode) rather than re-derived from the recording's targets --
+    a summary that classified those itself was a second copy of the rules
+    and disagreed with the file it described: an element-bearing click under
+    absolute mode, and every drag and scroll, render as coordinates while a
+    target-field census called them named.
+    """
+
+    named: int
+    window_relative: int
+    absolute: int
+    degraded: tuple[DegradedAim, ...]
+    """Each coordinate-rendered action, in file order. Empty when every
+    pointer action was aimed at an element, and when there are none."""
+
+
 @dataclass
 class _State:
     """Mutable bookkeeping for one render pass."""
@@ -1326,6 +1373,10 @@ class _State:
     coordinate, while what decides whether this script survives a layout
     change is how much of it is named at all. See `_targeting_summary`.
     """
+
+    degraded: list[DegradedAim] = field(default_factory=list)
+    """One entry per action counted into `aimed_relative`/`aimed_absolute`,
+    in file order -- the detail half of `TargetingReport`."""
 
     waited_scopes: set[tuple[str, str]] = field(default_factory=set)
     """The ancestors whose *presence* the script has already waited for.
@@ -1908,6 +1959,13 @@ class PythonGenerator:
         checks (`render`, `validate`) make.
         """
         self.options = options or GeneratorOptions()
+        self.targeting = TargetingReport(
+            named=0, window_relative=0, absolute=0, degraded=()
+        )
+        """How the most recent `render` aimed the file's pointer actions.
+
+        Empty until a render has run; `generate_with_targeting` is the
+        public way to get a source and its report in one call."""
 
     def render(self, recording: Recording) -> str:
         """Return the complete generated module for `recording`."""
@@ -1965,6 +2023,12 @@ class PythonGenerator:
             # note about which locator one click fell back to.
             state.warnings.insert(0, _NO_CHECKS)
         source = self._assemble(recording, state)
+        self.targeting = TargetingReport(
+            named=state.aimed_semantic,
+            window_relative=state.aimed_relative,
+            absolute=state.aimed_absolute,
+            degraded=tuple(state.degraded),
+        )
         return _format(source) if self.options.format_output else source
 
     def _emit_motion_run(self, run: _MotionRun, state: _State) -> None:
@@ -2220,9 +2284,9 @@ class PythonGenerator:
             # named action (it counted a refused action-route click and a
             # cancelled disclosure pair as "named" before this).
             if handled is True:
-                self._tally_aim(event.target, state, semantic=True)
+                self._tally_aim(event.target, state, kind=event.kind, semantic=True)
             return
-        self._tally_aim(event.target, state)
+        self._tally_aim(event.target, state, kind=event.kind)
         if state.bare_click_pending:
             state.capabilities.add("TIMING")
             self._comment(
@@ -3006,7 +3070,16 @@ class PythonGenerator:
         state.capabilities.update({"POINTER_MOVE", "POINTER_BUTTON", "TIMING"})
         button = "" if event.button == 1 else f", button={event.button}"
         if _dragged_its_own_window(event):
-            self._tally_aim(None, state)
+            self._tally_aim(
+                None,
+                state,
+                kind=event.kind,
+                anchor=event.start,
+                reason=(
+                    "this drag moved the window it began in, so its endpoints "
+                    "are screen coordinates"
+                ),
+            )
             self._comment(
                 "this drag moved the window it began in, so its endpoints are "
                 "screen coordinates rather than offsets into a window that "
@@ -3032,7 +3105,34 @@ class PythonGenerator:
             and self._renders_window_relative(event.end)
             and not route_screen
         )
-        self._tally_aim(event.start if relative else None, state)
+        if relative:
+            self._tally_aim(event.start, state, kind=event.kind)
+        else:
+            # The anchor is the end that FORCED the classification: a drag
+            # can start window-relative and end on bare coordinates, and
+            # reporting the start would name the wrong half of the gesture.
+            # Both ends surviving means the route alone pinned it.
+            anchor = next(
+                (
+                    t
+                    for t in (event.start, event.end)
+                    if not self._renders_window_relative(t)
+                ),
+                event.start,
+            )
+            route_only = self._renders_window_relative(anchor)
+            self._tally_aim(
+                None,
+                state,
+                kind=event.kind,
+                anchor=anchor,
+                reason=(
+                    "the recorded route crossed out of the drag's own window, "
+                    "so the whole gesture is written in screen coordinates"
+                    if route_only
+                    else None
+                ),
+            )
         state.lines.append(f"gui.drag(({start}), ({end}){button}{route})")
         state.pointer = end
 
@@ -3088,7 +3188,7 @@ class PythonGenerator:
         if not event.dx and not event.dy:
             return
         state.capabilities.update({"POINTER_MOVE", "POINTER_SCROLL"})
-        self._tally_aim(event.target, state)
+        self._tally_aim(event.target, state, kind=event.kind)
         self._move(event.target, state)
         parts = []
         if event.dx:
@@ -3784,7 +3884,14 @@ class PythonGenerator:
         )
 
     def _tally_aim(
-        self, target: Target | None, state: _State, *, semantic: bool = False
+        self,
+        target: Target | None,
+        state: _State,
+        *,
+        kind: str,
+        semantic: bool = False,
+        anchor: Target | None = None,
+        reason: str | None = None,
     ) -> None:
         """Record how one pointer action was aimed. See `_State.aimed_semantic`.
 
@@ -3793,13 +3900,40 @@ class PythonGenerator:
         `_renders_window_relative` for everything else, including the drag
         that moved its own window (no window left to offset against, so it
         renders in screen coordinates and counts as one).
+
+        A coordinate-rendered action also leaves a `DegradedAim` behind for
+        the run summary, anchored at `anchor` where the caller names the end
+        that forced the classification (a drag's) and at the target itself
+        otherwise. `reason` is the caller's own why, where it has a better
+        one than the default: the resolver's reason off the target where no
+        element could be named, and "replays through the pointer" where one
+        could -- a named element on a drag, a scroll, a right click or an
+        absolute-mode run does not make the rendered call aim at it.
         """
         if semantic:
             state.aimed_semantic += 1
-        elif target is not None and self._renders_window_relative(target):
+            return
+        if target is not None and self._renders_window_relative(target):
             state.aimed_relative += 1
+            shape = "window-relative"
         else:
             state.aimed_absolute += 1
+            shape = "absolute"
+        at = anchor if anchor is not None else target
+        if at is None:  # pragma: no cover - every caller passes one of the two
+            return
+        if reason is None:
+            if at.element is not None:
+                named = f" {at.element.name!r}" if at.element.name else ""
+                reason = (
+                    f"recorded on {at.element.role}{named}, which this "
+                    f"{kind} replays through the pointer"
+                )
+            else:
+                reason = at.reason or "no element could be named at that point"
+        state.degraded.append(
+            DegradedAim(shape=shape, kind=kind, x=at.x, y=at.y, reason=reason)
+        )
 
     def _point(self, target: Target, state: _State) -> str:
         """Render a coordinate pair, window-relative where that is possible."""
@@ -4795,6 +4929,19 @@ def _public_names(attribute: str) -> frozenset[str]:
 def generate(recording: Recording, options: GeneratorOptions | None = None) -> str:
     """Render `recording` as pyguitest source."""
     return PythonGenerator(options).render(recording)
+
+
+def generate_with_targeting(
+    recording: Recording, options: GeneratorOptions | None = None
+) -> tuple[str, TargetingReport]:
+    """Render `recording`, and say how its pointer actions were aimed.
+
+    The report carries the generator's own rendering decisions, which is the
+    one honest source for a summary of them -- see `TargetingReport`.
+    """
+    generator = PythonGenerator(options)
+    source = generator.render(recording)
+    return source, generator.targeting
 
 
 def validate(source: str) -> list[str]:

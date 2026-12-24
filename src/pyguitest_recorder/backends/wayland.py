@@ -1268,26 +1268,58 @@ class WaylandCaptureBackend:
         so the releases are synthesized here too, through the same
         `_SyntheticKey` path the SYN_DROPPED resync uses, and the recording
         says so rather than silently repairing it.
+
+        Only for codes no *other* device still holds -- key or pointer
+        button alike, since `_held_keys` tracks both. A seat's logical state
+        is the union over its devices, which is how libinput reconciles a
+        removal too: with two keyboards holding Ctrl, the one that vanishes
+        takes its own claim away and nothing more, and a release emitted
+        anyway dropped Ctrl from the normalizer's shared modifier set while
+        the surviving keyboard still held it -- the very next Ctrl+X
+        recorded as a plain x. The departed device's own record needs no
+        per-code upkeep here: `_forget_fd`, right after this at the call
+        site, drops it whole.
         """
         import time  # noqa: PLC0415
 
         held = self._held_keys.get(fd)
         if not held:
             return
-        ts = time.monotonic() if fd in self._monotonic_fds else time.time()
-        count = len(held)
+        # Monotonic unconditionally: these events are synthesized locally at
+        # this very moment, not read off the device, and they go through
+        # `_decode_key` directly -- past `_decode`, whose `_clock_offset`
+        # rebase is what makes a realtime-stamped device's events comparable.
+        # Picking `time.time()` for an fd absent from `_monotonic_fds` put an
+        # epoch stamp into a monotonic stream, and `_gap` then rendered the
+        # decades between the two clocks as a `gui.wait(...)`.
+        ts = time.monotonic()
+        elsewhere: set[int] = set()
+        for other_fd, codes in self._held_keys.items():
+            if other_fd != fd:
+                elsewhere |= codes
         # `sorted` copies: `_decode_key` discards each code from the same set
         # as it goes. No flush -- key events emit directly, and the device's
         # half-banked motion packet is discarded by `_forget_fd` exactly as a
         # SYN_DROPPED packet is: half a coordinate is worse than none.
-        for code in sorted(held):
+        released = [code for code in sorted(held) if code not in elsewhere]
+        kept = len(held) - len(released)
+        for code in released:
             self._decode_key(e, _SyntheticKey(code, 0), ts, fd)
-        self.notes.append(
-            f"an input device vanished while it still held {count} "
-            f"key(s)/button(s); the releases the compositor synthesizes for "
-            f"a removed device were added to this recording too, so nothing "
-            f"stays held by a device that no longer exists"
+        note = (
+            f"an input device vanished while it still held {len(held)} key(s)/button(s)"
         )
+        if released:
+            note += (
+                "; the releases the compositor synthesizes for a removed "
+                "device were added to this recording too, so nothing stays "
+                "held by a device that no longer exists"
+            )
+        if kept:
+            note += (
+                f" ({kept} left held: another device on the seat still "
+                f"holds {'them' if kept > 1 else 'it'})"
+            )
+        self.notes.append(note)
 
     def _track_held(self, fd: int | None, code: int, value: int) -> None:
         """Record that a code went down or came up, for overrun reconciliation.

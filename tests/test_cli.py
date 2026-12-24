@@ -27,10 +27,12 @@ from pyguitest_recorder.model import (
     Click,
     Drag,
     ElementRef,
+    HotKey,
     KeyStroke,
     MouseMove,
     Pause,
     Recording,
+    Scroll,
     Target,
     TextInput,
     WindowRef,
@@ -870,6 +872,119 @@ def test_summary_anchors_a_mixed_drag_on_its_absolute_end(tmp_path, capsys):
     assert "Pointer actions: 1 -- 0 named, 0 window-relative, 1 absolute" in err
     assert "absolute: drag at (9, 8) -- the release outlived every window" in err
     assert "start-side reason" not in err
+
+
+def test_summary_counts_by_the_generators_decisions_not_the_targets(tmp_path, capsys):
+    # The counts are the generator's own (`TargetingReport`): an element on
+    # the target does not mean the rendered call aims at it. A scroll always
+    # renders through the pointer, so the element-bearing scroll here is
+    # window-relative in the file, not "named" -- a census of target fields
+    # called it named while the script said otherwise.
+    window = WindowRef(
+        title="Example", app_id="org.example.App", geometry=(0, 0, 800, 600)
+    )
+    element = ElementRef(role="push button", name="Save")
+    recording = Recording()
+    recording.add(
+        Scroll(
+            timestamp=0.0,
+            target=Target(x=5, y=6, window=window, element=element),
+            dy=1,
+        )
+    )
+    path = tmp_path / "rec.json"
+    recording.save(path)
+    main(
+        [
+            "--regenerate",
+            str(path),
+            "-o",
+            str(tmp_path / "s.py"),
+            "--config",
+            str(_empty(tmp_path)),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert "Pointer actions: 1 -- 0 named, 1 window-relative, 0 absolute" in err
+    assert "window-relative: scroll at (5, 6)" in err
+    assert "replays through the pointer" in err
+
+
+def test_summary_under_absolute_mode_counts_every_action_absolute(tmp_path, capsys):
+    # --absolute-coordinates renders every point as a screen pair, so a click
+    # that carries both an element and a window must count absolute: the mode
+    # is part of the generator's decision, and the summary follows the file.
+    window = WindowRef(
+        title="Example", app_id="org.example.App", geometry=(0, 0, 800, 600)
+    )
+    element = ElementRef(role="push button", name="Save")
+    recording = Recording()
+    recording.add(
+        Click(timestamp=0.0, target=Target(x=5, y=6, window=window, element=element))
+    )
+    path = tmp_path / "rec.json"
+    recording.save(path)
+    main(
+        [
+            "--regenerate",
+            str(path),
+            "--absolute-coordinates",
+            "-o",
+            str(tmp_path / "s.py"),
+            "--config",
+            str(_empty(tmp_path)),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert "Pointer actions: 1 -- 0 named, 0 window-relative, 1 absolute" in err
+
+
+def test_summary_counts_a_window_without_geometry_as_absolute(tmp_path, capsys):
+    # A window on the target is not enough to render an offset against it:
+    # `_point` needs the recorded geometry too, and without it the click is a
+    # screen coordinate in the file -- the summary must say so rather than
+    # count the bare window reference as window-relative.
+    window = WindowRef(title="Example", app_id="org.example.App")
+    recording = Recording()
+    recording.add(Click(timestamp=0.0, target=Target(x=5, y=6, window=window)))
+    path = tmp_path / "rec.json"
+    recording.save(path)
+    main(
+        [
+            "--regenerate",
+            str(path),
+            "-o",
+            str(tmp_path / "s.py"),
+            "--config",
+            str(_empty(tmp_path)),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert "Pointer actions: 1 -- 0 named, 0 window-relative, 1 absolute" in err
+
+
+def test_summary_nags_about_checks_on_a_hotkey_only_recording(tmp_path, capsys):
+    # A shortcut-only recording (one Ctrl+S) holds a HotKey -- neither a
+    # KeyStroke nor a TextInput -- and the generated script still replays a
+    # workflow whose outcome a check could verify: the notice must appear.
+    recording = Recording()
+    recording.add(HotKey(timestamp=0.0, keys=("ctrl", "s")))
+    path = tmp_path / "rec.json"
+    recording.save(path)
+    main(
+        [
+            "--regenerate",
+            str(path),
+            "-o",
+            str(tmp_path / "s.py"),
+            "--config",
+            str(_empty(tmp_path)),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert "Pointer actions:" not in err
+    assert "Checks recorded: none" in err
+    assert "--check-key" in err
 
 
 def test_sync_inference_can_be_turned_off(saved, tmp_path, capsys):

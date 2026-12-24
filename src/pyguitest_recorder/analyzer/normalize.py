@@ -787,9 +787,11 @@ class Normalizer:
         An effect that fires after the user's next press is that press's
         reaction, however near the two are: a plain button clicked at t and a
         row clicked at t+0.6 whose selection lands at t+0.9 must leave the
-        button a button. Called for the press of a new click or drag and for
-        a non-modifier key -- the inputs that can select something -- and not
-        for a scroll, a lone modifier or the check chord, which cannot, so a
+        button a button. Called for the press of a new click or drag, for a
+        non-modifier key, and for a *completed* lone-modifier tap (at its
+        press stamp -- tapping Alt opens a menu as surely as a key selects a
+        row) -- the inputs that can cause an effect -- and not for a scroll,
+        a modifier merely going down or the check chord, which cannot, so a
         slow selection is not forfeited to an input that could not have been
         its cause. The last click of a recording keeps the full span.
 
@@ -985,9 +987,12 @@ class Normalizer:
         # one was forming, became a chord instead.
         self._lone_modifier = None
         # A key that does something -- text, a hotkey, an arrow -- can select a
-        # row as surely as a click; a lone modifier (above) cannot. A button
-        # still held is not queued yet (its click is only known at release),
-        # so the bound is kept on the press and applied when it is.
+        # row as surely as a click; a modifier going down (above) cannot, and
+        # whether it was the start of a chord or of a tap is only known at its
+        # release, where `_on_key_release` applies this same bookkeeping for a
+        # tap that completed. A button still held is not queued yet (its click
+        # is only known at release), so the bound is kept on the press and
+        # applied when it is.
         self._close_pending_effects(raw.timestamp)
         for pending in self._held.values():
             if pending.keyed is None:
@@ -1118,6 +1123,21 @@ class Normalizer:
             self._mods.discard(modifier)
             lone, self._lone_modifier = self._lone_modifier, None
             if lone is not None and lone.keysym == raw.keysym:
+                # A completed tap is an action, and gets the same next-action
+                # bookkeeping `_on_key_press` gives a real keypress: it
+                # bounds earlier clicks' effect spans and marks
+                # a held button as keyed. Left out, the menu an Alt tap opens
+                # fired its effects into the *preceding* click's still-open
+                # span, and final attribution renamed that click to the menu
+                # -- emitted into the script before the tap that opens it. At
+                # the press timestamp, which is when the gesture's effects can
+                # start and the stamp the emitted KeyStroke itself carries. A
+                # consumed chord or a check chord never reaches here (`lone`
+                # is cleared when either forms), so those stay unbounding.
+                self._close_pending_effects(lone.timestamp)
+                for pending in self._held.values():
+                    if pending.keyed is None:
+                        pending.keyed = lone.timestamp
                 out = self._flush_text()
                 out.append(
                     KeyStroke(
