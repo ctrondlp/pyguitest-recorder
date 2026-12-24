@@ -599,6 +599,10 @@ class TestADepartedDeviceReleasesWhatItHeld:
             keysym_and_text(e.KEY_LEFTCTRL, False)[0]
         ]
         assert 9 not in b._held_keys
+        # Nothing was drained from the survivors, so the ambiguity clause
+        # has nothing to admit and must not cry wolf.
+        (note,) = [n for n in b.notes if "vanished" in n]
+        assert "read during the removal" not in note
 
     def test_a_survivors_buffered_keystroke_outranks_the_synthesized_release(self):
         # The consumer takes the queue in arrival order: an X typed on the
@@ -676,6 +680,13 @@ class TestADepartedDeviceReleasesWhatItHeld:
             ("key_release", "x"),
             ("key_release", ctrl),
         ]
+        # The residual ambiguity of this order is admitted, not repaired: a
+        # keystroke typed after the desktop had already dropped the departed
+        # Ctrl but before the reader noticed the removal drains here too,
+        # and the recording cannot tell it from one typed under the hold.
+        (note,) = [n for n in b.notes if "vanished" in n]
+        assert "2 event(s) from the remaining devices were read" in note
+        assert "may be recorded under a hold the desktop no longer had" in note
 
 
 class TestPartialDeviceOpen:

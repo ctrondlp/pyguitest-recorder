@@ -164,7 +164,14 @@ everywhere (confirmed on the wire on live X11 and BSD sessions).
   another keyboard -- an X typed under the departed Ctrl decoded after
   Ctrl's release, the chord recorded as the plain x the desktop never
   saw. And the note's count is taken before the release loop drains the
-  held set it reports on, which had it saying "still held 0".
+  held set it reports on, which had it saying "still held 0". The drain
+  order's own residual is admitted rather than repaired (round three): a
+  keystroke typed after the desktop had already dropped the departed
+  keys but before the reader's next pass noticed the removal drains
+  ahead of the synthesized releases too, and the fds carry no removal
+  time to split the two cases -- so when the drain read anything while
+  the departed device still held keys the seat lost, the note says those
+  events may be recorded under a hold the desktop no longer had.
 - **`--exclude` keeps a drag's whole path out of the recording, not just
   its endpoints.** With `record_motion` on, a drag between two public
   windows whose route crossed an excluded one passed the check on its

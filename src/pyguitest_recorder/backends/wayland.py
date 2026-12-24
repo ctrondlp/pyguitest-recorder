@@ -1058,10 +1058,12 @@ class WaylandCaptureBackend:
                     # typed under the departed device's Ctrl then decoded
                     # after Ctrl's release, and the chord recorded as a
                     # plain x the desktop never saw.
-                    self._drain_survivors(e, sel)
+                    drained = self._drain_survivors(e, sel)
                     # Before `_forget_fd`, which drops the held-key record
-                    # the synthesis reads.
-                    self._release_the_departed(e, key.fd)
+                    # the synthesis reads. `drained` rides along so the
+                    # vanished-device note can admit the ambiguity the drain
+                    # order leaves -- see `_release_the_departed`.
+                    self._release_the_departed(e, key.fd, drained=drained)
                     # After the close, since the descriptor number is only
                     # free to be reissued once it is closed -- see `_forget_fd`.
                     self._forget_fd(key.fd)
@@ -1261,8 +1263,8 @@ class WaylandCaptureBackend:
             code for code in range(e.KEY_MAX + 1) if buf[code // 8] & (1 << (code % 8))
         }
 
-    def _drain_survivors(self, e: Any, sel: Any) -> None:
-        """Decode what the remaining devices hold buffered, right now.
+    def _drain_survivors(self, e: Any, sel: Any) -> int:
+        """Decode what the remaining devices hold buffered; how many events.
 
         Called on a device's departure, before `_release_the_departed`
         synthesizes its releases: those are stamped and queued *now*, and
@@ -1275,15 +1277,27 @@ class WaylandCaptureBackend:
         A survivor that raises OSError here just died too -- it is left
         registered, so the next select pass hands it to the removal path
         with its own held-key record still intact.
+
+        The count is for the vanished-device note, because this order has a
+        residual ambiguity of its own: a keystroke typed AFTER the desktop
+        had already released the departed device's keys but before this
+        reader noticed the removal (it only can on its next select pass)
+        drains here too, ahead of the synthesized release, and is recorded
+        under a hold the desktop no longer had. The fds carry no removal
+        time, so capture cannot split the two cases -- the note admits it
+        instead. See `_release_the_departed`.
         """
+        drained = 0
         for key in list(sel.get_map().values()):
             try:
                 for ev in key.data.read():
                     self._decode(e, ev, key.data.fileno())
+                    drained += 1
             except OSError:  # BlockingIOError included: the buffer is empty
                 continue
+        return drained
 
-    def _release_the_departed(self, e: Any, fd: int) -> None:
+    def _release_the_departed(self, e: Any, fd: int, drained: int = 0) -> None:
         """Release whatever a vanished device still held, as libinput does.
 
         The kernel's input core releases a removed device's keys toward its
@@ -1347,6 +1361,23 @@ class WaylandCaptureBackend:
             note += (
                 f" ({kept} left held: another device on the seat still "
                 f"holds {'them' if kept > 1 else 'it'})"
+            )
+        if released and drained:
+            # The ambiguity the drain order leaves, admitted rather than
+            # repaired: those events are recorded ahead of the synthesized
+            # releases, which is right for everything typed while the
+            # device was still attached -- but the desktop releases a
+            # removed device's keys the instant it goes, and this reader
+            # only notices on its next pass, so anything typed inside that
+            # gap is recorded under a hold the desktop had already dropped.
+            # The fds carry no removal time to split the two cases with.
+            note += (
+                f"; {drained} event(s) from the remaining devices were read "
+                f"during the removal and are recorded ahead of these "
+                f"releases -- any of them typed after the desktop had "
+                f"already dropped the departed device's keys (which this "
+                f"recorder can only notice after the fact) may be recorded "
+                f"under a hold the desktop no longer had"
             )
         self.notes.append(note)
 
