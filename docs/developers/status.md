@@ -1244,6 +1244,28 @@ same wall described in
 [architecture.md](architecture.md#wayland-capture-evdev-not-a-compositor-protocol),
 met from the other side.
 
+**The three counterparts.** `scripts/win32-live-capture-check.py`,
+`scripts/macos-live-capture-check.py` and
+`scripts/wayland-live-capture-check.py` are the same check on the other
+platforms, and none of them has a private server to hide on: each drives the
+desktop it is run on. The Wayland one is the newest and closes the last
+platform gap — evdev capture over a real GTK3 window
+(`scripts/gtk3_wayland_probe.py`), the whole pipeline, and a replay held to
+the probe's *observable* consequences (its menu action retitles the window,
+its button flips a label), because a generated script replays exit-0 even
+when it does the wrong thing. `replay: PASS` on GNOME, KDE and COSMIC.
+
+Three pieces of measured Wayland physics shape how it drives the probe, and
+each is a trap for anything else written against this backend: injection goes
+through an explicit `UinputBackend` rather than `gui.type_text`, since a
+wtype-ranked session types through the virtual-keyboard protocol that evdev
+capture cannot see; the menu item is chosen with Down+Enter rather than a
+click, since popup geometry is unknowable from outside (COSMIC refuses popup
+extents typed, and pyguitest now refuses GTK's overlay-space answer the same
+way); and the check settles before recording, because the probe's a11y bridge
+attaches one to two and a half seconds after the window maps and events never
+emitted cannot be recovered by any later pass.
+
 ## Run live on a private Xvfb, agent session (2026-09-23)
 
 Not the developer's own desktop at any point: a private Xvfb (`:97`) and a

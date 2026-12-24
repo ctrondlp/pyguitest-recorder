@@ -32,11 +32,15 @@ from .config import ConfigError, Settings, config_paths, load_settings
 from .generator import PROFILE, GeneratorOptions, generate, validate
 from .model import (
     Assertion,
+    Click,
+    Drag,
     Event,
+    KeyStroke,
     MouseMove,
     Origin,
     Pause,
     Recording,
+    Scroll,
     TextInput,
     describe_assertion,
     excluded,
@@ -1597,10 +1601,84 @@ def _summarize(recording: Recording, problems: list[str]) -> None:
     span = _recorded_span(recording)
     if span >= 1.0:
         print(f"Recorded span: {span:.0f}s", file=sys.stderr)
+    _report_quality(recording)
     for note in recording.environment.notes:
         print(f"note: {note}", file=sys.stderr)
     for problem in problems:
         print(f"INVALID: {problem}", file=sys.stderr)
+
+
+def _report_quality(recording: Recording) -> None:
+    """Say how well the pointer actions resolved, and whether checks exist.
+
+    The two things a reader needs before trusting a recording, printed while
+    they can still re-record: how many actions the generator can aim
+    semantically versus how many degraded to a coordinate -- each degraded
+    one named, with the resolver's own reason off the target -- and whether
+    any checks were recorded at all, because a recording with none replays
+    the workflow without verifying its outcome. Counts only; deliberately
+    not a portability claim, since a named locator can still be duplicated,
+    localized or absent on another machine.
+    """
+    named = window_relative = absolute = 0
+    degraded: list[str] = []
+    for event in recording.events:
+        if not isinstance(event, (Click, Drag, Scroll)):
+            continue
+        targets = [
+            t
+            for t in (
+                getattr(event, "target", None),
+                getattr(event, "start", None),
+                getattr(event, "end", None),
+            )
+            if t is not None
+        ]
+        if all(t.element is not None for t in targets):
+            named += 1
+            continue
+        if all(t.element is not None or t.window is not None for t in targets):
+            window_relative += 1
+            shape = "window-relative"
+            anchor = next(t for t in targets if t.element is None)
+        else:
+            absolute += 1
+            shape = "absolute"
+            # The anchor is the end that FORCED the classification: a drag
+            # can start window-relative and end on bare coordinates, and
+            # naming the start would report the wrong half of the gesture.
+            anchor = next(t for t in targets if t.element is None and t.window is None)
+        reason = anchor.reason or "no element could be named at that point"
+        degraded.append(
+            f"  {shape}: {event.kind} at ({anchor.x}, {anchor.y}) -- {reason}"
+        )
+    total = named + window_relative + absolute
+    if total:
+        print(
+            f"Pointer actions: {total} -- {named} named, "
+            f"{window_relative} window-relative, {absolute} absolute",
+            file=sys.stderr,
+        )
+        for line in degraded:
+            print(line, file=sys.stderr)
+    checks = sum(1 for event in recording.events if isinstance(event, Assertion))
+    acted = total > 0 or any(
+        isinstance(event, (KeyStroke, TextInput)) for event in recording.events
+    )
+    if checks:
+        print(f"Checks recorded: {checks}", file=sys.stderr)
+    elif acted:
+        # Keyboard-only workflows need the notice exactly as pointer ones do
+        # -- a recording that only types and never checks is still a replay
+        # without a verdict. Only a recording with no actions at all is
+        # spared it, since there is nothing a check could assert on.
+        print(
+            "Checks recorded: none -- the script replays the workflow "
+            "without verifying its outcome; press the check key over a "
+            "control while recording (--check-key, default ctrl+1) to "
+            "assert on it.",
+            file=sys.stderr,
+        )
 
 
 def _doctor(settings: Settings) -> int:

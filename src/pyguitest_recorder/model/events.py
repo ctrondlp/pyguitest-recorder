@@ -561,19 +561,27 @@ class Comment(Event):
 def windows_of(event: Event) -> tuple[WindowRef, ...]:
     """Every window an event is attributed to, in the order it names them.
 
-    One for most events, two for a drag whose endpoints resolved to
-    different windows, zero for events with no window attribution at all --
-    a bare coordinate click where hit-testing found nothing, a Pause, a
+    One for most events, two or more for a drag -- its endpoints *and*
+    every waypoint of its recorded route, because the route's Targets
+    carry window attributions of their own (`_record_route` resolves a
+    window per point). Zero for events with no window attribution at all
+    -- a bare coordinate click where hit-testing found nothing, a Pause, a
     Sync. Exists so a policy about windows (`excluded` is the one it was
     written for) does not have to know which field each event kind keeps
-    its attribution in.
+    its attribution in -- and the route matters to exactly that caller: a
+    drag between two public windows whose path crossed an excluded one
+    used to pass the check on its endpoints alone, writing the private
+    window's title into session.json and its waypoints into the generated
+    script as `via=[...]`.
     """
     found: list[WindowRef] = []
-    for target in (
+    targets = [
         getattr(event, "target", None),
         getattr(event, "start", None),
         getattr(event, "end", None),
-    ):
+        *getattr(event, "route", ()),
+    ]
+    for target in targets:
         if isinstance(target, Target) and target.window is not None:
             found.append(target.window)
     window = getattr(event, "window", None)
@@ -594,9 +602,11 @@ def excluded(event: Event, patterns: tuple[str, ...]) -> bool:
     An event with no window attribution never matches: exclusion is a
     promise about windows that were identified, and a desktop where
     hit-testing fails is already recording bare coordinates (see
-    `window_context`), which name nothing to exclude by. For a drag, either
-    endpoint's window is enough -- half a gesture into a private window is
-    still a gesture into it.
+    `window_context`), which name nothing to exclude by. For a drag, any
+    window the gesture touched is enough -- either endpoint or any
+    waypoint of its recorded route: half a gesture into a private window
+    is still a gesture into it, and a path dragged *across* one carries
+    that window's title in its route all the same.
     """
     if not patterns:
         return False

@@ -445,6 +445,104 @@ class _FlakyEvdev:
         return _FakeDevice({}, fd=100 + len(path))
 
 
+class TestADepartedDeviceReleasesWhatItHeld:
+    """A device that vanishes mid-hold must not leave its keys down.
+
+    Measured live (Ubuntu 26.10): the kernel's input core never delivers the
+    removal releases to an evdev reader -- the fd just answers ENODEV -- while
+    the compositor's libinput synthesizes them, so the desktop typed a plain
+    x where the recording claimed ctrl+x: the modifier pressed on the
+    departed device chorded every later keystroke from every other device.
+    `_release_the_departed` is the libinput half, applied to the recording.
+    """
+
+    def test_a_held_modifier_is_released_when_its_device_departs(self):
+        b = WaylandCaptureBackend([])
+        b._decode(e, _FakeEvent(e.EV_KEY, e.KEY_LEFTCTRL, 1), 9)
+        _drain(b)
+        b._release_the_departed(e, 9)
+        (ev,) = _drain(b)
+        assert ev.kind == "key_release"
+        assert ev.keysym == keysym_and_text(e.KEY_LEFTCTRL, False)[0]
+        assert b._held_keys[9] == set()
+        (note,) = b.notes
+        assert "vanished while it still held" in note
+
+    def test_a_held_button_is_released_too(self):
+        # A button left logically down is as damaging as a modifier: every
+        # later motion reads as a drag.
+        b = WaylandCaptureBackend([])
+        b._decode(e, _FakeEvent(e.EV_KEY, e.BTN_LEFT, 1), 9)
+        _drain(b)
+        b._release_the_departed(e, 9)
+        (ev,) = _drain(b)
+        assert ev.kind == "button_release"
+
+    def test_a_device_holding_nothing_adds_no_event_and_no_note(self):
+        b = WaylandCaptureBackend([])
+        b._decode(e, _FakeEvent(e.EV_KEY, e.KEY_H, 1), 9)
+        b._decode(e, _FakeEvent(e.EV_KEY, e.KEY_H, 0), 9)
+        _drain(b)
+        b._release_the_departed(e, 9)
+        assert _drain(b) == []
+        assert b.notes == []
+
+    def test_another_devices_held_keys_are_untouched(self):
+        b = WaylandCaptureBackend([])
+        b._decode(e, _FakeEvent(e.EV_KEY, e.KEY_LEFTSHIFT, 1), 7)
+        _drain(b)
+        b._release_the_departed(e, 9)
+        assert _drain(b) == []
+        assert e.KEY_LEFTSHIFT in b._held_keys[7]
+
+    def test_the_reader_loops_removal_path_releases_before_it_forgets(self):
+        # Through the real removal handler, not the helper: the synthesis
+        # reads the held-key record that `_forget_fd` drops, so the order of
+        # those two calls IS the fix -- reversed, these tests would still
+        # pass while a departed device's Ctrl chorded the rest of the run.
+        import types
+
+        b = WaylandCaptureBackend([])
+        b._decode(e, _FakeEvent(e.EV_KEY, e.KEY_LEFTCTRL, 1), 9)
+        _drain(b)
+
+        def dead_read():
+            raise OSError(19, "No such device")
+
+        device = types.SimpleNamespace(
+            path="/dev/input/event9",
+            fileno=lambda: 9,
+            read=dead_read,
+            close=lambda: None,
+        )
+        b._devices = [device]
+
+        class OneDeathSelector:
+            def __init__(self) -> None:
+                self.fired = False
+
+            def register(self, fd: int, events: int, data: object) -> None:
+                pass
+
+            def unregister(self, fd: int) -> None:
+                pass
+
+            def select(self, timeout: float | None = None) -> list:
+                if self.fired:
+                    b._stop.set()
+                    return []
+                self.fired = True
+                key = types.SimpleNamespace(data=device, fd=9)
+                return [(key, 1)]
+
+        b._reader_loop(OneDeathSelector())
+        released = [ev for ev in _drain(b) if ev.kind == "key_release"]
+        assert [ev.keysym for ev in released] == [
+            keysym_and_text(e.KEY_LEFTCTRL, False)[0]
+        ]
+        assert 9 not in b._held_keys
+
+
 class TestPartialDeviceOpen:
     def test_one_unreadable_device_does_not_cost_the_others(self):
         # Hotplug churn, a partial udev ACL, or a uinput device whose creator
@@ -569,6 +667,26 @@ class TestTouchpadAbs:
         b._learn_abs_range(e, _FakeDevice(caps, fd=9))
         assert 9 in b._abs_ranges
         assert b._pos is not None, "seeded from the device's current value"
+
+    def test_a_degenerate_axis_registers_no_range_rather_than_dividing(self):
+        # A range is a divisor: `_scale_abs` maps a unit with
+        # `(value - min) * (extent - 1) / (max - min)`. Only X was guarded
+        # while the seed reads both axes, so a device with a real X range and
+        # a flat Y took `start()` down with a bare ZeroDivisionError before a
+        # single device had been read. Checked on each axis independently.
+        for axis in (e.ABS_X, e.ABS_Y):
+            caps = self._pad_caps()
+            caps[e.EV_KEY] = [e.BTN_LEFT]  # a tablet, not a touchpad
+            caps[e.EV_ABS] = [
+                (code, _FakeAbsInfo(500, 500, 500) if code == axis else info)
+                for code, info in caps[e.EV_ABS]
+            ]
+            b = WaylandCaptureBackend([], screen_size=(1920, 1080))
+            b._learn_abs_range(e, _FakeDevice(caps, fd=9))
+            assert b._abs_ranges == {}, f"a flat {axis} must register no range"
+            assert b._pos is None
+            # Unregistered means raw units pass through -- never a division.
+            assert b._scale_abs(500, 9, 1) == 500
 
     def test_a_device_that_vanishes_during_the_ioctl_is_skipped(self):
         # The rescan calls this on the reader thread, where an escaped
@@ -952,12 +1070,21 @@ class TestKeysymVocabulary:
     than the vocabulary.
     """
 
-    def test_unmapped_code_falls_back_to_evdev_name_not_crash(self):
+    def test_unmapped_code_is_unnamed_not_a_kernel_spelling(self):
         # A media key, because the keypad is no longer an example of an
         # unmapped code: `KEY_KPPLUS` used to reach this fallback and come
-        # out as `KPPLUS`, a name only uinput can press.
+        # out as `KPPLUS`, a name only uinput can press. The fallback then
+        # still handed back the raw kernel name (`VOLUMEUP`, `MUTE`,
+        # `code_248`) -- non-empty, so it skipped the normalizer's
+        # unnamed-key guard (which fires on keysym == "") and the generated
+        # `gui.tap_key('MUTE')` raised `unknown key name` at replay on
+        # every backend but uinput, eiinput included. "" is the contract's
+        # spelling for a key this table cannot name portably; a key worth
+        # replaying earns a `_KEYSYMS` entry by passing test_keysyms.py.
         keysym, text = keysym_and_text(e.KEY_VOLUMEUP, False)
-        assert keysym and text == ""
+        assert keysym == "" and text == ""
+        keysym, text = keysym_and_text(0x7FFF, False)  # no kernel name either
+        assert keysym == "" and text == ""
 
 
 def _can_round_trip():
@@ -1864,14 +1991,19 @@ class TestPointerPositionIsTrustworthy:
         }
 
     def _answer(self, monkeypatch, caps_by_path):
-        monkeypatch.setattr(wayland_module, "pick_devices", lambda: list(caps_by_path))
+        # The check reads the device nodes itself now -- one pass, ended at
+        # the first absolute pointer -- rather than iterating pick_devices()
+        # and re-opening everything it picked.
         monkeypatch.setattr(
             wayland_module,
             "_evdev",
             lambda: type(
                 "_M",
                 (),
-                {"InputDevice": staticmethod(lambda p: _FakeDevice(caps_by_path[p]))},
+                {
+                    "list_devices": staticmethod(lambda: list(caps_by_path)),
+                    "InputDevice": staticmethod(lambda p: _FakeDevice(caps_by_path[p])),
+                },
             ),
         )
         return wayland_module.pointer_position_is_trustworthy()

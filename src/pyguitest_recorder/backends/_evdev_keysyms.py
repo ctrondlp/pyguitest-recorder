@@ -131,13 +131,19 @@ def keysym_and_text(code: int, shifted: bool) -> tuple[str, str]:
     """Return (X keysym name, typed character) for an evdev key code.
 
     `shifted` selects the shifted character and has no effect on the keysym
-    name. An unmapped code yields its evdev key name and no text.
+    name. An unmapped code yields no name and no text -- "" is the spelling
+    `RawEvent.keysym`'s contract gives the gap (the vocabulary
+    `Session.press_key` accepts, or nothing), and the one the normalizer's
+    unnamed-key guard turns into an explanatory comment. The raw kernel
+    name this used to hand back (`MUTE`, `code_248`) was non-empty, so it
+    sailed past that guard and the generated `gui.tap_key('MUTE')` raised
+    `unknown key name` at replay on every backend but uinput -- including
+    eiinput, the very transport the generated Wayland header recommends.
+    A key worth replaying earns a portable entry in `_KEYSYMS` instead,
+    by passing `test_keysyms.py`'s every-resolver check.
     """
     entry = _KEYSYMS.get(code)
     if entry is None:
-        names = _e.keys.get(code)
-        if isinstance(names, (list, tuple)):
-            names = names[0]
-        return ((names or f"code_{code}").removeprefix("KEY_"), "")
+        return ("", "")
     keysym, lo, hi = entry
     return keysym, (hi if shifted else lo)

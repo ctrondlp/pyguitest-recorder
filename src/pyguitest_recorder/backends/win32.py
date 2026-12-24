@@ -115,7 +115,7 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
-from .base import CaptureUnavailable, RawEvent, pending_from
+from .base import CaptureUnavailable, RawEvent, drain_from, pending_from
 
 __all__ = ["Win32CaptureBackend", "available", "unavailable_reason"]
 
@@ -793,7 +793,16 @@ class _KeyVocabulary:
         fallback = self._fallback(vk_code)
         if fallback is not None:
             return str(fallback)
-        return f"0x{vk_code:x}"
+        # "" rather than a hex spelling, which is the macOS backend's answer
+        # for the same gap and the one `RawEvent.keysym`'s contract allows:
+        # the field carries "the vocabulary Session.press_key accepts", and
+        # a `0xc` (keypad-5 with Num Lock off, VK_CLEAR) or `0xaf`
+        # (VK_VOLUME_UP) is in nobody's. Being non-empty, it also slipped
+        # past the normalizer's unnamed-key guard -- which fires on
+        # keysym == "" -- so the script carried `gui.tap_key('0xc')` and
+        # raised `unknown key name` mid-run on every replay backend, where
+        # the empty spelling degrades to the guard's explanatory comment.
+        return ""
 
 
 # -- keyboard state and text -------------------------------------------------
@@ -885,8 +894,16 @@ class _KeyboardState:
         return bool(self._state[vk_code] & _KEYSTATE_DOWN)
 
     def array(self) -> ctypes.Array[ctypes.c_ubyte]:
-        """The current state as a fresh `ctypes` byte array `ToUnicodeEx` can read."""
-        return (ctypes.c_ubyte * 256)(*self._state)
+        """The current state as a fresh `ctypes` byte array `ToUnicodeEx` can read.
+
+        `from_buffer_copy`, one memcpy, rather than the starred constructor:
+        `(ctypes.c_ubyte * 256)(*self._state)` built a 256-element argument
+        tuple and converted every byte individually, per key-down, inside
+        the WH_KEYBOARD_LL callback -- the one place this module's own rule
+        says work must be minimal, since Windows silently unhooks a callback
+        that exceeds LowLevelHooksTimeout.
+        """
+        return (ctypes.c_ubyte * 256).from_buffer_copy(self._state)
 
 
 def _foreground_layout(lib: Any) -> Any:
@@ -1025,6 +1042,12 @@ class Win32CaptureBackend:
     """Capture keyboard and pointer input through low-level Win32 hooks."""
 
     name = "win32"
+
+    needs_cooperative_stop = False
+    """The hook thread owns the message pump and the consumer reads a plain
+    queue -- no per-call connection state an async exception can tear --
+    so an interrupt may raise into `run`. See
+    `CaptureBackend.needs_cooperative_stop`."""
 
     stop_pressed_at: float | None = None
     """Always None: this backend does not recognise the stop chord as it captures.
@@ -1746,35 +1769,14 @@ class Win32CaptureBackend:
     def drain(self) -> Iterator[RawEvent]:
         """Yield what the hooks have already delivered, without waiting for more.
 
-        `events` blocks, which is right for the recording loop and wrong at the
-        end of it: an interrupted run has to be able to keep whatever arrived
-        before the interrupt, and waiting for input that is not coming would
-        throw it away instead.
-
-        The queue is read once, up to the size it had when iteration began.
-        Draining until it is empty would never return on a session that is
-        still being used, and everything captured before the interrupt is what
-        an interrupted recording is owed: anything after it belongs to whatever
-        happens next.
-
-        The end-of-stream marker is put back rather than swallowed, so a reader
-        that calls `events` afterwards still terminates. An error from the pump
-        is skipped: `events` raises it, but here the run is already over and
-        this exists to salvage what arrived before the failure -- raising would
-        throw away the events queued behind it, which are the point. The same
-        contract as `X11CaptureBackend.drain`.
+        `events` blocks, which is right for the recording loop and wrong at
+        the end of it: an interrupted run has to be able to keep whatever
+        arrived before the interrupt. `base.drain_from` carries the whole
+        contract -- the bound, the sentinel re-queue and the error skip have
+        to mean the same thing on every backend, and the hand copies had
+        begun to drift.
         """
-        for _ in range(self._queue.qsize()):
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:  # pragma: no cover - qsize raced a consumer
-                return
-            if item is _SENTINEL:
-                self._queue.put(_SENTINEL)
-                return
-            if isinstance(item, Exception):
-                continue
-            yield item
+        return drain_from(self._queue, _SENTINEL)
 
     def stop(self) -> None:
         """Post `WM_QUIT` to the pump thread and wait for it to unwind.

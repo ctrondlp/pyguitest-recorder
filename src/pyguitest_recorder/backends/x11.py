@@ -34,7 +34,13 @@ from typing import Any
 
 from ..stopkey import StopKey
 from ._xkb import keysym_text
-from .base import PORTABLE_BASE_KEYS, CaptureUnavailable, RawEvent, pending_from
+from .base import (
+    PORTABLE_BASE_KEYS,
+    CaptureUnavailable,
+    RawEvent,
+    drain_from,
+    pending_from,
+)
 
 __all__ = ["X11CaptureBackend", "available", "unavailable_reason"]
 
@@ -169,6 +175,13 @@ class X11CaptureBackend:
 
     name = "xrecord"
 
+    needs_cooperative_stop = True
+    """python-xlib keeps per-connection bookkeeping it does not protect: an
+    exception delivered mid-request leaves the connection believing another
+    thread is still receiving, and the tail collection that follows reuses
+    it and spins forever -- reproduced with no recorder at all, three runs
+    in three. See `CaptureBackend.needs_cooperative_stop`."""
+
     def __init__(
         self,
         display: str | None = None,
@@ -198,6 +211,16 @@ class X11CaptureBackend:
         sentinel into the next recording's queue.
         """
         self._queue: queue.Queue[Any] = queue.Queue()
+        self._event_field: Any = None
+        """One stateless `rq.EventField(None)`, bound on first use.
+
+        `_handle` runs on the pump thread once per XRecord reply -- roughly
+        per input event, hundreds per second during pointer motion -- and
+        used to re-run the four-import module lookup and allocate a fresh
+        EventField per reply: pure overhead in exactly the capture pump
+        whose consumer backlog `_LAG_WARN_SECONDS` exists to report. The
+        parser keeps no per-call state (`parse_binary_value` takes
+        everything as arguments), so one instance serves every reply."""
         self._keysyms: dict[int, str] = {}
         self._keymap = _Keymap()
         self._level3_mask: int | None = None
@@ -361,13 +384,11 @@ class X11CaptureBackend:
             return
         if reply.data[0] < 2:
             return
-        xlib = _import_xlib()
+        parser = self._event_parser()
         data = reply.data
         while len(data):
-            event, data = (
-                xlib["rq"]
-                .EventField(None)
-                .parse_binary_value(data, self._pump.display, None, None)
+            event, data = parser.parse_binary_value(
+                data, self._pump.display, None, None
             )
             if event.type == _MAPPING_NOTIFY:
                 self._mapping_notified(event)
@@ -381,6 +402,18 @@ class X11CaptureBackend:
             if self._stop_key is not None and self._stop_key.feed(raw).stop:
                 self._finish_at_stop(raw.timestamp)
                 return
+
+    def _event_parser(self) -> Any:
+        """The shared event parser, bound on first use.
+
+        First use rather than `start()`, because the tests drive `_handle`
+        without one; kept for the life of the instance -- see
+        `_event_field`'s docstring for the per-reply cost the old per-call
+        construction paid.
+        """
+        if self._event_field is None:
+            self._event_field = _import_xlib()["rq"].EventField(None)
+        return self._event_field
 
     def _finish_at_stop(self, timestamp: float) -> None:
         """End the stream where the stop key completed, and say when that was.
@@ -838,29 +871,11 @@ class X11CaptureBackend:
     def drain(self) -> Iterator[RawEvent]:
         """Yield what the pump has already delivered, without waiting for more.
 
-        The queue is read once, up to the size it had when this was called.
-        Draining until it is empty would never return on a session that is
-        still being used, and everything captured before this call is what a
-        recording that ended mid-flight is owed: anything after it belongs to
-        whatever happens next.
-
-        The end-of-stream marker is put back rather than swallowed, so a reader
-        that calls `events` afterwards still terminates. An error from the pump
-        is skipped: `events` raises it, but here the run is already over and
-        this exists to salvage what arrived before the failure -- raising would
-        throw away the events queued behind it, which are the point.
+        `base.drain_from`, which carries the whole contract: the bound, the
+        sentinel re-queue and the error skip have to mean the same thing on
+        every backend, and the hand copies had begun to drift.
         """
-        for _ in range(self._queue.qsize()):
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:  # pragma: no cover - qsize raced a consumer
-                return
-            if item is _SENTINEL:
-                self._queue.put(_SENTINEL)
-                return
-            if isinstance(item, Exception):
-                continue
-            yield item
+        return drain_from(self._queue, _SENTINEL)
 
     def stop(self) -> None:
         """Disable the context, let the pump thread out, then close both ends.

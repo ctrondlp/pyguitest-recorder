@@ -234,14 +234,14 @@ def _focus_window(gui: pyguitest.Session, window_title: str) -> None:
     """Bring the probe window forward, then park the pointer in its body.
 
     Both halves are load-bearing and the first was missing. Measured on
-    Windows 11 with another window on top (the recorder's own VirtualBox
-    session): the verifier clicked a tab at the tab's own coordinates and the
-    *other* window took the click -- its failure message read
-    `active 'GhostBSD 26.1 ... - Oracle VirtualBox'` while the probe was still
-    showing the General page, and every later click landed on the VM as well,
-    so the tab looked like it simply did not respond. `focus_window` asks for
-    the front and confirms it arrived, which is what the driver's
-    `activate_window` was already doing and this was not.
+    Windows 11 with another application's window stacked above the probe:
+    the verifier clicked a tab at the tab's own coordinates and the *other*
+    window took the click -- the failure message named that window as the
+    active one while the probe was still showing the General page, and
+    every later click landed on it as well, so the tab looked like it
+    simply did not respond. `focus_window` asks for the front and confirms
+    it arrived, which is what the driver's `activate_window` was already
+    doing and this was not.
 
     The pointer half is the second way a click goes elsewhere: Windows 11
     opens its Snap Layouts flyout -- a separate `Popup` window -- for as long
@@ -497,9 +497,13 @@ def _verify_replay(title: str) -> list[str]:
         problems.append(f"edit control does not read 'Ada' (got {entry.text!r})")
 
     # Found by pattern rather than role alone: the ListView's own cells are a
-    # table of "text" elements too, hidden or not.
+    # table of caption elements too, hidden or not. LABEL, not TEXT: pyguitest
+    # 0.29.0 resolved the one Text control type (50020) as the caption it is
+    # on every Win32/WPF/WinForms static, and Role.TEXT now has no UIA
+    # spelling at all -- this lookup predated that and could never match,
+    # failing the verify pass over a replay that had landed completely.
     label = _element(
-        gui, title, role=Role.TEXT, name=re.compile(r"^(clicked|menu) \d+$")
+        gui, title, role=Role.LABEL, name=re.compile(r"^(clicked|menu) \d+$")
     )
     # "Click Me" is clicked 4 times (original position, after the drag, after
     # maximizing, after restoring) and "Do Thing" once after that; the label's
@@ -580,25 +584,35 @@ def _check_the_script_names_its_controls(source: str) -> list[str]:
     """Read the generated script for the preference this package claims.
 
     The radio and the nested tree item were driven with the *mouse*, and the
-    script has to reach for them by name, through `select()`, because a
-    coordinate is the one locator that breaks the moment the window moves.
-    Asserted rather than assumed: a recording is only as good as what it
-    renders, and both of these controls offer a selection alongside UIA's
-    `do default action` -- which, on a tree row, is a double click that
-    toggles it rather than selecting it.
+    script has to reach for them by name, because a coordinate is the one
+    locator that breaks the moment the window moves. The verb differs per
+    control, and deliberately: the tree item goes through `select()` (UIA's
+    `do default action` on a tree row is a double click that toggles it),
+    while the radio goes through `click()` -- `_SELECT_ROLES` dropped
+    `radio button` after the cross-platform matrix measured `select()`
+    raising on every at-spi box, and `click()` is the verb that works on
+    both bridges. This check demanding `select()` for the radio predated
+    that measurement and failed the correct script.
 
-    Per control, not "a select() somewhere": the ListView row renders as one
-    too, and would satisfy a check that only looked for the method.
+    Per control, not "a verb somewhere": the ListView row renders a
+    `select()` too, and would satisfy a check that only looked for the
+    method.
     """
     problems = []
-    for wanted in (
-        'role=Role.RADIO_BUTTON, name="High"',
-        'role=Role.TREE_ITEM, name="Q1"',
+    for wanted, verb in (
+        ('role=Role.RADIO_BUTTON, name="High"', "click"),
+        ('role=Role.TREE_ITEM, name="Q1"', "select"),
     ):
         if wanted not in source:
             problems.append(f"the generated script does not name {wanted}")
-        elif not re.search(re.escape(wanted) + r"[^\n]*\)\.select\(\)", source):
-            problems.append(f"{wanted} is named, but not through select()")
+        elif not re.search(
+            re.escape(wanted) + r"[^)]*\)\s*\." + verb + r"\(\)", source
+        ):
+            # [^)]* rather than [^\n]*: the rendered call gained a `within=`
+            # argument, so ruff wraps it and the verb lands on the next
+            # line -- a single-line pattern reported the wrapped (correct)
+            # script as a miss.
+            problems.append(f"{wanted} is named, but not through {verb}()")
     return problems
 
 

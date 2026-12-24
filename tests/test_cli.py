@@ -25,7 +25,9 @@ from pyguitest_recorder.config import Settings
 from pyguitest_recorder.model import (
     Assertion,
     Click,
+    Drag,
     ElementRef,
+    KeyStroke,
     MouseMove,
     Pause,
     Recording,
@@ -743,6 +745,131 @@ def test_summary_counts_observed_and_inferred(saved, tmp_path, capsys):
     # The click is the one observed event; the wait for its window to exist
     # is inferred, and would not have been there before the analyzer ran.
     assert "2 events (1 observed, 1 inferred)" in capsys.readouterr().err
+
+
+def test_summary_reports_pointer_quality_and_missing_checks(saved, tmp_path, capsys):
+    # The fixture's one click carries a window but no element: the summary
+    # must count it as window-relative, name the point with the resolver's
+    # reason (here the default wording, since none was recorded), and say
+    # plainly that no checks were recorded.
+    main(
+        [
+            "--regenerate",
+            str(saved),
+            "-o",
+            str(tmp_path / "s.py"),
+            "--config",
+            str(_empty(tmp_path)),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert "Pointer actions: 1 -- 0 named, 1 window-relative, 0 absolute" in err
+    assert "window-relative: click at (10, 20)" in err
+    assert "no element could be named at that point" in err
+    assert "Checks recorded: none" in err
+    assert "--check-key" in err
+
+
+def test_summary_counts_named_actions_and_recorded_checks(tmp_path, capsys):
+    # One named click, one absolute drag with the resolver's own reason, and
+    # one recorded check: the counts line must split them, the degraded line
+    # must carry the recorded reason verbatim, and the checks line must state
+    # the count instead of the no-checks advice.
+    window = WindowRef(
+        title="Example", app_id="org.example.App", geometry=(0, 0, 800, 600)
+    )
+    element = ElementRef(role="push button", name="Save")
+    recording = Recording()
+    recording.add(
+        Click(timestamp=0.0, target=Target(x=5, y=6, window=window, element=element))
+    )
+    recording.add(
+        Drag(
+            timestamp=1.0,
+            start=Target(x=1, y=2, reason="hit-testing found nothing at the press"),
+            end=Target(x=3, y=4),
+        )
+    )
+    recording.add(
+        Assertion(
+            timestamp=2.0,
+            check="exists",
+            target=Target(x=5, y=6, window=window, element=element),
+        )
+    )
+    path = tmp_path / "rec.json"
+    recording.save(path)
+    main(
+        [
+            "--regenerate",
+            str(path),
+            "-o",
+            str(tmp_path / "s.py"),
+            "--config",
+            str(_empty(tmp_path)),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert "Pointer actions: 2 -- 1 named, 0 window-relative, 1 absolute" in err
+    assert "absolute: drag at (1, 2) -- hit-testing found nothing at the press" in err
+    assert "Checks recorded: 1" in err
+    assert "--check-key" not in err
+
+
+def test_summary_nags_about_checks_on_a_keyboard_only_recording(tmp_path, capsys):
+    # A recording that only types never enters the pointer counts, and the
+    # missing-check notice must still appear: a keyboard workflow without a
+    # check replays without a verdict exactly as a clicked one does.
+    recording = Recording()
+    recording.add(KeyStroke(timestamp=0.0, key="Return"))
+    path = tmp_path / "rec.json"
+    recording.save(path)
+    main(
+        [
+            "--regenerate",
+            str(path),
+            "-o",
+            str(tmp_path / "s.py"),
+            "--config",
+            str(_empty(tmp_path)),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert "Pointer actions:" not in err
+    assert "Checks recorded: none" in err
+
+
+def test_summary_anchors_a_mixed_drag_on_its_absolute_end(tmp_path, capsys):
+    # A drag can start window-relative and end on bare coordinates: the
+    # gesture is absolute, and the line must name the end that FORCED that,
+    # not the start that still had a window.
+    window = WindowRef(
+        title="Example", app_id="org.example.App", geometry=(0, 0, 800, 600)
+    )
+    recording = Recording()
+    recording.add(
+        Drag(
+            timestamp=0.0,
+            start=Target(x=1, y=2, window=window, reason="start-side reason"),
+            end=Target(x=9, y=8, reason="the release outlived every window"),
+        )
+    )
+    path = tmp_path / "rec.json"
+    recording.save(path)
+    main(
+        [
+            "--regenerate",
+            str(path),
+            "-o",
+            str(tmp_path / "s.py"),
+            "--config",
+            str(_empty(tmp_path)),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert "Pointer actions: 1 -- 0 named, 0 window-relative, 1 absolute" in err
+    assert "absolute: drag at (9, 8) -- the release outlived every window" in err
+    assert "start-side reason" not in err
 
 
 def test_sync_inference_can_be_turned_off(saved, tmp_path, capsys):

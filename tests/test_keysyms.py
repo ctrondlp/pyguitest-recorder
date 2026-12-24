@@ -333,13 +333,19 @@ class TestEvdevTable:
             for shifted in (False, True):
                 assert keysym_and_text(code, shifted)[1] == ""
 
-    def test_an_unmapped_code_still_falls_back_to_its_evdev_name(self):
-        # The honest-rather-than-dropped fallback, unchanged: a key the table
-        # does not cover is recorded under the kernel's name for it. Checked
-        # on a media key, since the keypad is no longer an example of one.
+    def test_an_unmapped_code_is_unnamed_not_a_kernel_spelling(self):
+        # The kernel-name fallback this replaces was the exact failure this
+        # file exists to prevent: a raw evdev name (`VOLUMEUP`, `MUTE`) is a
+        # name only uinput can press, and being non-empty it skipped the
+        # normalizer's unnamed-key guard, so the generated tap_key raised
+        # `unknown key name` at replay on every other backend -- eiinput,
+        # the transport the generated Wayland header recommends, included.
+        # "" is RawEvent.keysym's contract for the gap, and the guard turns
+        # it into an explanatory comment; a key worth replaying earns a
+        # `_KEYSYMS` entry by passing this file's every-resolver checks.
         e, _, keysym_and_text = self._table()
         keysym, text = keysym_and_text(e.KEY_VOLUMEUP, False)
-        assert (keysym, text) == ("VOLUMEUP", "")
+        assert (keysym, text) == ("", "")
 
     def test_the_evdev_table_emits_exactly_these_names(self):
         """`_EVDEV_NAMES` is the table's real vocabulary, not a stale copy.
