@@ -439,9 +439,13 @@ class _DismissRecordingResolver(FakeResolver):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.offered = []
+        self.toggles = 0
 
     def popup_dismissed_by(self, key):
         self.offered.append(key)
+
+    def drop_down_toggled(self):
+        self.toggles += 1
 
     def resolve_keyboard(self, x, y, screen=0, when=None):
         return Target(x=x, y=y, screen=screen, window=self.window)
@@ -487,6 +491,26 @@ class TestWhatTellsThePopupMemoryAKeyClosedIt:
         resolver = _DismissRecordingResolver(window=window)
         drain(Normalizer(resolver=resolver), [key(1.0, "a", "a")])
         assert resolver.offered == []
+
+    @pytest.mark.parametrize(
+        ("held", "pressed", "toggles"),
+        [
+            (None, "F4", 1),
+            ("Alt_L", "Down", 1),
+            ("Alt_L", "Up", 1),
+            # Closes the window.
+            ("Alt_L", "F4", 0),
+            (None, "Down", 0),
+            (None, "Return", 0),
+        ],
+    )
+    def test_a_key_that_opens_a_combo_box_is_said(
+        self, key, window, held, pressed, toggles
+    ):
+        resolver = _DismissRecordingResolver(window=window)
+        keys = [key(1.0, held)] if held else []
+        drain(Normalizer(resolver=resolver), [*keys, key(1.1, pressed)])
+        assert resolver.toggles == toggles
 
     def test_a_resolver_without_the_question_is_not_asked_it(self, key, window):
         # The floor, and every other test double: nothing to tell, and the

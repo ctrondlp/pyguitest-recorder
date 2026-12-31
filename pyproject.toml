@@ -351,8 +351,11 @@ dependencies = [
     # XKB keymap -- so a recorded Super+E replayed as Alt+E there and as
     # the real Super key everywhere else: one generated line, two different
     # chords, and `validate()` can never catch it. 0.39.0 makes `#` the
-    # Super key on every backend.
-    "pyguitest>=0.39.0",
+    # Super key on every backend. 0.40.0 is the same requirement for the
+    # `&` sigil a recorded AltGr chord is rendered as: below it Windows
+    # pressed the right Alt alone, which is plain Alt on a layout without a
+    # third level, so the replay reached for a menu accelerator instead.
+    "pyguitest>=0.40.0",
     # tomllib is 3.11+; 3.10 reads the configuration file through tomli.
     "tomli>=2.0; python_version < '3.11'",
 ]

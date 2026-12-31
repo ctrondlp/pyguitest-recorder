@@ -8,6 +8,7 @@ and is pinned here by populating the log directly.
 from __future__ import annotations
 
 import time
+import warnings
 
 import pytest
 
@@ -350,8 +351,11 @@ def test_start_degrades_to_false_when_atspi_cannot_initialise(monkeypatch):
     import gi
 
     try:
-        gi.require_version("Atspi", "2.0")
-        from gi.repository import Atspi
+        with warnings.catch_warnings():
+            # PyGObject 3.56 deprecates a name its own import still reads.
+            warnings.simplefilter("ignore", DeprecationWarning)
+            gi.require_version("Atspi", "2.0")
+            from gi.repository import Atspi
     except (ImportError, ValueError):
         pytest.skip("Atspi typelib not available")
 

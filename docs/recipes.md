@@ -207,6 +207,24 @@ clicks everywhere) has nothing to exclude by; and `--record-raw` is refused in
 combination, because the raw stream is captured before windows are resolved
 and would keep everything exclusion promised to withhold.
 
+A recording that ran longer than the work is a privacy problem of its own —
+the tail holds whatever the desktop did next, from every window. Trim it:
+`--to SECONDS` drops every event at or after that point, `--from SECONDS`
+every event before it, and `--drop 3,7,12` single events by their 0-based
+index in the original recording (applied before `--from`/`--to`). All three
+work right after recording or under `--regenerate`:
+
+```sh
+pyguitest-recorder --regenerate login.json --to 42 -o login_test.py \
+    --save-session login-trimmed.json
+```
+
+`--save-session` there writes the *trimmed* recording as well (0.29.0 —
+before that, a trim could not be persisted at all), so the original, which
+still holds everything, can be deleted. It cannot name the input itself: a
+recording is never scrubbed in place, so the trimmed copy lands beside the
+original, never over it.
+
 **A saved `--save-session` recording is a credential-bearing artifact** even
 with redaction on, because redaction happens at generation time. Treat the
 `.json` like a password file, or do not keep one for a session that touched

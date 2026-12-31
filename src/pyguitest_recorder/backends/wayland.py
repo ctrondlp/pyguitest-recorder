@@ -16,20 +16,21 @@ What it sees and does not:
   same vocabulary XRecord produces, so the existing normalizer consumes them
   unchanged.
 - An absolute device (a tablet, or a VM's integration pointer) reports exact
-  `x`/`y`, scaled through its own absinfo range to the screen the DRM
-  connector reports. A relative mouse reports deltas, so its position is
-  tracked -- seeded from the screen centre (or the absolute device's current
-  value), clamped to the screen -- and every click, scroll and motion is
-  stamped through `_stamp()`, which prefers the true position from an attached
-  `CursorSource` (the opt-in ScreenCast cursor stream, `screencast_cursor`)
-  over the tracked one. Exact with an absolute device or the cursor stream;
-  the bare delta track's seed is a guess whose offset from the real cursor
-  never self-corrects, so on a relative-only session it can attribute a click
-  to the wrong window -- the gap `screencast_cursor` exists to close. `start`
-  says so in the recording's notes, once, the moment it commits to the
-  tracked seed with no cursor source and no absolute device to correct it
-  (`_has_untracked_relative_pointer`), rather than leaving a reader to notice
-  only as a wrongly attributed click deep in the resolver's output.
+  `x`/`y`, scaled through its own absinfo range to the size the desktop
+  session reports for its one screen, or to the DRM connector's preferred mode
+  where no session can say. A relative mouse reports deltas, so its position
+  is tracked -- seeded from the screen centre (or the absolute device's
+  current value), clamped to the screen -- and every click, scroll and motion
+  is stamped through `_stamp()`, which prefers the true position from an
+  attached `CursorSource` (the opt-in ScreenCast cursor stream,
+  `screencast_cursor`) over the tracked one. Exact with an absolute device or
+  the cursor stream; the bare delta track's seed is a guess whose offset from
+  the real cursor never self-corrects, so on a relative-only session it can
+  attribute a click to the wrong window -- the gap `screencast_cursor` exists
+  to close. `start` says so in the recording's notes, once, the moment it
+  commits to the tracked seed with no cursor source and no absolute device to
+  correct it (`_has_untracked_relative_pointer`), rather than leaving a reader
+  to notice only as a wrongly attributed click deep in the resolver's output.
 - A spike measured on GNOME Wayland that AT-SPI emits no input events at all
   (focus/state changes only), which is why targeting is resolved separately
   and this backend is strictly the input stream.
@@ -142,14 +143,19 @@ def _evdev() -> ModuleType:
 
 
 def drm_screen_size() -> tuple[int, int] | None:
-    """The current mode of the DRM connector driving the display, or None.
+    """The preferred mode of the DRM connector driving the display, or None.
 
-    Read from sysfs because this backend deliberately has no display
-    connection to ask: it is not an X client and must not become a Wayland
-    client. The first line of a connector's `modes` is its current mode --
-    confirmed against a live KWin session (`kscreen-doctor` and this agreed
-    on 1280x800). One screen is assumed; multi-monitor arithmetic is the
-    DPI/multi-monitor matrix's territory, not guessed at here.
+    A fallback, for when nothing better has said: `set_screen_size` is what
+    carries the size the compositor is really running at. Read from sysfs
+    because this backend deliberately has no display connection to ask: it is
+    not an X client and must not become a Wayland client. The first line of a
+    connector's `modes` is its *preferred* mode, and sysfs publishes no
+    current one, so this is right only while the desktop runs at the
+    monitor's preference. Measured on Hyprland at 1920x1080 on a connector
+    preferring 1024x768: a click at (960, 132) was captured as (512, 94) and
+    named the control above the one clicked. One screen is assumed;
+    multi-monitor arithmetic is the DPI/multi-monitor matrix's territory, not
+    guessed at here.
 
     The `enabled` flag cannot be trusted on every driver. Measured on a
     Fedora 44 KWin box running VMware's SVGA II
@@ -458,8 +464,9 @@ class WaylandCaptureBackend:
         """Capture `paths`, or auto-pick keyboard+pointer devices if None.
 
         `screen_size` is the pixel size absolute-device coordinates are scaled
-        to; None asks the DRM connector at `start`. `screen` is the opaque tag
-        carried on every event, the same meaning it has on every backend.
+        to; None takes what `set_screen_size` was told, or failing that asks
+        the DRM connector at `start`. `screen` is the opaque tag carried on
+        every event, the same meaning it has on every backend.
 
         `cursor_source`, when given, is the ScreenCast cursor reader (the
         `screencast_cursor` opt-in): it is started and stopped with this
@@ -1408,6 +1415,16 @@ class WaylandCaptureBackend:
         amin, amax = (rng[0], rng[1]) if axis == 0 else (rng[2], rng[3])
         extent = self._screen_size[axis]
         return round((value - amin) * (extent - 1) / (amax - amin))
+
+    def set_screen_size(self, width: int, height: int) -> None:
+        """Declare the physical size the screen is running at.
+
+        Called by `Recorder.start` for the reason `set_scale` is: the
+        compositor knows, and this backend holds no connection to ask it. A
+        size given to the constructor is the caller's own and is kept.
+        """
+        if self._screen_size is None and width > 0 and height > 0:
+            self._screen_size = (width, height)
 
     def set_scale(self, scale: float) -> None:
         """Declare the compositor's scale factor, so events can be emitted logical.

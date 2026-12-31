@@ -1592,3 +1592,57 @@ def test_is_case_pair_rejects_two_identical_keysyms():
     from Xlib import XK
 
     assert _is_case_pair(XK.XK_a, XK.XK_a) is False
+
+
+class TestUnavailableReasonNamesItsDisplay:
+    """The probe asks the server a recording would use, and says which it asked.
+
+    `unavailable_reason()` used to open the ambient `$DISPLAY`
+    unconditionally, while `_choose_xrecord` then built the backend with
+    `settings.display` -- so `--display :1` was judged by whether `:0`
+    opened, and the cannot-open message named no display at all, sending the
+    reader to check a variable the flag had overridden. python-xlib's
+    `Display` is replaced with one that refuses, because the refusal path is
+    the one that has to carry the name.
+    """
+
+    class _Refusing:
+        opened: list
+
+        def __init__(self, name=None):
+            type(self).opened.append(name)
+            raise ConnectionRefusedError("no server here")
+
+    @pytest.fixture
+    def opened(self, monkeypatch):
+        self._Refusing.opened = []
+        monkeypatch.setattr("Xlib.display.Display", self._Refusing)
+        return self._Refusing.opened
+
+    def test_an_explicit_display_is_the_one_probed_and_the_one_named(self, opened):
+        reason = x11_module.unavailable_reason(":9")
+        assert opened == [":9"]
+        assert "':9'" in reason
+        assert "$DISPLAY" not in reason
+
+    def test_no_display_probes_the_ambient_one_and_names_its_value(
+        self, opened, monkeypatch
+    ):
+        monkeypatch.setenv("DISPLAY", ":5")
+        reason = x11_module.unavailable_reason()
+        # python-xlib resolves $DISPLAY itself, so the probe passes no name.
+        assert opened == [None]
+        assert "':5'" in reason
+        assert "$DISPLAY" in reason
+
+    def test_an_empty_display_is_the_ambient_one(self, opened, monkeypatch):
+        monkeypatch.setenv("DISPLAY", ":5")
+        reason = x11_module.unavailable_reason("")
+        assert opened == [None]
+        assert "':5' ($DISPLAY)" in reason
+
+    def test_an_unset_ambient_display_is_reported_as_unset(self, opened, monkeypatch):
+        monkeypatch.delenv("DISPLAY", raising=False)
+        reason = x11_module.unavailable_reason()
+        assert opened == [None]
+        assert "unset" in reason

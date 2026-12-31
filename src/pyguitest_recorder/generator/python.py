@@ -12,14 +12,16 @@ Three emission rules carry the design.
 
 *Elements lead, coordinates follow.* A click on a widget AT-SPI could name
 becomes `gui.button("Save").click()`, not a coordinate -- and where the
-element offers a selection rather than an activation, as a radio button, a
-page tab, a list row and a tree item all do, it becomes
-`gui.tree_item("Q1").select()` instead. Only an element that offered neither
-falls to a coordinate: KDE's QML-based Kickoff menu publishes labels with no
-click or press action, where `Element.click()` would fail at replay on every
-compositor without GNOME's ponytail daemon. Coordinates are the last resort
-otherwise, in the order window-relative then absolute, because a coordinate is
-the one locator guaranteed to break when the window moves.
+element offers a selection rather than an activation, as a page tab, a list
+row, a table row or cell and a tree item do (`_SELECT_ROLES`; a radio button
+does *not*, see the test that pins it), it becomes
+`gui.element(role=Role.TREE_ITEM, name="Q1").select()` instead. Only an element
+that offered neither falls to a coordinate: KDE's QML-based Kickoff menu
+publishes labels with no click or press action, where `Element.click()` would
+fail at replay on every compositor without GNOME's ponytail daemon. Coordinates
+are the last resort otherwise, in the order window-relative then absolute,
+because a coordinate is the one locator guaranteed to break when the window
+moves.
 
 *Scripts declare what they need.* Every generated file opens with
 `gui.require(...)` naming the capabilities it uses. A recording made on X11
@@ -91,7 +93,7 @@ __all__ = [
     "ValidationError",
 ]
 
-PROFILE = "pyguitest-0.39"
+PROFILE = "pyguitest-0.40"
 """The API profile this generator targets, recorded in the output header.
 
 Bumped with the pyguitest whose surface the emitted calls were actually
@@ -243,9 +245,17 @@ a recorded Super+E replayed as Alt+E there and as the real Super key
 everywhere else. 0.39.0 makes `#` the Super key on every backend
 (confirmed on the wire: Super_L keycode 133 against Alt_L 64 on a live
 X11 session), which is the one meaning a recording can rely on.
+
+0.40 is a requirement for the same reason, on the `&` sigil. This generator
+renders a recorded AltGr chord as `&(...)`, and below 0.40.0 Windows pressed
+the right Alt alone for it, which on a layout without a third level is plain
+Alt: a menu accelerator in place of the chord that was recorded. 0.40.0
+presses Ctrl with it, which is what AltGr is there. The same release has
+`expect_window` answer with the focused window when several share a title,
+where Sway, Hyprland, KDE and GNOME could hand back the one behind it.
 """
 
-FLOOR = "0.39.0"
+FLOOR = "0.40.0"
 """The oldest pyguitest a generated script replays correctly on every platform.
 
 What `--require-version` writes into a script (`_require_version_line`), and
@@ -402,10 +412,12 @@ fix a hand-written script benefits from and a generated one does not reach.
 # without changing its integer, so which string a recording carries depends on
 # the version it was made against. at-spi2 2.61.1 emits only "button", so
 # without this entry the sugar never fired on a current desktop and every
-# recorded button came out as the longhand `element()` form.
+# recorded button came out as the longhand `element()` form. "push button menu"
+# is the same button with a menu attached, as some builds of Qt report it.
 _SUGAR = {
     "push button": "button",
     "button": "button",
+    "push button menu": "button",
     "check box": "checkbox",
     "combo box": "dropdown",
     "menu item": "menu_item",
@@ -505,6 +517,67 @@ def _opening_clicks(recording: Recording) -> set[int]:
     return found
 
 
+_GTK_MENU_OPENER_ROLES = frozenset({"menu", "toggle button"})
+"""What a GTK3 menu is opened from: a menu bar's slot, and a `GtkMenuButton`."""
+
+_MENU_WALK_KEYS = frozenset(
+    {"Up", "Down", "Left", "Right", "Return", "KP_Enter", "space"}
+)
+"""Keys whose effect in an open menu depends on which item is selected.
+
+Home and End are not among them: GTK3 goes to the first or last item wherever
+the selection was.
+"""
+
+
+def _menu_walk_clicks(recording: Recording) -> set[int]:
+    """`id()` of each Click that opened a menu then worked from the keyboard.
+
+    GTK3 opens a menu with nothing selected for a pointer press, and with its
+    first item already selected for the accessible action. So Down, Return
+    after `click()` chose the *second* item where the recording chose the
+    first, and the script exited 0. Measured on Cinnamon under X11 and on
+    GNOME and COSMIC under Wayland, for a menu bar and a `GtkMenuButton`; GTK4
+    and Qt menus, and combo boxes, answer both routes alike.
+
+    Only the next input counts, and only a key in `_MENU_WALK_KEYS`: a menu
+    whose item was clicked, or picked by its mnemonic, does not depend on the
+    selection. A `Comment` (the normalizer's stand-in for a key it could not
+    name) and an `Assertion` (the check chord) are real keys pressed in
+    between, so they end the window exactly as a named key does; recorded
+    motion and the wait events do not -- the pointer moving over an open menu
+    changes the selection, but the keys after it still read whatever is
+    selected, which is the property that decides the route.
+
+    The role test knowingly overmatches: a `GtkMenuButton` publishes `toggle
+    button`, the same role as every ordinary toolbar toggle, and the
+    recording carries nothing that tells the two apart. For a toggle that
+    opens no menu the pointer route this forces is merely the slower correct
+    route, where the action route on a real menu chose the wrong item -- the
+    asymmetric cost is why the doubt goes to the pointer.
+    """
+    found: set[int] = set()
+    opener: Click | None = None
+    for event in recording.events:
+        if isinstance(event, Click):
+            element = event.target.element
+            opener = (
+                event
+                if event.button == 1
+                and event.count == 1
+                and element is not None
+                and element.role in _GTK_MENU_OPENER_ROLES
+                else None
+            )
+        elif isinstance(event, KeyStroke):
+            if opener is not None and event.key in _MENU_WALK_KEYS:
+                found.add(id(opener))
+            opener = None
+        elif isinstance(event, (Assertion, Comment, HotKey, TextInput, Drag, Scroll)):
+            opener = None
+    return found
+
+
 def _opened_in_the_same_process(opener: Click, appeared: WindowRef | None) -> bool:
     """Whether this window can be the one the click left a handler running for.
 
@@ -522,7 +595,7 @@ def _opened_in_the_same_process(opener: Click, appeared: WindowRef | None) -> bo
     residual, and the pause and idle rules are what cover that one.
 
     Unknown is read as yes. A window backend that publishes no pid (COSMIC's
-    toplevel protocol, kdotool on KWin) leaves this unanswerable, and the two
+    toplevel protocol) leaves this unanswerable, and the two
     ways of being wrong are not symmetric: a wrong rejection is a script that
     opens a dialog and then silently does nothing, a wrong credit is a
     `click(via="pointer")` where a `select()` would have read better.
@@ -660,6 +733,7 @@ should fail the script in seconds, not hang it."""
 _ROLE_CONSTANTS = {
     "push button": "PUSH_BUTTON",
     "button": "PUSH_BUTTON",
+    "push button menu": "PUSH_BUTTON",
     "toggle button": "TOGGLE_BUTTON",
     "check box": "CHECK_BOX",
     "radio button": "RADIO_BUTTON",
@@ -1325,6 +1399,13 @@ class _State:
     `_opening_clicks` and `_effective_click_via`.
     """
 
+    menu_walk_clicks: set[int] = field(default_factory=set)
+    """`id()` of each Click that opened a menu the keyboard then walked.
+
+    Computed over the whole recording before rendering, like `opening_clicks`
+    and for the same reason. See `_menu_walk_clicks`.
+    """
+
     caret_clicks: set[int] = field(default_factory=set)
     """`id()` of each Click whose point is what placed a caret.
 
@@ -1974,6 +2055,7 @@ class PythonGenerator:
         state.session_type = recording.environment.session_type
         state.caret_clicks = _caret_clicks(recording)
         state.opening_clicks = _opening_clicks(recording)
+        state.menu_walk_clicks = _menu_walk_clicks(recording)
         click_keywords = _element_keywords().get("click")
         state.via_supported = click_keywords is not None and "via" in click_keywords
         if self.options.click_via in ("pointer", "action") and not state.via_supported:
@@ -2369,9 +2451,8 @@ class PythonGenerator:
         # through a click, a selection or an expand. `double_click()` is
         # exempt because pyguitest's double click *is* a pointer gesture.
         opening = (
-            id(event) in state.opening_clicks
-            and self._effective_click_via(state, event) == "pointer"
-        )
+            id(event) in state.opening_clicks or id(event) in state.menu_walk_clicks
+        ) and self._effective_click_via(state, event) == "pointer"
         disclosed = (
             not opening
             and event.count in (1, 2)
@@ -2439,6 +2520,12 @@ class PythonGenerator:
         So only the opener changes, and only under `auto` -- a caller who asked
         for `action` or `pointer` outright gets what they asked for, including
         the deadlock, which is theirs to ask for.
+
+        A click that opened a menu the keyboard then walked goes the same way,
+        for the reason in `_menu_walk_clicks` -- where the recording has a
+        rectangle for it. Without one (niri places no window) the pointer
+        route has no name to write and falls to a coordinate, which is worse
+        than an action that opens the right menu.
         """
         via = self.options.click_via
         if via not in ("auto", "pointer", "action"):
@@ -2449,7 +2536,14 @@ class PythonGenerator:
             via == "auto"
             and event is not None
             and state.via_supported
-            and id(event) in state.opening_clicks
+            and (
+                id(event) in state.opening_clicks
+                or (
+                    id(event) in state.menu_walk_clicks
+                    and event.target.element is not None
+                    and event.target.element.extents is not None
+                )
+            )
         ):
             return "pointer"
         return via
@@ -3266,7 +3360,7 @@ class PythonGenerator:
         state.lines.append(f"gui.type_text({text})")
 
     def _note_opening_click(self, event: Click, state: _State) -> None:
-        """Say why the click that opens a window goes through the pointer.
+        """Say why a click that opens a window or menu goes through the pointer.
 
         Only where this generator *chose* the route: a caller who set
         `click_via` asked for what they got and needs no explanation, while
@@ -3274,11 +3368,25 @@ class PythonGenerator:
         click, which a reader comparing two clicks in the same file would
         otherwise have to guess at.
         """
-        if (
-            self.options.click_via != "auto"
-            or id(event) not in state.opening_clicks
-            or not state.via_supported
-        ):
+        if self.options.click_via != "auto" or not state.via_supported:
+            return
+        if id(event) in state.menu_walk_clicks:
+            if self._effective_click_via(state, event) == "pointer":
+                self._comment(
+                    "through the pointer, not the accessible action: the keys after "
+                    "this walk the menu it opens, and GTK selects the first item of a "
+                    "menu opened by its action, so they would choose the next one down",
+                    state,
+                )
+            else:
+                self._comment(
+                    "check which item the keys after this choose: the recording has "
+                    "no position for this menu, so its accessible action opens it, "
+                    "and GTK 3 then has the first item selected already",
+                    state,
+                )
+            return
+        if id(event) not in state.opening_clicks:
             return
         self._comment(
             "through the pointer, not the accessible action: this click opens a "

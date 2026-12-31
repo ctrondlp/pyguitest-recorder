@@ -412,6 +412,9 @@ class Settings:
         self._validate_timeout_numbers()
         self._validate_timeout_ordering()
         self._validate_event_delay()
+        self._validate_stop_key_numbers()
+        self._validate_whole_numbers()
+        self._validate_analyzer_thresholds()
         # `validate_motion_for_capture` is deliberately *not* here: it is only
         # true of a run that captures. See its own docstring, and `_validate_trim`
         # in cli.py for the same shape -- a check that depends on the mode of
@@ -435,12 +438,9 @@ class Settings:
         `timeout_factor <= 0` silently collapses every one of them to the
         floor with no error at all.
         """
-        for name in ("timeout_factor", "default_timeout", "max_timeout"):
-            value = getattr(self, name)
-            if not math.isfinite(value) or value <= 0:
-                raise ConfigError(
-                    f"{name} must be a finite number greater than 0, got {value!r}"
-                )
+        self._require_positive_finite(
+            "timeout_factor", "default_timeout", "max_timeout"
+        )
 
     def _validate_event_delay(self) -> None:
         """Reject an `event_delay` that would be written into a script as-is.
@@ -463,13 +463,148 @@ class Settings:
         """
         if self.event_delay is None:
             return
-        numeric = isinstance(self.event_delay, (int, float)) and not isinstance(
-            self.event_delay, bool
-        )
-        if not numeric or not math.isfinite(self.event_delay) or self.event_delay < 0:
+        if not self._is_finite_number(self.event_delay) or self.event_delay < 0:
             raise ConfigError(
                 f"event_delay must be a finite number of seconds, 0 or more, "
                 f"got {self.event_delay!r}"
+            )
+
+    def _require_positive_finite(self, *names: str) -> None:
+        """Refuse any of `names` whose value is not a finite number above zero.
+
+        One raiser for the timeout numbers and the analyzer thresholds, so
+        the rule and its exact diagnostic -- which tests assert on -- cannot
+        drift between loops that used to spell them separately.
+        """
+        for name in names:
+            value = getattr(self, name)
+            if not self._is_finite_number(value) or value <= 0:
+                raise ConfigError(
+                    f"{name} must be a finite number greater than 0, got {value!r}"
+                )
+
+    @staticmethod
+    def _is_whole_number(value: Any) -> bool:
+        """Whether `value` is an integer, with `bool` refused by name.
+
+        The same TOML trap `_is_finite_number` documents: `true` is an `int`
+        subclass, and spelling the exclusion by hand at each site is how a
+        fourth whole-number setting would one day forget it.
+        """
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    @staticmethod
+    def _is_finite_number(value: Any) -> bool:
+        """Whether `value` is a finite number, by `_validate_event_delay`'s rule.
+
+        The TOML route delivers whatever the file says -- a quoted "2.0" is a
+        string by the time it reaches a validator, and `math.isfinite` raises
+        `TypeError` on it, a traceback where `ConfigError` would have printed
+        the diagnostic and exited 2. A bool is refused too: it is an `int`
+        subclass, and TOML's `true` is not two seconds or eight pixels. An
+        integer too large for a float is the same traceback by another road:
+        TOML integers have no upper bound, and `math.isfinite` converts first
+        and raises `OverflowError`.
+        """
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            return math.isfinite(value)
+        except OverflowError:
+            return False
+
+    def _validate_stop_key_numbers(self) -> None:
+        """Reject a stop-key cadence that can never stop a recording.
+
+        Both reach `stopkey.StopKey.feed` with nothing else in between.
+        `stop_key_interval` at or below zero is the quiet disaster, proven by
+        executing it: the gap between two taps is always greater than zero,
+        so every second press reads as "too slow to be one run" and is handed
+        back as the application's -- the recorder logs the first press of two
+        forever, and the recording can only end from the terminal, which is
+        exactly the situation the stop key exists for. `nan`, which a TOML
+        file delivers as readily as a number, disarms the cadence check the
+        other way (every comparison against it is False, so arbitrarily stale
+        presses count as one run), and `inf` does the same while looking like a setting.
+
+        `stop_key_presses` below one is a count `StopKey` clamps to one so a
+        hand-built recognizer stays robust -- but the announcement built from
+        the *setting* said "Press Escape 0 times to stop.", a sentence no
+        clamp downstream can take back. Refusing it here makes the Settings
+        answer authoritative and leaves the clamp as the backstop for direct
+        construction it was written to be. A bool is refused with the
+        non-integers: TOML's `true` is not one press.
+        """
+        value = self.stop_key_interval
+        if not self._is_finite_number(value) or value <= 0:
+            raise ConfigError(
+                "stop_key_interval must be a finite number of seconds greater "
+                f"than 0, got {value!r}; at or below 0 the second press always "
+                "reads as too slow, and the stop key can never stop"
+            )
+        presses = self.stop_key_presses
+        if not self._is_whole_number(presses) or presses < 1:
+            raise ConfigError(
+                f"stop_key_presses must be a whole number of 1 or more, got {presses!r}"
+            )
+
+    def _validate_whole_numbers(self) -> None:
+        """Reject a `screen` or `max_waypoints` that is not a whole number.
+
+        Any whole number means something for both, so only the type is
+        checked. It matters most for `max_waypoints`: a quoted one is first
+        compared while the script is generated, after the whole interaction.
+        """
+        for name in ("screen", "max_waypoints"):
+            value = getattr(self, name)
+            if not self._is_whole_number(value):
+                raise ConfigError(f"{name} must be a whole number, got {value!r}")
+
+    _POSITIVE_THRESHOLDS = (
+        "motion_threshold",
+        "click_interval",
+        "double_click_interval",
+        "text_idle",
+        "pause_threshold",
+    )
+    """The analyzer thresholds for which zero is as unusable as a negative.
+
+    Each is a bare comparison operand in `analyzer/normalize.py`, and at zero
+    each grouping rule degenerates rather than switching off: a
+    `motion_threshold` of 0 makes any travel at all a drag, ends a pointer
+    rest on every motion event so no hover can ever accumulate, and stops two
+    clicks from ever merging into a double; `click_interval` 0 annotates every
+    click as held; `double_click_interval` 0 records every double click as two
+    singles; `text_idle` 0 splits typing into one `TextInput` per keystroke
+    and lets every inter-key gap escape to the pause rule; `pause_threshold`
+    0 turns each of those gaps into an explicit wait. None of that is a
+    configuration anyone states on purpose, and a negative or non-finite
+    value is the same degeneration reached less legibly -- `nan` in
+    particular fails every comparison, turning each rule off with nothing to
+    say so. `hover_threshold` is deliberately not here: see
+    `_validate_analyzer_thresholds`.
+    """
+
+    def _validate_analyzer_thresholds(self) -> None:
+        """Reject an analyzer threshold no comparison downstream can act on.
+
+        The five in `_POSITIVE_THRESHOLDS` must be finite and greater than
+        zero, for the per-field reasons given there. `hover_threshold` is the
+        one documented zero: `Normalizer._dwell` special-cases a falsy
+        threshold as "hover detection off", and both the field's own
+        docstring and config.example.toml promise that spelling -- so it is
+        held to finite and zero *or more* instead. A negative would not even
+        reach that switch: it is truthy, so detection stays on while
+        `rested < threshold` is False for every real dwell -- the same off,
+        arrived at silently through a spelling nothing documents.
+        """
+        self._require_positive_finite(*self._POSITIVE_THRESHOLDS)
+        hover = self.hover_threshold
+        if not self._is_finite_number(hover) or hover < 0:
+            raise ConfigError(
+                "hover_threshold must be a finite number of 0 or more, got "
+                f"{hover!r}; 0 is the documented way to switch hover "
+                "detection off"
             )
 
     def _validate_timeout_ordering(self) -> None:

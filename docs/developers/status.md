@@ -1222,11 +1222,17 @@ half is in that repository's `docs/validation.md`, beside the runs it belongs to
 `scripts/live-capture-check.py` is what closed the last two rows. It starts a
 private Xvfb and a private accessibility bus, puts an application on them,
 synthesises real input, and runs the whole pipeline over what comes back —
-capture, resolve, normalize, infer, generate, validate. It needs
-`xorg-x11-server-Xvfb` (Fedora) or `xvfb` (Debian), and it will not run
-against your own session, because XRecord captures every application's
-keystrokes and not only the one being recorded. CI runs it on every push, so
-the capture backend is not a thing that only works on one developer's machine.
+capture, resolve, normalize, infer, generate, validate, replay. That needs
+`xorg-x11-server-Xvfb` (Fedora) or `xvfb` (Debian). It does not pick your own
+session by itself, because XRecord captures every application's keystrokes and
+not only the one being recorded. CI runs it on every push, so the capture
+backend is not a thing that only works on one developer's machine.
+
+On a machine kept for testing, `--display :0` runs it on the desktop itself.
+No Xvfb is needed there, and it covers what a bare server has none of: a
+window manager that frames each window and gives focus to the one clicked. It
+uses the desktop's own accessibility bus, because starting a second one there
+removes the address the desktop publishes for its own.
 
 It earns its keep. Running it the first time found a fatal bug no unit test
 could have: the RECORD context was created on one display connection and

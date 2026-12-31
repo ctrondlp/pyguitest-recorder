@@ -75,7 +75,8 @@ class TestAutoOnLinux:
     def test_auto_picks_xrecord(self, monkeypatch):
         monkeypatch.setattr(recorder_module.sys, "platform", "linux")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=False)
         backend = choose_backend(_settings(backend="auto"))
@@ -85,7 +86,7 @@ class TestAutoOnLinux:
         monkeypatch.setattr(recorder_module.sys, "platform", "linux")
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no RECORD extension",
+            lambda display=None: "no RECORD extension",
         )
         # With no wayland fallback to take (the machine running this test may
         # genuinely have readable /dev/input), the reason stays xrecord's own.
@@ -105,7 +106,8 @@ class TestAutoOnLinux:
         # record, auto never substitutes the wayland backend.
         monkeypatch.setattr(recorder_module.sys, "platform", "linux")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=False)
         assert choose_backend(_settings(backend="auto")).name == "xrecord"
@@ -120,7 +122,8 @@ class TestAutoOnLinux:
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
         monkeypatch.setenv("DISPLAY", ":0")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=True)
         _evdev_can_capture(monkeypatch)
@@ -135,7 +138,8 @@ class TestAutoOnLinux:
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
         monkeypatch.setenv("DISPLAY", ":1")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=False)
         _evdev_can_capture(monkeypatch)
@@ -147,7 +151,8 @@ class TestAutoOnLinux:
         monkeypatch.setattr(recorder_module.sys, "platform", "linux")
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=None)
         _evdev_can_capture(monkeypatch)
@@ -161,7 +166,8 @@ class TestAutoOnLinux:
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
         monkeypatch.setenv("DISPLAY", ":0")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=True)
         monkeypatch.setattr(
@@ -176,7 +182,8 @@ class TestAutoOnLinux:
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
         monkeypatch.setenv("DISPLAY", ":0")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=True)
         _evdev_can_capture(monkeypatch)
@@ -189,7 +196,8 @@ class TestAutoOnLinux:
         monkeypatch.setattr(recorder_module.sys, "platform", "linux")
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=True)
         _evdev_can_capture(monkeypatch)
@@ -209,7 +217,7 @@ class TestAutoOnLinux:
         _x_server_is(monkeypatch, xwayland=None)
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no X server",
+            lambda display=None: "no X server",
         )
         _evdev_can_capture(monkeypatch)
         assert choose_backend(_settings(backend="auto")).name == "wayland-evdev"
@@ -222,7 +230,7 @@ class TestAutoOnLinux:
         _x_server_is(monkeypatch, xwayland=None)
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no X server",
+            lambda display=None: "no X server",
         )
         monkeypatch.setattr(
             "pyguitest_recorder.backends.wayland.available", lambda: False
@@ -239,7 +247,7 @@ class TestAutoOnLinux:
         monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no RECORD extension",
+            lambda display=None: "no RECORD extension",
         )
         monkeypatch.setattr(
             "pyguitest_recorder.backends.wayland.available", lambda: True
@@ -256,7 +264,7 @@ class TestAutoOnLinux:
         monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no X server",
+            lambda display=None: "no X server",
         )
         monkeypatch.setattr(
             "pyguitest_recorder.backends.wayland.available", lambda: True
@@ -269,7 +277,7 @@ class TestAutoOnLinux:
         monkeypatch.setattr(recorder_module.sys, "platform", "linux")
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no X server",
+            lambda display=None: "no X server",
         )
         monkeypatch.setattr(
             "pyguitest_recorder.backends.wayland.available", lambda: True
@@ -283,7 +291,7 @@ class TestAutoOnLinux:
         monkeypatch.setattr(recorder_module.sys, "platform", "linux")
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no X server",
+            lambda display=None: "no X server",
         )
         monkeypatch.setattr(
             "pyguitest_recorder.backends.wayland.available", lambda: True
@@ -405,15 +413,50 @@ class TestAutoOnWindows:
         # by naming xrecord outright, so this does not second-guess it.
         monkeypatch.setattr(recorder_module.sys, "platform", "win32")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         backend = choose_backend(_settings(backend="xrecord"))
         assert backend.name == "xrecord"
 
 
-def test_an_unknown_backend_name_is_refused():
-    with pytest.raises(CaptureUnavailable, match="unknown capture backend"):
+def test_an_unknown_backend_name_is_refused_with_the_valid_names_listed():
+    # The refusal names what *would* have been accepted, the way load_settings
+    # lists the known settings beside an unknown key: a bare echo of the guess
+    # left the reader to find the spellings in the docs.
+    with pytest.raises(CaptureUnavailable, match="unknown capture backend") as caught:
         choose_backend(_settings(backend="nonesuch"))
+    for name in ("auto", "xrecord", "win32", "macos", "wayland"):
+        assert f'"{name}"' in str(caught.value)
+
+
+def test_backend_x11_is_refused_with_the_extra_and_the_backend_told_apart():
+    # The likeliest wrong guess: the install extra is named `x11`, the backend
+    # it enables `xrecord`, and someone who just ran
+    # `pip install 'pyguitest-recorder[x11]'` has every reason to type the
+    # first. The message says which name belongs to what.
+    with pytest.raises(CaptureUnavailable, match="xrecord") as caught:
+        choose_backend(_settings(backend="x11"))
+    assert "install extra" in str(caught.value)
+
+
+def test_the_xrecord_probe_is_asked_about_the_configured_display(monkeypatch):
+    # `unavailable_reason()` used to be called with no argument, so the probe
+    # answered for the ambient $DISPLAY while the backend below was built with
+    # `settings.display` -- `--display :1` refused because `:0` would not
+    # open, and accepted because `:0` was healthy, either way about the wrong
+    # server.
+    monkeypatch.setattr(recorder_module.sys, "platform", "linux")
+    asked = []
+
+    def probe(display=None):
+        asked.append(display)
+        return "refused, so the backend is never built"
+
+    monkeypatch.setattr("pyguitest_recorder.backends.x11.unavailable_reason", probe)
+    with pytest.raises(CaptureUnavailable):
+        choose_backend(_settings(backend="xrecord", display=":42"))
+    assert asked == [":42"]
 
 
 class TestContextBackends:
@@ -458,6 +501,8 @@ class TestContextBackends:
 
         monkeypatch.setattr(recorder_module.sys, "platform", "linux")
         self._patch_compositor(monkeypatch, Compositor.KWIN)
+        # A KDE host has the real tool, and the session then gains `kscreen`.
+        monkeypatch.setattr("pyguitest.backends.kscreen.available", lambda: False)
         recorder = self._recorder(backend="wayland")
         assert recorder._on_wayland() is True
         assert recorder._context_backends() == ("windows", "atspi")
@@ -529,7 +574,8 @@ class TestXWaylandPreferenceNeedsAPointerPosition:
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
         monkeypatch.setenv("DISPLAY", ":0")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=True)
         _evdev_can_capture(monkeypatch)
@@ -580,7 +626,7 @@ class TestXWaylandPreferenceNeedsAPointerPosition:
         _x_server_is(monkeypatch, xwayland=None)
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no X server",
+            lambda display=None: "no X server",
         )
         _evdev_can_capture(monkeypatch)
         monkeypatch.setattr(
@@ -598,7 +644,7 @@ class TestXWaylandPreferenceNeedsAPointerPosition:
         _x_server_is(monkeypatch, xwayland=None)
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no X server",
+            lambda display=None: "no X server",
         )
         _evdev_can_capture(monkeypatch)
         monkeypatch.setattr(
@@ -625,7 +671,8 @@ class TestProbeContextUsesTheSelectedBackend:
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
         monkeypatch.setenv("DISPLAY", ":0")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=True)
         _evdev_can_capture(monkeypatch)
@@ -654,7 +701,8 @@ class TestProbeContextUsesTheSelectedBackend:
         monkeypatch.setattr(recorder_module.sys, "platform", "linux")
         monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
         monkeypatch.setattr(
-            "pyguitest_recorder.backends.x11.unavailable_reason", lambda: None
+            "pyguitest_recorder.backends.x11.unavailable_reason",
+            lambda display=None: None,
         )
         _x_server_is(monkeypatch, xwayland=False)
         seen = {}
@@ -695,7 +743,7 @@ class TestProbeContextPlansBothRoads:
         _x_server_is(monkeypatch, xwayland=None)
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no X server",
+            lambda display=None: "no X server",
         )
         _evdev_can_capture(monkeypatch)
         pair = self._pair_for(monkeypatch, _settings(backend="auto"))
@@ -713,7 +761,7 @@ class TestProbeContextPlansBothRoads:
         _x_server_is(monkeypatch, xwayland=None)
         monkeypatch.setattr(
             "pyguitest_recorder.backends.x11.unavailable_reason",
-            lambda: "no X server",
+            lambda display=None: "no X server",
         )
         monkeypatch.setattr(
             "pyguitest_recorder.backends.wayland.available", lambda: False

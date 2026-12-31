@@ -11,6 +11,7 @@ import math
 import re
 import re as _re
 import sys
+from dataclasses import replace
 
 import pytest
 
@@ -2685,12 +2686,13 @@ def test_a_check_requires_the_capabilities_it_uses():
 
 
 @pytest.mark.needs_ruff
-def test_a_button_recorded_under_either_atspi_name_gets_the_sugar(window):
+def test_a_button_recorded_under_any_atspi_name_gets_the_sugar(window):
     # at-spi2 renamed the role without changing its integer, so which string
     # a recording carries depends on the version it was made against. 2.61.1
     # emits only "button", and without that spelling every recorded button
-    # came out as the longhand element() form.
-    for role in ("push button", "button"):
+    # came out as the longhand element() form. "push button menu" is what some
+    # builds of Qt call a button with a menu attached.
+    for role in ("push button", "button", "push button menu"):
         element = ElementRef(role=role, name="Save")
         source = render(Click(target=Target(x=1, y=2, window=window, element=element)))
         assert 'gui.button("Save").click()' in source, role
@@ -2714,14 +2716,14 @@ def test_every_role_constant_the_generator_names_is_one_the_floor_pyguitest_has(
     # make every script naming that role INVALID on exactly the install the
     # floor allows -- so the table is held to the installed `Role` directly,
     # and to the role *string* that member carries, since the table's keys are
-    # the strings recordings arrive with. ("button" is at-spi2's own rename of
-    # "push button", the one key that legitimately maps to another's member.)
+    # the strings recordings arrive with. (A key pyguitest itself reads as
+    # another role, "button" as "push button", maps to that role's member.)
     import pyguitest
+    from pyguitest.roles import canonical_role
 
     for role, constant in generator_module._ROLE_CONSTANTS.items():
         assert hasattr(pyguitest.Role, constant), f"{role!r} -> Role.{constant}"
-        expected = "push button" if role == "button" else role
-        assert getattr(pyguitest.Role, constant) == expected, constant
+        assert getattr(pyguitest.Role, constant) == canonical_role(role), constant
 
 
 def test_the_window_roles_mirror_is_pyguitests_group_plus_application():
@@ -4331,6 +4333,83 @@ class TestTheReplayAsksForTheOptInInputBackend:
 
         monkeypatch.setattr(platforms.sys, "platform", "linux")
         assert "macquartz" in self._connect_line("SessionType.DARWIN")
+
+
+class TestTheMenuOpenedByMouseAndWalkedByKey:
+    """GTK3 selects a menu's first item when the action opens it.
+
+    A mouse click selects nothing, so a recorded Down, Return chose the first
+    item, and replayed through the action chose the second -- measured on
+    Cinnamon, GNOME and COSMIC.
+    """
+
+    OPENER = ElementRef(
+        role="menu",
+        name="Actions",
+        extents=(108, 130, 66, 26),
+        actions=("click",),
+        path=(("frame", "Example"), ("menu bar", "")),
+    )
+
+    def _source(self, window, *then, opener=OPENER, **options):
+        click = Click(
+            timestamp=1.0, target=Target(x=141, y=143, window=window, element=opener)
+        )
+        return render(click, *then, **options)
+
+    @pytest.mark.parametrize("role", ["menu", "toggle button"])
+    @pytest.mark.parametrize("key", ["Down", "Up", "Return"])
+    def test_the_opener_takes_the_pointer(self, window, role, key):
+        source = self._source(
+            window,
+            Pause(timestamp=1.5, seconds=1.2),
+            KeyStroke(timestamp=3.0, key=key),
+            opener=replace(self.OPENER, role=role),
+        )
+        assert 'via="pointer"' in source
+        assert "through the pointer, not the accessible action" in source
+
+    @pytest.mark.parametrize(
+        "then",
+        [
+            (),
+            (KeyStroke(timestamp=2.0, key="Escape"),),
+            (
+                TextInput(timestamp=2.0, text="d"),
+                KeyStroke(timestamp=3.0, key="Down"),
+            ),
+            (KeyStroke(timestamp=2.0, key="Home"),),
+            (KeyStroke(timestamp=2.0, key="End"),),
+        ],
+    )
+    def test_keys_that_do_not_read_the_selection_keep_the_ladder(self, window, then):
+        assert "via=" not in self._source(window, *then)
+
+    def test_a_button_followed_by_the_same_keys_keeps_the_ladder(self, window):
+        source = self._source(
+            window,
+            KeyStroke(timestamp=2.0, key="Down"),
+            opener=replace(self.OPENER, role="push button"),
+        )
+        assert "via=" not in source
+
+    def test_an_opener_with_no_rectangle_keeps_its_name(self, window):
+        """A pointer click cannot aim without one, and niri places no window."""
+        source = self._source(
+            window,
+            KeyStroke(timestamp=2.0, key="Down"),
+            opener=replace(self.OPENER, extents=None),
+        )
+        assert "via=" not in source
+        assert ".click()" in source
+        assert "check which item the keys after this choose" in source
+
+    def test_an_explicit_route_is_not_overridden(self, window):
+        source = self._source(
+            window, KeyStroke(timestamp=2.0, key="Down"), click_via="action"
+        )
+        body = source.split("def main")[1]
+        assert 'via="action"' in body and "pointer" not in body
 
 
 class TestTheClickThatOpensAWindow:

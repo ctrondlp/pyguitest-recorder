@@ -407,7 +407,10 @@ class TestReplayVocabulary:
         needs no device for either half, so there is nothing to mock and no
         reason not to ask it.
         """
-        ecodes = pytest.importorskip("evdev.ecodes", reason="evdev is not installed")
+        try:
+            from evdev import ecodes
+        except Exception:  # noqa: BLE001 - FreeBSD's package raises KeyError
+            pytest.skip("evdev is not installed, or does not import")
         uinput = pytest.importorskip(
             "pyguitest.backends.uinput",
             reason="this pyguitest has no uinput backend",

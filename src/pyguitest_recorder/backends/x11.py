@@ -24,6 +24,7 @@ to make the blocking call return.
 from __future__ import annotations
 
 import contextlib
+import os
 import queue
 import struct
 import sys
@@ -94,12 +95,23 @@ _JOIN_TIMEOUT = 2.0
 """Seconds to wait for the pump thread to leave record_enable_context."""
 
 
-def unavailable_reason() -> str | None:
+def unavailable_reason(display: str | None = None) -> str | None:
     """Why this machine cannot capture, or None if it can.
 
     Three distinct failures look identical from the outside and need
     different fixes, so they are reported apart: the library is missing, the
     display will not open, or the server has no RECORD extension.
+
+    `display` names the X server to probe; None means the ambient `$DISPLAY`,
+    which is what the backend itself connects to when none was configured.
+    The probe used to ask the ambient display unconditionally, while
+    `X11CaptureBackend` was then built with the configured one -- so
+    `--display :1` on a machine whose own `:0` was healthy passed a probe
+    about the wrong server, and on a machine whose `:0` was broken refused a
+    recording that `:1` would have served. The cannot-open message names the
+    display it actually tried for the same reason the three failures are kept
+    apart: "cannot open the X display" with no name sent the reader to check
+    `$DISPLAY` when the flag had asked for a different server entirely.
     """
     try:
         from Xlib import display as _display
@@ -109,10 +121,21 @@ def unavailable_reason() -> str | None:
             "pip install 'pyguitest-recorder[x11]' to enable X11 capture"
         )
     try:
-        connection = _display.Display()
+        connection = _display.Display(display) if display else _display.Display()
     except Exception as exc:  # noqa: BLE001 - any connection failure is fatal here
+        # Truthiness, as in the connection above: an empty name opened the
+        # ambient display, so that is the one to report.
+        if display:
+            tried = f"the X display {display!r}"
+        else:
+            ambient = os.environ.get("DISPLAY", "")
+            tried = (
+                f"the X display {ambient!r} ($DISPLAY)"
+                if ambient
+                else "an X display: $DISPLAY is unset and none was named"
+            )
         return (
-            f"cannot open the X display ({exc}). Input capture has no path on "
+            f"cannot open {tried} ({exc}). Input capture has no path on "
             "a native Wayland session -- reading another client's input is "
             "what compositors exist to prevent -- so the recorder needs Xorg, "
             "or XWayland with the target application running on it"
@@ -165,9 +188,9 @@ def is_xwayland(display: str | None = None) -> bool | None:
             connection.close()
 
 
-def available() -> bool:
-    """Whether this machine can capture input."""
-    return unavailable_reason() is None
+def available(display: str | None = None) -> bool:
+    """Whether this machine can capture input, from `display` or `$DISPLAY`."""
+    return unavailable_reason(display) is None
 
 
 class X11CaptureBackend:

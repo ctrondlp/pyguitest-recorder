@@ -3,6 +3,189 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
+## [0.29.0] — 2026-12-31
+
+The pyguitest floor and `PROFILE` move to **0.40.0 / pyguitest-0.40**, and
+this step is a requirement rather than a pairing one: a recorded AltGr chord
+is rendered as `&(...)`, and below 0.40.0 Windows pressed the right Alt alone
+for it. On a layout without a third level that key is plain Alt, so the replay
+opened a menu accelerator instead of sending the chord, and `validate()` could
+not see it. 0.40.0 presses Ctrl with it. The same release answers
+`expect_window` with the focused window when several share a title, on Sway,
+Hyprland, KDE and GNOME as it already did elsewhere.
+
+### Fixed
+
+- **A Wayland recording lands its clicks correctly on a desktop that is not at
+  the monitor's preferred resolution.** The evdev backend took the first line
+  of the DRM connector's `modes` for the current mode; it is the preferred
+  one. On Hyprland at 1920x1080 over a connector preferring 1024x768, a click
+  at (960, 132) was recorded at (512, 94) and named the control above the one
+  clicked. The size now comes from the desktop session, which knows it, and
+  the connector is asked only when no session can say, or when there are
+  several monitors -- which the recording's notes then mention, as they now
+  also do for a session that answers an *empty* screen list, where the
+  preferred mode is assumed and used to be assumed silently.
+- **A menu opened with the mouse and then worked with the arrow keys replays
+  the item that was chosen, on GTK3.** The opener was replayed through its
+  accessible action, which opens a GTK3 menu with the first item already
+  selected where a mouse click selects nothing. So the recorded Down, Enter
+  chose the item below, and nothing failed. Such a click is now
+  written `click(via="pointer")`, with a comment saying why. An explicit
+  `--click-via` is still followed. niri reports no position to click at, so
+  there the action stays and the comment says to check the item. A check
+  chord or a key the recording could not name, pressed in between, ends the
+  opener's window exactly as a named key does. A `GtkMenuButton` publishes
+  the same `toggle button` role as every ordinary toggle, so a toggle that
+  opens no menu takes the pointer route too -- the slower correct route
+  there, where the action route on a real menu chose the wrong item.
+- **A Qt button that opens a menu is written as `gui.button(...)`.** The Qt
+  that Fedora and FreeBSD package gives it a role of its own, `push button
+  menu`, which came out as the longhand `element()` call and did not match
+  the same button where Qt calls it a push button.
+- **Clicks on KDE are identified without a pause of seconds.** pyguitest
+  reported no process id for a KDE window, so the first click in each one
+  searched every application on the desktop for it, and the recorder fell
+  about five seconds behind: it could withhold typed text, and look for an
+  open menu after it had closed. pyguitest 0.40.0 reports the process id.
+- **Opening a combo box in a Qt or WPF application on Windows records the combo
+  box.** The list opens over the box, so by the time the click was looked up
+  the answer was an item of the list, and the script chose an item nobody had
+  chosen from a list it had not opened. The replay stopped there. The click
+  that opens the list now names the box, and the next one the item. An item
+  picked from a list that F4 or Alt+Down opened, or from one that is always
+  showing, is still recorded as the item. A key-opened list is remembered as
+  the *box the focus named* wherever focus can be read -- `focused()`
+  answering nothing no longer arms the state, and the match-anything memory
+  is kept only for a focus read that failed outright, so a list opened by
+  key on one box cannot turn the next press on a different box into a choice
+  nobody made. The box is recognized again by its process and an
+  *overlapping* rectangle rather than an identical one, since extents re-read
+  across a relayout or WPF's slide animation shift by pixels, and exact
+  equality renamed the user's choice to a second click on the box. And the
+  focus read behind all of this runs only where something consumes it: on
+  Linux every F4 or Alt+arrow paid an accessibility round trip -- the
+  per-key cost measured at ~1.2 s on KWin -- to arm state only Windows reads.
+- **A click on a check box, radio button, tab, tree item or menu entry in a WPF
+  or modern WinForms application records the control.** Windows answers such a
+  click with the caption drawn inside the control, a label that cannot be
+  clicked on replay.
+- **A Flatpak application is recorded by its widgets on GNOME, KDE and Hyprland.**
+  Its elements carry the process id of the sandbox's bus proxy, not of the
+  application whose window it is. The two were compared, so every click in it
+  was recorded as a bare position and its typed text was tied to no field. The
+  proxy is now matched to the window by its title. Where two applications
+  share that title, the click stays a position, and a pairing that cannot
+  settle is re-asked only after a short hold-off rather than on every press
+  and hover -- the lookup walks the live application list under the same
+  lock the event pump needs, and repeating it per event is the per-event
+  accessibility cost this recorder has been burned by before. On X11 nothing
+  has changed.
+- **`--save-session` is honored under `--regenerate`, which is what makes a
+  trim persistable at all.** `_regenerate` hardcoded `save_session=False`
+  into `_emit`, so the flag was silently ignored and a
+  `--from`/`--to`/`--drop` could not be written anywhere: the
+  privacy-relevant tail stayed in the only session file forever, while the
+  tool's own long-recording reminder was advertising `--regenerate --to` as
+  the remedy and `_emit`'s rationale said trimming exists so a recording is
+  fixed once rather than re-trimmed on every future regenerate. The
+  regenerated recording -- the same trimmed events and environment the
+  script was produced from, raw kept only under the conditions the record
+  path already uses -- is now written to the `--save-session` destination
+  through `Recording.save`'s owner-only tempfile-and-rename path. The one
+  destination that stays refused, compared as a file so that a relative
+  spelling, a symlink or a different case on a case-insensitive volume cannot
+  dodge it, is the input itself: a recording is never scrubbed in place, so
+  the trimmed copy lands beside the original, never over it. Only the
+  command-line flag opts a regenerate in -- a config file's `session_file`
+  means "save every recording I make" on the capture path, and honoring it
+  here would have every regenerate silently rewrite whatever file it names.
+- **A script can no longer be written over the recording it comes from.**
+  `--regenerate session.json -o session.json` replaced the recording with the
+  generated Python and exited 0, and so did giving `-o` and `--save-session`
+  one path, on a recording as much as a regenerate: the session is written
+  first and the script second. Both are refused before anything runs. So is
+  `--save-session` with an *empty* path -- an unset shell variable -- which
+  used to pass every check and exit 0 having silently written no session
+  file at all. And on macOS, whose default file system is case-insensitive,
+  two case-variant spellings of one path are refused as the same file even
+  when neither exists yet, where `samefile` cannot yet be asked -- a first
+  run writing `Run.py` and `RUN.PY` destroyed the just-captured session
+  under the script.
+- **The xrecord availability probe asks about the display the recording
+  would use, and the refusal names it.** `unavailable_reason()` opened the
+  ambient `$DISPLAY` unconditionally while the backend below was then built
+  with `settings.display` -- so `--display :1` was refused because `:0`
+  would not open, and accepted because `:0` was healthy, either way a
+  verdict about the wrong server, with the real answer only arriving once
+  capture started. The probe now takes the configured display, and the
+  cannot-open message names what it actually tried: the explicit name, the
+  `$DISPLAY` value, or the fact that neither exists. `--doctor`'s
+  `display:` row had the same blind spot -- it described the ambient
+  environment even when `--display` was given, contradicting the flag it
+  was invoked with -- and now reports through the same `scoped_environment`
+  translation the record path applies, gated the way the record path gates
+  it: only for an X-reading backend. Scoping a *wayland* backend's doctor
+  run stripped WAYLAND_DISPLAY and printed a session row every actual
+  recording's header contradicted.
+- **Settings refuses a stop-key cadence that can never stop, and analyzer
+  thresholds no comparison can act on.** `stop_key_interval = 0` in a
+  config file made the stop key permanently unable to stop,
+  proven by executing it: the gap between two taps is always greater than
+  zero, so every second press read as "too slow to be one run" and the
+  recorder logged the first press of two forever -- terminal-only escape
+  from the exact situation the stop key exists for -- while `nan` was
+  accepted and silently disarmed the cadence check instead.
+  `stop_key_presses = 0` was clamped to one by the recognizer, but the
+  announcement built from the setting still said to press the key zero
+  times. Both are now refused by name at construction, the same
+  before-anything-runs `ConfigError` the timeout numbers get, and the six
+  analyzer thresholds are held to the same rule: `motion_threshold`,
+  `click_interval`, `double_click_interval`, `text_idle` and
+  `pause_threshold` must be finite and positive -- at zero each grouping
+  rule degenerates rather than switching off -- while `hover_threshold`
+  keeps its documented zero as the one deliberate off switch and refuses
+  only a negative or non-finite value. Every number setting also refuses a
+  quoted value and an integer too large for a float, which ended in a
+  `TypeError` or `OverflowError` traceback.
+- **The unknown-backend refusal names the valid spellings.** `backend =
+  "x11"` is the likeliest wrong guess -- the install extra is named `x11`
+  while the backend it enables is named `xrecord` -- and the old message
+  only echoed the guess back. It now lists the five backend names, the way
+  `load_settings` lists the known settings beside an unknown key, and says
+  which name belongs to the extra and which to the backend.
+- **`--debug` says what it does in `--help`.** It was the only flag with no
+  help string at all, indistinguishable in the listing from a flag that
+  does nothing; it now says it prints which configuration file won and
+  every setting actually in force, before anything runs -- and a test holds
+  every flag to carrying a help line.
+
+- **`scripts/live-capture-check.py --display :0` checks the desktop of a test
+  machine, with no Xvfb.** It could not find its window where a window manager
+  had put a frame around it. It also started an accessibility bus of its own
+  there, which removed the address the desktop publishes for its own.
+
+### Changed
+
+- **The pages that still described the pre-0.27.0 `auto` rule describe the
+  real one.** 0.27.0 made `auto` decline xrecord on any Wayland session
+  running XWayland -- recording the X clients alone is a phantom of such a
+  desktop -- and divert to the evdev backend, but only the README and
+  getting-started guide were corrected then. `config.example.toml`'s
+  `backend` comment, two sections of `docs/troubleshooting.md` ("Nothing was
+  captured at all" and the stop-key blind spot, which now also appears in
+  that page's own contents list) and three passages of
+  `docs/developers/architecture.md` -- the page the others cite as the
+  authority on Wayland capture -- all still said the fallback happened only
+  with no reachable X server, so a reader diagnosing an empty capture was
+  pointed at a blind spot that no longer applies under `auto` and not told
+  their default had widened to a machine-wide reader. All three now state
+  the real rule, including the conditions that keep an XWayland session on
+  xrecord -- input devices that cannot be read, or no absolute pointer among
+  them -- the real X server that stays on xrecord inside a Wayland session,
+  the `display` setting disabling the diversion, and `--backend xrecord` as
+  the way to record just the XWayland clients on purpose.
+
 ## [0.28.0] — 2026-12-22
 
 The pyguitest floor and `PROFILE` move to **0.39.0 / pyguitest-0.39**, and

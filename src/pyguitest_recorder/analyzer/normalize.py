@@ -64,6 +64,15 @@ MODIFIERS = {
 # keystroke means. Text containing capitals is still text, not a hotkey.
 _TEXT_SAFE = frozenset({"shift", "altgr"})
 
+_DROP_DOWN_TOGGLES = ("F4", "alt+Down", "alt+Up")
+"""Chords that open and close a combo box on Windows.
+
+Chord specs, matched through `chord_matches` like `check_key` eight lines
+below, rather than a hand-rolled keysym/modifier-set comparison: the module
+already owns one definition of "this key with exactly these modifiers held",
+and a second one quietly diverged from it on everything `chord_matches` also
+handles -- base keysyms, and whatever its matching rules grow next."""
+
 
 def parse_chord(spec: str) -> tuple[frozenset[str], str]:
     """Split a key specification like `ctrl+F1` into its modifiers and key.
@@ -1390,6 +1399,14 @@ class Normalizer:
         )
         if dismissed is not None:
             dismissed(raw.keysym)
+        toggled: Callable[[], None] | None = getattr(
+            self.resolver, "drop_down_toggled", None
+        )
+        if toggled is not None and any(
+            chord_matches(spec, self._mods, raw.keysym, raw.base_keysym or "")
+            for spec in _DROP_DOWN_TOGGLES
+        ):
+            toggled()
         resolve: Callable[..., Target] | None = getattr(
             self.resolver, "resolve_keyboard", None
         )

@@ -56,6 +56,7 @@ from .recorder import (
     choose_backend,
     describe_environment,
     probe_context,
+    scoped_environment,
 )
 
 __all__ = ["main", "build_parser"]
@@ -193,7 +194,13 @@ def build_parser() -> argparse.ArgumentParser:
     output = parser.add_argument_group("output")
     output.add_argument("-o", "--output", metavar="FILE.py", help="generated script")
     output.add_argument(
-        "--save-session", metavar="FILE.json", help="also save the raw recording"
+        "--save-session",
+        metavar="FILE.json",
+        help="also save the recording itself, beside the script: when"
+        " recording, the session as captured; under --regenerate, the"
+        " re-rendered recording with any --from/--to/--drop applied, written"
+        " to a path that must differ from the input -- the recording"
+        " --regenerate read is never overwritten",
     )
     output.add_argument(
         "--regenerate",
@@ -414,7 +421,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="report whether this session can be recorded, and exit",
     )
-    parser.add_argument("--debug", action="store_true", default=None)
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        default=None,
+        help="print, before anything runs, which configuration file won and"
+        " every setting actually in force -- the answer to 'my config is"
+        " being ignored'",
+    )
     return parser
 
 
@@ -432,10 +446,30 @@ def main(argv: list[str] | None = None) -> int:
             # regenerate is answered from the recording instead, in `_emit`.
             settings.validate_motion_for_capture()
         if not args.doctor:
-            # `session_file` only on the capture path: `_regenerate` passes
-            # `save_session=False`, so a regenerate never writes one, and
-            # checking it there refused a run whose script path was fine.
-            _validate_writable_outputs(settings, session_file=not args.regenerate)
+            # `session_file` is checked where one will actually be written:
+            # always on the capture path, and on the regenerate path only
+            # when `--save-session` asked for a copy -- a config file's
+            # `session_file` does not make a regenerate write one (see
+            # `_regenerate`), so checking it there refused a run whose
+            # script path was fine.
+            _validate_writable_outputs(
+                settings,
+                session_file=not args.regenerate or args.save_session is not None,
+            )
+        if args.save_session == "":
+            # Given but empty -- an unset shell variable, usually. The flag
+            # is gated on `is not None` while every consumer tests
+            # truthiness, so this would pass each refusal and then silently
+            # write nothing: the run exits 0 and the session the caller
+            # asked to persist lands nowhere.
+            raise ConfigError(
+                "--save-session was given an empty path and would write no "
+                "session file; name a path"
+            )
+        if args.regenerate:
+            if args.save_session is not None:
+                _refuse_saving_over_the_input(args.regenerate, args.save_session)
+            _refuse_a_script_over_the_input(args.regenerate, settings.output)
     except ConfigError as exc:
         print(f"pyguitest-recorder: {exc}", file=sys.stderr)
         return 2
@@ -446,7 +480,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.regenerate:
             return _regenerate(
-                args.regenerate, settings, args.trim_from, args.trim_to, args.drop
+                args.regenerate,
+                settings,
+                args.trim_from,
+                args.trim_to,
+                args.drop,
+                save_session=args.save_session is not None,
             )
         return _record(settings, args.trim_from, args.trim_to, args.drop)
     except ValueError as exc:
@@ -557,9 +596,14 @@ def _validate_writable_outputs(
     Raised as `ConfigError` to join `_validate_trim`'s refusals: one line,
     before anything is captured, for the same stated reason.
 
-    `session_file=False` on the regenerate path, because `_regenerate` passes
-    `save_session=False` and never writes one -- checking it there refused a
-    regenerate whose script destination was perfectly writable.
+    `session_file=False` on a regenerate with no `--save-session`, because
+    that run writes no session file -- checking it there refused a regenerate
+    whose script destination was perfectly writable. With the flag given, a
+    regenerate writes one exactly as a recording does, so the check applies.
+
+    One path given for both is refused here too: the session is written first
+    and the script second, so the script would replace the recording it was
+    made from while the run reported both as written.
     """
     destinations = [(settings.output, "--output")]
     if session_file:
@@ -570,6 +614,86 @@ def _validate_writable_outputs(
         problem = _writable_path_problem(value, flag)
         if problem is not None:
             raise ConfigError(problem)
+    if (
+        session_file
+        and settings.output
+        and settings.session_file
+        and _is_same_file(settings.output, settings.session_file)
+    ):
+        raise ConfigError(
+            f"--output {settings.output!r} and --save-session "
+            f"{settings.session_file!r} are the same file; the script would "
+            "replace the recording it was made from, so name two paths"
+        )
+
+
+def _is_same_file(first: str, second: str) -> bool:
+    """Whether two paths name one file, however each is spelled.
+
+    Resolved paths first, since either file may not exist yet: that settles
+    a relative path beside an absolute one and a symlink beside its target.
+    Then the file system's own answer where both do exist, which is the only
+    thing that knows `session.json` and `SESSION.json` are one file on a
+    case-insensitive volume -- the macOS default -- where `realpath` keeps
+    each spelling as it was typed.
+    """
+    resolved = [os.path.normcase(os.path.realpath(path)) for path in (first, second)]
+    if resolved[0] == resolved[1]:
+        return True
+    # POSIX `normcase` is the identity, so the compare above only folds case
+    # on Windows, and `samefile` below can answer only where both files
+    # already exist -- a first run writing both leaves nothing to ask the
+    # volume about. On macOS, whose default APFS is case-insensitive, two
+    # case-variant spellings are therefore treated as one file outright: the
+    # false refusal on a case-sensitive Mac volume costs renaming a path,
+    # where the false pass wrote the session and then `os.replace`d the
+    # script onto the same inode under the other spelling -- destroying the
+    # just-captured recording while reporting both files written.
+    if sys.platform == "darwin" and resolved[0].lower() == resolved[1].lower():
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _refuse_a_script_over_the_input(input_path: str, output: str | None) -> None:
+    """Refuse `--output` aimed at the recording `--regenerate` reads.
+
+    The same loss as `_refuse_saving_over_the_input` guards against, and a
+    worse one: the only copy of the recording would become a Python file.
+    """
+    if output and _is_same_file(output, input_path):
+        raise ConfigError(
+            f"--output {output!r} is the recording --regenerate is reading; "
+            "the script would replace it, so name another path"
+        )
+
+
+def _refuse_saving_over_the_input(input_path: str, destination: str) -> None:
+    """Refuse `--save-session` aimed at the recording `--regenerate` reads.
+
+    An already-captured recording cannot be scrubbed in place -- that is the
+    deliberate refusal `_emit`'s docstring has always carried, and honoring
+    `--save-session` under `--regenerate` must not quietly become the way
+    around it: a trim that misfired (the wrong `--to`, a `--drop` index off
+    by one) would have destroyed the only copy of the session it was
+    refining. Writing the trimmed recording to a *fresh* path keeps both.
+
+    Compared as files (`_is_same_file`) rather than as strings, because the
+    spellings that matter most are not equal as text -- `Recording.save`
+    resolves its destination before writing, so a `latest.json` symlink
+    pointing at the input would have overwritten it while naming something
+    else. Raised as `ConfigError` to join the other before-anything-runs
+    refusals: one line, exit 2, nothing read or written yet.
+    """
+    if _is_same_file(destination, input_path):
+        raise ConfigError(
+            f"--save-session {destination!r} is the recording --regenerate is "
+            "reading; a recording is never scrubbed in place, so the trimmed "
+            "copy must go to a fresh path -- name one and the input stays as "
+            "the untouched original"
+        )
 
 
 def _validate_trim(
@@ -830,8 +954,28 @@ def _regenerate(
     trim_from: float | None = None,
     trim_to: float | None = None,
     drop: frozenset[int] | None = None,
+    *,
+    save_session: bool = False,
 ) -> int:
-    """Re-render a saved recording without touching the desktop."""
+    """Re-render a saved recording without touching the desktop.
+
+    `save_session` is True only when `--save-session` was given on the
+    command line, never from a config file's `session_file`: that key means
+    "save every recording I make" on the capture path, and letting it reach
+    this one would have every regenerate silently rewrite whatever file it
+    names -- a trim of one recording clobbering the saved copy of another.
+    The flag wins the merge in `_overrides`, so when it was given,
+    `settings.session_file` is its value and `_emit` writes there; `main`
+    has already refused a destination that is the input itself
+    (`_refuse_saving_over_the_input`).
+
+    This is what makes a trim *persistable* at all: `_emit` applies
+    `--from`/`--to`/`--drop` ahead of both analysis and the save exactly so a
+    recording is fixed once rather than re-trimmed on every future
+    regenerate, and with no way to write the result the privacy-relevant
+    tail this tool's own long-recording reminder says to trim stayed in the
+    only session file forever.
+    """
     try:
         recording = Recording.load(path)
     except (OSError, ValueError) as exc:
@@ -840,7 +984,7 @@ def _regenerate(
     return _emit(
         recording,
         settings,
-        save_session=False,
+        save_session=save_session,
         trim_from=trim_from,
         trim_to=trim_to,
         drop=drop,
@@ -1452,10 +1596,12 @@ def _emit(
     capture `Recorder._add` already drops those events, so this is what makes
     the flag mean anything on a `--regenerate`, where it was silently a no-op.
 
-    It reaches the *script* only on that path: `_regenerate` passes
-    `save_session=False`, so a regenerate never rewrites a session file and an
-    already-captured recording still cannot be scrubbed in place. That is a
-    deliberate refusal to overwrite the input, not an oversight here.
+    On a regenerate, the same trimmed recording reaches a session file only
+    when `--save-session` named one -- `_regenerate` passes `save_session`
+    accordingly -- and `main` has already refused a destination that is the
+    input itself, so an already-captured recording still cannot be scrubbed
+    in place: the trimmed copy lands beside the original, never over it.
+    That refusal to overwrite the input is deliberate, not an oversight here.
 
     `strict_drop` says whether a bad `--drop` index may refuse the run -- see
     `_trimmed_events`. The capture path passes False, because by the time this
@@ -1680,7 +1826,25 @@ def _doctor(settings: Settings) -> int:
     except CaptureUnavailable as exc:
         print(f"capture:           unavailable\n                   {exc}")
         capture_ok = False
-    environment = describe_environment(None, backend_name)
+    # Described from the environment a recording would actually be made in,
+    # not the ambient one, when `--display` names a server: the `display:`
+    # row otherwise reported the shell's own `$DISPLAY` for a run that would
+    # record somewhere else entirely -- the doctor contradicting the flag it
+    # was invoked with. `scoped_environment` is the translation `Recorder.start`
+    # applies to that display -- and only to an X-reading backend, exactly as
+    # `start` gates it: a wayland backend records the compositor's own
+    # session whatever `display` says, and scoping would strip
+    # WAYLAND_DISPLAY and print a session row every actual recording's
+    # header contradicts. With no `--display` the ambient environment is
+    # described, so a Wayland session is still reported as one.
+    display = settings.display
+    environment = describe_environment(
+        None,
+        backend_name,
+        scoped_environment(display)
+        if display and not backend_name.startswith("wayland")
+        else None,
+    )
     print(f"session:           {plain_name(environment.session_type) or 'unknown'}")
     print(f"compositor:        {plain_name(environment.compositor) or 'unknown'}")
     # The backend decides, not the host: a Windows machine can run an X server

@@ -515,6 +515,13 @@ def _verify_replay(title: str) -> list[str]:
             f"click landed (got {label.name!r})"
         )
 
+    _select_tab(gui, title, "Advanced")
+    combo = _element(gui, title, role=Role.COMBO_BOX)
+    if combo.text != "Beta":
+        problems.append(f"combo box does not read 'Beta' (got {combo.text!r})")
+    if not _element(gui, title, role=Role.CHECK_BOX, name="Enable feature").checked:
+        problems.append("check box 'Enable feature' is not checked after replay")
+
     _select_tab(gui, title, "List")
     gamma = _element(gui, title, role=Role.LIST_ITEM, name="Gamma")
     if not gamma.selected:
@@ -572,8 +579,9 @@ def replay(source: str, title: str) -> list[str]:
         problems = _verify_replay(title)
         if not problems:
             print(
-                "replay: PASS -- every click, the menu action, the ListView "
-                "selection, both radio groups and the nested tree item landed"
+                "replay: PASS -- every click, the menu action, the combo box, "
+                "the check box, the ListView selection, both radio groups and "
+                "the nested tree item landed"
             )
         return problems
     finally:

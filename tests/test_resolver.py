@@ -2387,6 +2387,185 @@ def test_an_element_is_described_from_what_the_session_says():
     assert target.element.extents == (120, 120, 60, 24)
 
 
+@pytest.fixture
+def sandbox(monkeypatch):
+    """Say which pids are Flatpak applications, and which are their bus proxies."""
+
+    def install(apps=(), proxies=()):
+        monkeypatch.setattr(resolver_module, "_in_flatpak", lambda pid: pid in apps)
+        monkeypatch.setattr(
+            resolver_module, "_is_bus_proxy", lambda pid: pid in proxies
+        )
+
+    return install
+
+
+class SandboxedSession(PidScopingSession):
+    """A Flatpak application: its window has one pid, its elements another.
+
+    The accessibility bus answers for the connection's owner, which is the
+    sandbox's `xdg-dbus-proxy` (pid 77 here) and not the application (500).
+    `applications` is what the accessible desktop lists.
+    """
+
+    def __init__(self, applications=None, **kwargs):
+        kwargs.setdefault("window", FakeWindow("Target", pid=500))
+        super().__init__(**kwargs)
+        self.applications = (
+            [sandboxed_application()] if applications is None else applications
+        )
+        self.listings = 0
+
+    def root_element(self):
+        return _Desktop(self)
+
+    def windows(self):
+        return [self.window]
+
+
+class _Desktop:
+    """The accessible root, counting each time its applications are listed."""
+
+    def __init__(self, session):
+        self._session = session
+
+    @property
+    def children(self):
+        self._session.listings += 1
+        return self._session.applications
+
+
+def sandboxed_application(title="Target", pid=77):
+    return FakeElement(
+        "application", "app", pid=pid, children=[FakeElement("frame", title, pid=pid)]
+    )
+
+
+def sandbox_resolver(session, **kwargs):
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+        **kwargs,
+    )
+    r._EFFECT_WAIT = 0.0
+    return r
+
+
+def test_a_click_in_a_flatpak_application_is_named(sandbox):
+    # Measured on KDE with org.gnome.Calculator: once KDE windows carried a
+    # pid, every widget in it was refused as another process's.
+    sandbox(apps={500}, proxies={77})
+    session = SandboxedSession()
+    r = sandbox_resolver(session)
+    for _ in range(3):
+        target = r.resolve(140, 130)
+        assert target.element is not None
+        assert target.element.name == "Save"
+        assert target.window.pid == 500
+    assert session.element_at_pids == [77, 77, 77]
+    assert session.listings == 2  # the start-up probe, then learned once
+    assert not any("ignored" in warning for warning in r.warnings)
+
+
+def test_a_process_that_cannot_be_read_is_not_sandboxed():
+    # No such process, or no `/proc` at all.
+    for pid in (None, 2**31 - 1):
+        assert resolver_module._in_flatpak(pid) is False
+        assert resolver_module._is_bus_proxy(pid) is False
+
+
+def test_a_flatpak_dialog_is_found_from_an_element_in_it(sandbox):
+    sandbox(apps={500}, proxies={77})
+    session = SandboxedSession()
+    r = sandbox_resolver(session)
+    element = r.resolve(140, 130).element
+    assert r._transient_window("Target", element) is session.window
+    assert r._other_window_of(element) is session.window
+
+
+@pytest.mark.parametrize(
+    "applications",
+    [
+        pytest.param([sandboxed_application("Other")], id="no such caption"),
+        pytest.param([sandboxed_application(pid=88)], id="not a proxy"),
+        pytest.param(
+            [sandboxed_application(), sandboxed_application(pid=78)],
+            id="two proxies with it",
+        ),
+    ],
+)
+def test_a_flatpak_window_is_not_paired_with_a_guess(sandbox, applications):
+    sandbox(apps={500}, proxies={77, 78})
+    session = SandboxedSession(applications)
+    assert sandbox_resolver(session).resolve(140, 130).element is None
+    assert session.element_at_pids[0] == 500
+
+
+def test_an_ignored_window_makes_a_title_ambiguous(sandbox):
+    # The recorder's own terminal can carry the application's caption, and the
+    # element then belongs to either.
+    sandbox(apps={500, 600}, proxies={77})
+    session = SandboxedSession()
+    element = sandbox_resolver(session).resolve(140, 130).element
+    r = sandbox_resolver(session, ignore_pids={600})
+    assert r._window_owning(element).pid == 500
+    session.windows = lambda: [session.window, FakeWindow("Target", pid=600)]
+    assert r._window_owning(element) is None
+
+
+def test_an_application_without_a_pid_leaves_the_pairing_open(sandbox):
+    # It has the caption too, so the one proxy found is not the only candidate.
+    sandbox(apps={500}, proxies={77})
+    session = SandboxedSession(
+        [sandboxed_application(), sandboxed_application(pid=None)]
+    )
+    assert sandbox_resolver(session).resolve(140, 130).element is None
+
+
+def test_an_unreadable_tree_leaves_the_pairing_open(sandbox):
+    sandbox(apps={500}, proxies={77})
+    session = SandboxedSession()
+    r = sandbox_resolver(session)
+    session.applications = [_UnreadableApplication(), *session.applications]
+    assert r.resolve(140, 130).element is None
+    session.applications = session.applications[1:]
+    # Open, but not re-asked per event: a failed learn stands for
+    # `_PID_MISS_TTL`, the same hold-off `_pid_from_tree` keeps, so the
+    # readable tree is only consulted again once the miss has expired.
+    assert r.resolve(140, 130).element is None
+    for key in list(r._bus_pid_miss_until):
+        r._bus_pid_miss_until[key] = 0.0
+    assert r.resolve(140, 130).element.name == "Save"
+    assert r._bus_pid_miss_until == {}, "the expired entry was left behind"
+
+
+class _UnreadableApplication:
+    @property
+    def pid(self):
+        raise RuntimeError("gone")
+
+
+def test_an_ordinary_window_never_lists_the_applications(sandbox):
+    sandbox(apps=(), proxies={77})
+    session = SandboxedSession()
+    assert sandbox_resolver(session).resolve(140, 130).element is None
+    assert session.listings == 1  # the start-up probe alone
+
+
+def test_a_flatpak_effect_is_matched_by_the_pid_its_elements_carry(sandbox):
+    # A menu's popup has no title, so the log can only match it by pid.
+    sandbox(apps={500}, proxies={77})
+    log = FakeEffectLog([_effect("Row", "list item", 1000.5, selectable=True)])
+    r = sandbox_resolver(SandboxedSession(), effects=log)
+    r.resolve(140, 130)
+    row = r.attribute_effect_final(1000.4, "", pid=500)
+    assert row is not None
+    assert row.name == "Row"
+
+
 class WaylandFocusSession(ElementSession):
     """A native-Wayland client: element_at is unusable, but focus is not.
 
@@ -2476,7 +2655,7 @@ def _pidless_focus(window, focused=None, **kwargs):
 
 
 def test_wayland_focus_fallback_names_on_a_pidless_window_backend():
-    # kdotool's KWin UUIDs and COSMIC's toplevel-info publish no window pid,
+    # COSMIC's toplevel-info publishes no window pid,
     # and native-Wayland extents are window-relative -- so neither pid nor
     # geometry can confirm ownership and `_belongs` alone left this fallback
     # dead on exactly the compositors it exists for. The element's own
@@ -4143,6 +4322,12 @@ class TestWhatAFieldHeldBeforeTheTyping:
 # -- keyboard focus ----------------------------------------------------------
 
 
+def _sandboxed_entry():
+    """A focused entry as a Flatpak application's bus proxy, pid 77, answers it."""
+    frame = FakeElement("frame", "Target", pid=77)
+    return FakeElement("entry", "Search", pid=77, parent=frame)
+
+
 def focus_resolver(focused, windows=None, **kwargs):
     """A resolver whose session reports `focused` and lists `windows`."""
     made = element_resolver(**kwargs)
@@ -4193,7 +4378,7 @@ def test_focus_on_an_element_with_no_pid_is_refused():
 
 
 def test_focus_on_a_pidless_window_backend_is_owned_by_ancestry_title():
-    # kdotool (KWin UUIDs) and COSMIC's toplevel-info publish no window pid at
+    # COSMIC's toplevel-info publishes no window pid at
     # all, so ownership-by-process can never match there. The element's own
     # ancestry names the toplevel it descends from -- the same fact
     # `_best_owner` already trusts -- and that title settles ownership instead,
@@ -4270,6 +4455,63 @@ def test_pidless_windows_still_respect_the_ignore_list():
     windows = [FakeWindow(title="Target", pid=None)]
     made = focus_resolver(element, windows=windows, wayland=True)
     made.ignore_pids = {77}
+    assert made.focused() is None
+
+
+def test_a_flatpak_windows_focus_is_owned_by_title(sandbox):
+    # The window's pid is the application's, the element's its bus proxy's.
+    sandbox(apps={500}, proxies={77})
+    target = focus_resolver(
+        _sandboxed_entry(), windows=[FakeWindow("Target", pid=500)], wayland=True
+    ).focused()
+    assert target is not None
+    assert target.element.name == "Search"
+    assert target.window.pid == 500
+
+
+@pytest.mark.parametrize(
+    "windows",
+    [
+        pytest.param([FakeWindow("Target", pid=600)], id="not a flatpak"),
+        pytest.param([FakeWindow("Other", pid=500)], id="another title"),
+        pytest.param(
+            [FakeWindow("Target", pid=500), FakeWindow("Target", pid=501)],
+            id="two applications sharing it",
+        ),
+    ],
+)
+def test_a_flatpak_elements_focus_is_not_guessed_at(sandbox, windows):
+    sandbox(apps={500, 501}, proxies={77})
+    made = focus_resolver(_sandboxed_entry(), windows=windows, wayland=True)
+    assert made.focused() is None
+
+
+def test_a_window_paired_with_one_proxy_is_not_matched_to_another(sandbox):
+    sandbox(apps={500}, proxies={77, 88})
+    made = focus_resolver(
+        _sandboxed_entry(), windows=[FakeWindow("Target", pid=500)], wayland=True
+    )
+    made._bus_pid_of[500] = 88
+    assert made.focused() is None
+
+
+def test_an_ordinary_process_is_not_matched_to_a_flatpak_window(sandbox):
+    # Only a bus proxy publishes for somebody else.
+    sandbox(apps={500}, proxies=())
+    made = focus_resolver(
+        _sandboxed_entry(), windows=[FakeWindow("Target", pid=500)], wayland=True
+    )
+    assert made.focused() is None
+
+
+def test_an_ignored_flatpak_terminal_stays_ignored(sandbox):
+    # The recorder's own terminal is ignored by the window's pid, which its
+    # elements never carry.
+    sandbox(apps={500}, proxies={77})
+    made = focus_resolver(
+        _sandboxed_entry(), windows=[FakeWindow("Target", pid=500)], wayland=True
+    )
+    made.ignore_pids = {500}
     assert made.focused() is None
 
 
@@ -4406,8 +4648,8 @@ def test_a_recycled_handle_is_a_new_window_not_a_rename():
 
 
 def test_without_a_pid_a_recycled_handle_stays_undetectable():
-    # No evidence, no verdict: where the backend publishes no pid (kdotool,
-    # COSMIC) a changed title on the same handle still reads as a rename,
+    # No evidence, no verdict: where the backend publishes no pid
+    # (COSMIC) a changed title on the same handle still reads as a rename,
     # which is the old behaviour and the honest one.
     session = FakeSession(window=Handled(1, title="Old - Editor", pid=None))
     made = resolver(session)
@@ -4759,6 +5001,371 @@ def test_a_bare_text_leaf_with_no_list_item_parent_is_left_alone():
     )
     made = DesktopResolver(session=ElementSession(element=text), windows=True)
     assert made.resolve(140, 130).element.role == "text"
+
+
+def _leaf_in(parent, role="label"):
+    """A press on the text UI Automation publishes inside `parent`, resolved."""
+    text = FakeElement(
+        role, "Alpha", pid=1234, parent=parent, actions=("do default action",)
+    )
+    made = DesktopResolver(session=ElementSession(element=text), windows=True)
+    return made.resolve(140, 130).element
+
+
+@pytest.mark.parametrize(
+    ("role", "action"),
+    [
+        ("list item", "select"),
+        ("check box", "toggle"),
+        ("radio button", "select"),
+        ("page tab", "select"),
+        ("tree item", "select"),
+        ("menu item", "invoke"),
+        ("combo box", "expand"),
+    ],
+)
+def test_a_controls_own_caption_is_recorded_as_the_control(role, action):
+    # Measured on Windows 10: WPF and modern WinForms publish each of these
+    # captions as a `label` inside the control, and the hit test answers it.
+    control = FakeElement(
+        role, "Alpha", pid=1234, actions=("do default action", action)
+    )
+    assert _leaf_in(control).role == role
+
+
+def test_a_list_items_cell_need_not_carry_its_name():
+    row = FakeElement("list item", "Row one", pid=1234, actions=("select",))
+    assert _leaf_in(row).name == "Row one"
+
+
+@pytest.mark.parametrize(
+    ("name", "actions"),
+    [
+        # A window or a group header that only shares the name.
+        ("Alpha", ("do default action",)),
+        # A control the text is inside of without being its caption.
+        ("Other", ("do default action", "toggle")),
+        ("", ("do default action", "toggle")),
+    ],
+)
+def test_a_label_that_is_not_a_caption_stays_a_label(name, actions):
+    parent = FakeElement("panel", name, pid=1234, actions=actions)
+    assert _leaf_in(parent).role == "label"
+
+
+def test_a_nameless_label_in_a_nameless_control_stays_a_label():
+    control = FakeElement("panel", "", pid=1234, actions=("toggle",))
+    text = FakeElement(
+        "label", "", pid=1234, parent=control, actions=("do default action",)
+    )
+    made = DesktopResolver(session=ElementSession(element=text), windows=True)
+    assert made.resolve(140, 130).element.role == "label"
+
+
+class DropDownSession(ElementSession):
+    """A combo box on Windows whose open list covers it, as Qt draws one."""
+
+    def __init__(self, between=("list",)):
+        super().__init__()
+        self.box = FakeElement("combo box", "Plan", pid=1234)
+        inside = self.box
+        for role in between:
+            inside = FakeElement(role, "", pid=1234, parent=inside)
+        self.free = FakeElement("list item", "Free", pid=1234, parent=inside)
+        self.pro = FakeElement("list item", "Pro", pid=1234, parent=inside)
+        self.other = FakeElement("push button", "Save", pid=1234)
+        self.rects = {
+            self.box: (120, 120, 60, 24),
+            self.free: (120, 124, 90, 24),
+            self.pro: (120, 148, 90, 24),
+            self.other: (300, 120, 60, 24),
+        }
+        self.element = self.free
+
+    def extents(self, element):
+        return self.rects.get(element)
+
+    def press(self, made, element, x=140, y=130):
+        """The name a press answered with `element` is recorded under."""
+        self.element = element
+        return made.resolve(x, y).element.name
+
+
+@pytest.fixture
+def drop_down():
+    session = DropDownSession()
+    return session, DesktopResolver(session=session, windows=True)
+
+
+@pytest.mark.parametrize("between", [(), ("list",), ("list", "group")])
+def test_the_press_that_opens_a_combo_box_names_the_box(between):
+    # Measured on Windows 10: consumed after Qt or WPF has opened the list, the
+    # press on the box answers the item now lying over it.
+    session = DropDownSession(between)
+    made = DesktopResolver(session=session, windows=True)
+    assert session.press(made, session.free) == "Plan"
+
+
+def test_the_press_after_it_is_the_choice(drop_down):
+    session, made = drop_down
+    assert session.press(made, session.free) == "Plan"
+    assert session.press(made, session.free) == "Free"
+    # The list has closed, so the next press opens it again.
+    assert session.press(made, session.free) == "Plan"
+
+
+def test_an_item_outside_the_box_is_always_a_choice(drop_down):
+    session, made = drop_down
+    assert session.press(made, session.pro, 140, 160) == "Pro"
+    session.press(made, session.free)
+    assert session.press(made, session.pro, 140, 160) == "Pro"
+    assert session.press(made, session.free) == "Plan"
+
+
+def test_a_press_answered_with_the_box_itself_opens_it_too(drop_down):
+    session, made = drop_down
+    assert session.press(made, session.box) == "Plan"
+    assert session.press(made, session.free) == "Free"
+
+
+def test_a_second_press_on_the_box_closes_it(drop_down):
+    session, made = drop_down
+    session.press(made, session.box)
+    session.press(made, session.box)
+    assert session.press(made, session.free) == "Plan"
+
+
+def test_a_press_elsewhere_closes_the_list(drop_down):
+    session, made = drop_down
+    session.press(made, session.free)
+    assert session.press(made, session.other, 310, 130) == "Save"
+    assert session.press(made, session.free) == "Plan"
+
+
+def test_another_combo_box_is_not_the_one_that_is_open(drop_down):
+    # Another box sits somewhere else: two combo boxes never share screen
+    # space, so disjoint rectangles are what "another" looks like.
+    session, made = drop_down
+    session.press(made, session.free)
+    session.rects[session.box] = (120, 300, 60, 24)
+    assert session.press(made, session.free, 140, 310) == "Plan"
+
+
+def test_a_box_whose_rectangle_shifted_is_still_the_one_that_is_open(drop_down):
+    # The extents are re-read live at each press, and WPF slides its list
+    # over the box for a tenth of a second while relayout and DPI rounding
+    # nudge rectangles by pixels -- exact tuple equality renamed the user's
+    # choice to a second click on the box, and the selection vanished from a
+    # script that exited 0. Overlap is what says it is the same box.
+    session, made = drop_down
+    session.press(made, session.free)
+    session.rects[session.box] = (121, 118, 60, 26)
+    assert session.press(made, session.free) == "Free"
+
+
+@pytest.mark.parametrize(
+    ("key", "named"),
+    [
+        ("Escape", "Plan"),
+        ("Return", "Plan"),
+        ("KP_Enter", "Plan"),
+        ("Tab", "Plan"),
+        ("Down", "Free"),
+    ],
+)
+def test_a_key_that_closes_the_list_is_remembered(drop_down, key, named):
+    session, made = drop_down
+    session.press(made, session.free)
+    made.popup_dismissed_by(key)
+    assert session.press(made, session.free) == named
+
+
+def test_a_list_opened_with_a_key_is_chosen_from(drop_down):
+    # F4 or Alt+Down, then the mouse on the item lying over the box.
+    session, made = drop_down
+    made.drop_down_toggled()
+    assert session.press(made, session.free) == "Free"
+    assert session.press(made, session.free) == "Plan"
+
+
+def test_the_same_key_somewhere_else_opens_no_list(drop_down):
+    session, made = drop_down
+    entry = FakeElement("entry", "", pid=1234, parent=session.box)
+    for focused, named in (
+        (session.other, "Plan"),
+        (session.box, "Free"),
+        (entry, "Free"),
+        # focused() answering None is a readable answer -- nothing has
+        # focus -- and nothing unfocused can be the box a toggle key just
+        # opened. Arming on it (as this once did) invented choices: the
+        # next press on any combo box whose list covers it read as a pick.
+        (None, "Plan"),
+    ):
+        session.focused = lambda focused=focused: focused
+        made._open_drop_down = None
+        made.drop_down_toggled()
+        assert session.press(made, session.free) == named
+
+
+def test_an_unreadable_focus_still_arms_the_toggle(drop_down):
+    # A failed read says nothing either way, and losing a real key-opened
+    # choice to a transient read failure is the worse error -- so only this
+    # case keeps the match-anything sentinel.
+    session, made = drop_down
+
+    def raising():
+        raise RuntimeError("focus read failed")
+
+    session.focused = raising
+    made.drop_down_toggled()
+    assert made._open_drop_down is not None
+    assert session.press(made, session.free) == "Free"
+
+
+def test_the_toggle_reads_no_focus_off_windows(drop_down):
+    # The state it arms is read only under `_named_on_windows`, and the
+    # focused-element read costs ~1.2s a key on KWin -- see
+    # `drop_down_toggled`. F4 and Alt+arrows are live keys in Linux editors.
+    session, made = drop_down
+    made.windows = False
+    reads = []
+
+    def counting():
+        reads.append(True)
+        return session.box
+
+    session.focused = counting
+    made.drop_down_toggled()
+    assert reads == []
+    assert made._open_drop_down is None
+
+
+def test_the_same_key_in_a_list_that_is_not_a_combo_boxs_opens_no_list(drop_down):
+    # `Alt+Down` is a no-op in an ordinary list box, so it must not arm the
+    # open-drop-down flag. It did: a bare `list`/`list item` satisfied
+    # `_focus_is_in_a_drop_down` with no combo box anywhere above it, nothing
+    # clears the flag afterwards, and the next press on a real combo box then
+    # answered with the item lying over it -- an item nobody chose, from a list
+    # the replay never opened. The combo box's own list still counts, which is
+    # what the second half of this asserts.
+    session, made = drop_down
+    loose_list = FakeElement("list", "Regions", pid=1234)
+    loose_item = FakeElement("list item", "Norway", pid=1234, parent=loose_list)
+    for focused, named in ((loose_list, "Plan"), (loose_item, "Plan")):
+        session.focused = lambda focused=focused: focused
+        made._open_drop_down = None
+        made.drop_down_toggled()
+        assert session.press(made, session.free) == named
+
+    # The same roles *under* a combo box are its list, and still arm it.
+    session.focused = lambda: session.free
+    made._open_drop_down = None
+    made.drop_down_toggled()
+    assert session.press(made, session.free) == "Free"
+
+
+def test_a_key_reaches_as_deep_for_the_box_as_a_press_does():
+    # The two walks have to agree about how far up a combo box still counts.
+    # `_past_a_drop_down` starts at the item's parent and spends all
+    # `_MAX_POPUP_ANCESTRY` steps on ancestors; the focus walk starts on the
+    # focused element itself, so with the same bound it reached one ancestor
+    # less -- and a box the press would still find was forgotten by the key,
+    # leaving the choosing press to be read as another opener. Seven levels
+    # between item and box is exactly that boundary.
+    between = ("list", "group", "group", "group", "group", "group", "group")
+    session = DropDownSession(between)
+    made = DesktopResolver(session=session, windows=True)
+    session.focused = lambda: session.free
+    made.drop_down_toggled()
+    assert session.press(made, session.free) == "Free"
+
+
+def test_a_press_that_names_nothing_closes_the_list(drop_down):
+    session, made = drop_down
+    for answer in (mock.Mock(return_value=None), mock.Mock(side_effect=OSError)):
+        session.press(made, session.free)
+        with mock.patch.object(session, "element_at", answer):
+            made.resolve(600, 600)
+        assert session.press(made, session.free) == "Plan"
+        made._open_drop_down = None
+
+
+def test_a_hover_that_names_nothing_leaves_the_list_open(drop_down):
+    session, made = drop_down
+    session.press(made, session.free)
+    with mock.patch.object(session, "element_at", return_value=None):
+        made.inspect(600, 600)
+    assert session.press(made, session.free) == "Free"
+
+
+def test_a_key_closes_the_list_a_press_opened(drop_down):
+    session, made = drop_down
+    session.press(made, session.free)
+    made.drop_down_toggled()
+    assert session.press(made, session.free) == "Plan"
+
+
+def test_a_list_opened_with_a_key_is_forgotten_with_a_press_elsewhere(drop_down):
+    session, made = drop_down
+    made.drop_down_toggled()
+    session.press(made, session.other, 310, 130)
+    assert session.press(made, session.free) == "Plan"
+
+
+def test_an_item_of_a_list_that_is_always_showing_is_a_choice():
+    # The rectangles a CBS_SIMPLE combo box reports on Windows 10.
+    session = DropDownSession()
+    session.rects = {
+        session.box: (728, 298, 200, 120),
+        session.free.parent: (728, 319, 200, 95),
+        session.free: (730, 321, 196, 13),
+        session.pro: (730, 334, 196, 13),
+    }
+    made = DesktopResolver(session=session, windows=True)
+    for _ in range(2):
+        assert session.press(made, session.free, 758, 327) == "Free"
+        assert session.press(made, session.pro, 758, 340) == "Pro"
+
+
+def test_a_drop_down_that_fits_inside_its_box_still_names_the_box(drop_down):
+    # One item, so the list laid over the box is no taller than the box is.
+    session, made = drop_down
+    session.rects[session.free] = session.rects[session.free.parent] = (
+        121,
+        122,
+        58,
+        18,
+    )
+    assert session.press(made, session.free) == "Plan"
+    assert session.press(made, session.free) == "Free"
+
+
+def test_a_rest_over_the_box_changes_nothing(drop_down):
+    session, made = drop_down
+    # Before the press, the same answer a press would get.
+    assert made.resolve_hover(140, 130).element.name == "Plan"
+    assert session.press(made, session.free) == "Plan"
+    # With the list open, the item the pointer really rests on.
+    assert made.resolve_hover(140, 130).element.name == "Free"
+    # Nor does passing over something else on the way.
+    session.element = session.other
+    assert made.resolve_hover(310, 130).element.name == "Save"
+    assert session.press(made, session.free) == "Free"
+
+
+def test_a_list_item_in_no_combo_box_keeps_its_name(drop_down):
+    session, made = drop_down
+    alone = FakeElement(
+        "list item", "Alpha", pid=1234, parent=FakeElement("list", "", pid=1234)
+    )
+    session.rects[alone] = (120, 120, 60, 24)
+    assert session.press(made, alone) == "Alpha"
+
+
+def test_the_drop_down_rule_is_windows_only():
+    session = DropDownSession()
+    made = DesktopResolver(session=session, windows=False)
+    assert session.press(made, session.free) == "Free"
 
 
 def test_the_bare_text_leaf_recovery_is_windows_only():

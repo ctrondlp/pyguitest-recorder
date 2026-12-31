@@ -164,6 +164,58 @@ closes the popup, so by then it is usually gone. What this bounds is how long a
 layout can outlive the popup it described: a click on whatever was beneath the
 popup, later, must not be answered with a menu item."""
 
+DROP_DOWN_CLOSE_KEYS = frozenset({"Escape", "Return", "KP_Enter", "Tab"})
+"""Keys that close an open combo box, so the next press on it opens it again --
+see `_past_a_drop_down`. F4 and Alt with an arrow are not among them, since
+they also open one: see `drop_down_toggled`."""
+
+SOME_DROP_DOWN = (None, None)
+"""What `_open_drop_down` holds when a key opened a list and the focus could
+not be read to say whose. No box has it as a key: one with no rectangle is
+never named. Matching *any* box, it is deliberately the last resort --
+`_focused_drop_down` names the box wherever focus can be read, so that a
+list opened by key on one box cannot turn the next press on a different box
+into a choice nobody made."""
+
+
+def _same_drop_down(stored: tuple[Any, Any] | None, key: tuple[Any, Any]) -> bool:
+    """Whether the remembered open list belongs to the box `key` names.
+
+    `SOME_DROP_DOWN` matches anything, and only ever means "a list is open
+    and the focus read that would have named its box failed" -- see
+    `_focused_drop_down`. A concrete identity matches on the pid plus
+    rectangle *overlap*, not tuple equality: the box's extents are re-read
+    live at each press, a relayout or WPF's slide animation shifts them by a
+    pixel between the opening press and the choosing one, and exact equality
+    then renamed the user's choice to a second click on the box. A side with
+    no rectangle (an extents read that failed) matches on the pid alone,
+    because losing the choice is the worse error; two boxes of one process
+    are told apart by their rectangles, which never overlap.
+    """
+    if stored is None:
+        return False
+    if stored == SOME_DROP_DOWN:
+        return True
+    if stored[0] != key[0]:
+        return False
+    ours, theirs = stored[1], key[1]
+    if ours is None or theirs is None:
+        return True
+    return bool(
+        ours[0] < theirs[0] + theirs[2]
+        and theirs[0] < ours[0] + ours[2]
+        and ours[1] < theirs[1] + theirs[3]
+        and theirs[1] < ours[1] + ours[3]
+    )
+
+
+BARE_TEXT_ROLES = frozenset({"text", "label"})
+"""Roles UI Automation gives the text drawn inside a control -- see
+`_past_a_bare_text_leaf`."""
+
+DEFAULT_ACTION_SHIM = "do default action"
+"""The action every MSAA-bridged element publishes, whether or not it has one."""
+
 POPUP_DISMISS_KEYS = frozenset({"Escape"})
 """Keys whose whole job is to close an open popup -- see `popup_dismissed_by`.
 
@@ -700,7 +752,7 @@ class _Identity:
     pyguitest's own `Window` contract says a handle may be reused once a
     window closes, so the cache key alone cannot promise the entry still
     describes the same window. None where the backend publishes no pid
-    (kdotool, COSMIC), where the recycle stays undetectable and the old
+    (COSMIC), where the recycle stays undetectable and the old
     behaviour stands."""
 
 
@@ -814,6 +866,10 @@ class DesktopResolver:
     usually closed, and a closed item has no rectangle."""
     _popup_seen: float = field(default=0.0, init=False)
     """When `_popup_layout` was last seen open, on `_now`'s clock."""
+    _open_drop_down: tuple[Any, Any] | None = field(default=None, init=False)
+    """The combo box the last press opened, as its process and rectangle, or
+    `SOME_DROP_DOWN` -- see `_past_a_drop_down`. Windows only. Not the element
+    itself, because two reads of one control do not compare equal."""
     _spending: bool = field(default=True, init=False)
     """Whether the resolve in progress is a press -- see `resolve_hover`. Carried
     here rather than passed down because `_element` is a seam callers replace,
@@ -872,8 +928,9 @@ class DesktopResolver:
     """Backend window handle -> the pid its accessible frame reports.
 
     The fallback behind `_click_pid` on a window backend that publishes no
-    pid: kdotool (KWin) and COSMIC's toplevel protocol both do, and a click
-    there was therefore nameable by coordinate on neither. AT-SPI's own
+    pid. COSMIC's toplevel protocol is one, and kdotool's was another until
+    pyguitest 0.40.0, so a click there was nameable by coordinate on neither.
+    AT-SPI's own
     `pid` does not come from the window backend -- it is
     `get_process_id()` on the accessible node -- so the tree can answer where
     the compositor will not. **Measured 2026-12-17 on both**: the frame
@@ -893,6 +950,29 @@ class DesktopResolver:
     registers after the first lookup must become nameable, and a transient
     read failure must not become a permanent refusal. The sweep it saves is
     the common success case, which is the expensive one worth saving."""
+    _bus_pid_of: dict[int, int] = field(default_factory=dict, init=False)
+    """A sandboxed application's own pid -> the pid its elements carry.
+
+    A Flatpak application reaches the accessibility bus through an
+    `xdg-dbus-proxy`, and the bus answers for whoever holds the connection:
+    every element of the application carries the *proxy's* pid, while the
+    window belongs to the application's own. Measured on KDE with
+    org.gnome.Calculator from Flathub (window 597758, elements 597751), where
+    comparing the two refused every widget in it. Learned per application
+    from the frame carrying the window's caption, and read through
+    `_publishes` and `_bus_pid`.
+
+    Learned only on Wayland sessions, by the gate in `_resolve_unlocked` --
+    the CHANGELOG scopes the repair there deliberately ("On X11 nothing has
+    changed"): an X11 Flatpak window's `_NET_WM_PID` can be the in-sandbox
+    namespace pid, which `_in_flatpak`'s /proc read cannot even recognize,
+    so an X11 session keeps the plain pid comparison and a sandboxed
+    application's clicks there stay coordinate-named."""
+    _bus_pid_miss_until: dict[int, float] = field(default_factory=dict, init=False)
+    """Application pid -> when another `_learn_bus_pid` walk is worth making.
+
+    `_pid_miss_until`'s shape, for the same per-event cost -- see
+    `_learn_bus_pid`'s docstring."""
     _element_at_scopes: bool = field(default=False, init=False)
     """Whether the session's `element_at` accepts a `pid` scope -- pyguitest
     from the release that added it. Decided once, since the session does not
@@ -1490,6 +1570,8 @@ class DesktopResolver:
         having closed the menu it came from. Keeping the layout is the side
         that leaves the ordinary ways of working a menu intact.
         """
+        if key in DROP_DOWN_CLOSE_KEYS:
+            self._open_drop_down = None
         if key not in POPUP_DISMISS_KEYS or self._menu_owner is None:
             return
         # `_visible_items` reads the live popup, so this is an entry point
@@ -1500,6 +1582,76 @@ class DesktopResolver:
             self._popup_layout, self._popup_seen = shown, _now()
             return
         self._forget_popup()
+
+    def drop_down_toggled(self) -> None:
+        """Note a key that opens a closed combo box and closes an open one.
+
+        With none known to be open it has opened the focused one, so an item
+        pressed next is a choice, even where the list lies over its box. Where
+        the focus is on something else, the key meant something else.
+
+        Windows only, because the state it arms is: `_past_a_drop_down`, its
+        sole reader, runs under `_named_on_windows`. Ungated, every F4 or
+        Alt+arrow on a Linux desktop -- live keys in editors and file
+        managers -- paid a focused-element read plus an ancestry walk under
+        the dispatch lock, the per-key accessibility cost `resolve_keyboard`
+        measures at ~1.2 s on KWin, to maintain state nothing there reads.
+        """
+        if not self._on_windows():
+            return
+        if self._open_drop_down is not None:
+            self._open_drop_down = None
+        else:
+            self._open_drop_down = self._focused_drop_down()
+
+    def _focused_drop_down(self) -> tuple[Any, Any] | None:
+        """The combo box the focus sits in, as `_past_a_drop_down` keys one.
+
+        `(pid, rect)` for the box a readable focus leads to, `None` where
+        focus is readable and leads to no combo box -- including `focused()`
+        answering None, which is a *readable* "nothing has focus", and
+        nothing unfocused can be the box a toggle key just opened -- and
+        `SOME_DROP_DOWN` only where the read itself failed: an unread focus
+        says nothing either way, and losing a real choice to a transient
+        read failure is the error this machine exists to prevent. The
+        wildcard is confined to that case because it matches *any* box, and
+        armed on lesser evidence it turned the next press on an unrelated
+        combo box into a choice nobody made.
+
+        **A combo box has to be in the chain.** A bare `list` or `list item`
+        used to satisfy the old boolean version of this walk on its own, so
+        a list box that is not part of any combo box did too -- and
+        `Alt+Down` is a no-op in one, exactly the "the key meant something
+        else" case the caller's docstring excludes. That armed the
+        open-drop-down flag with focus in an ordinary list box, nothing
+        cleared it, and the next click on a real combo box then resolved to
+        the item lying over it. The walk already climbs the chain, so asking
+        it for the combo box costs nothing.
+
+        `_MAX_POPUP_ANCESTRY` + 1 steps, not `_MAX_POPUP_ANCESTRY`: the first
+        step is the focused element itself, where `_past_a_drop_down`'s walk
+        starts at the item's *parent* and spends all of its steps on
+        ancestors. Matching the click path's reach is the point -- a combo box
+        it would still find, this has to find too, or a list opened by a key
+        at that depth is forgotten and the press that chooses from it is read
+        as another opener. The bound only began to matter with the combo box
+        as the sole affirmative role, since a `list` sits nearer the focus
+        than the box that owns it.
+        """
+        try:
+            with self._dispatching():
+                element = self.session.focused()
+                if element is None:
+                    return None
+                for _ in range(_MAX_POPUP_ANCESTRY + 1):
+                    if element is None:
+                        return None
+                    if element.role == "combo box":
+                        return (element.pid, self._extents(element))
+                    element = element.parent
+        except Exception:  # noqa: BLE001 - an unread focus is no evidence
+            return SOME_DROP_DOWN
+        return None
 
     def _pid_from_tree(self, window: Any) -> int | None:
         """The pid of the accessible frame naming `window`, if exactly one is.
@@ -1655,16 +1807,18 @@ class DesktopResolver:
         # The window's process scopes a native-Wayland coordinate lookup (see
         # `_live_at`); carried as state because `_element` is a replaceable,
         # two-argument seam. None where the window backend publishes no pid.
-        self._click_pid = getattr(window, "pid", None) if window is not None else None
+        owner = getattr(window, "pid", None) if window is not None else None
+        self._click_pid = self._bus_pid(owner)
         if (
-            self._click_pid is None
+            (owner is None or _in_flatpak(owner))
+            and owner not in self._bus_pid_of
             and window is not None
             and self.wayland
             # Nothing consumes the pid unless something will actually read
             # it: the element lookup (`_coordinate_element` scopes by it),
             # or the effect log, whose menu rescue is strictly pid-verified
-            # -- see `AtspiEffectLog.nearest` -- and on the pid-less window
-            # backends (KWin, COSMIC) this recovery is the only pid it can
+            # -- see `AtspiEffectLog.nearest` -- and on a pid-less window
+            # backend (COSMIC's) this recovery is the only pid it can
             # ever be verified against. Without either, a coordinate-only
             # hover would pay for a desktop-wide sweep whose answer is then
             # discarded.
@@ -1673,11 +1827,17 @@ class DesktopResolver:
                 or self.effects is not None
             )
         ):
-            # kdotool and COSMIC publish no pid, which left every click in
-            # those sessions unnameable by coordinate. The accessible tree
+            # COSMIC publishes no pid, which left every click in such a
+            # session unnameable by coordinate. The accessible tree
             # knows it; see `_pid_from_tree` for why only a unique caption
-            # match is accepted and why nothing unread is narrowed past.
-            self._click_pid = self._pid_from_tree(self._live_window)
+            # match is accepted and why nothing unread is narrowed past. A
+            # Flatpak application publishes a pid, but not the one its
+            # elements carry -- see `_bus_pid_of`.
+            if owner is None:
+                self._click_pid = self._pid_from_tree(self._live_window)
+            else:
+                self._learn_bus_pid(self._live_window)
+                self._click_pid = self._bus_pid(owner)
         if (
             window is not None
             and getattr(window, "pid", None) is None
@@ -1753,7 +1913,7 @@ class DesktopResolver:
         Bounded-waits because resolution is live: the press has just happened
         and the toolkit may not have published its reaction yet. Tied to the
         clicked window by the window's own title -- the one key a pid-less
-        window backend (kdotool, COSMIC) leaves to match on.
+        window backend (COSMIC's) leaves to match on.
 
         Two documented assumptions. The title is treated as identifying: two
         windows that share one (two instances of an app) could cross-attribute
@@ -1776,9 +1936,9 @@ class DesktopResolver:
             return None
         title = getattr(window, "title", "") or ""
         # The window's own pid, or the one `_pid_from_tree` recovered for
-        # this very resolve where the window backend publishes none (KWin,
-        # COSMIC) -- either verifies the effect match the same way.
-        pid = getattr(window, "pid", None) or self._click_pid
+        # this very resolve where the window backend publishes none
+        # (COSMIC) -- either verifies the effect match the same way.
+        pid = self._bus_pid(getattr(window, "pid", None)) or self._click_pid
         if not title and not pid:
             return None
         # `time.monotonic()` directly, not the module `_now` seam the tests
@@ -1978,6 +2138,7 @@ class DesktopResolver:
         """
         if self.effects is None or (not title and not pid):
             return None
+        pid = self._bus_pid(pid)
         # Under the pump's lock like every other accessibility read here, and
         # this one is easy to miss: it runs *after* capture has ended, from
         # `Recorder.run`'s post-capture pass, while the effect log is
@@ -2136,8 +2297,8 @@ class DesktopResolver:
             # before any ownership check, which can accept on geometry alone.
             return None
         if window.pid is None:
-            # A window backend with no pid capability (kdotool's KWin UUIDs,
-            # COSMIC's toplevel-info) can never answer ownership by process,
+            # A window backend with no pid capability (COSMIC's
+            # toplevel-info) can never answer ownership by process,
             # and native-Wayland extents are window-relative, so `_belongs`
             # falls to geometry and either rejects nothing (its benefit-of-
             # the-doubt when it cannot compare) or accepts on a coordinate
@@ -2181,7 +2342,7 @@ class DesktopResolver:
                 "to belong to the window (a process id was missing) and its "
                 "geometry did not fit the window"
             )
-        if element.pid != window.pid:
+        if not self._publishes(element.pid, window.pid):
             return (
                 f"the accessible element under this point belonged to another "
                 f"process (pid {element.pid}, not the window's pid {window.pid})"
@@ -2527,32 +2688,49 @@ class DesktopResolver:
         owned = [
             window
             for window in windows
-            if window.pid == element.pid and window.pid not in self.ignore_pids
+            if self._publishes(element.pid, window.pid)
+            and window.pid not in self.ignore_pids
         ]
-        if (
-            not owned
-            and self.wayland
-            and windows
-            and all(window.pid is None for window in windows)
-            and element.pid not in self.ignore_pids
-        ):
+        if not owned and self.wayland and element.pid not in self.ignore_pids:
             # `self.wayland` guards the title match: pid-less window lists are
             # a Wayland-compositor trait, and on any other backend a focused
             # element from a foreign display whose ancestry happens to carry
             # the same title must stay rejected -- title equality does not say
             # which display owns it.
-            # A window backend with no pid capability at all -- kdotool's KWin
-            # UUIDs, COSMIC's toplevel-info -- can never answer ownership by
+            # A window backend with no pid capability at all -- COSMIC's
+            # toplevel-info -- can never answer ownership by
             # process. The element's own ancestry can: the accessible tree
             # names the toplevel it descends from, the same fact `_best_owner`
             # trusts to pick between one process's windows, so ownership is
             # matched on that title instead. The ignore_pids exclusion is kept
             # by asking the element's pid directly, which AT-SPI still knows.
+            #
+            # A Flatpak application's window is matched the same way: it
+            # publishes a pid, but never the one its elements carry (see
+            # `_bus_pid_of`). Two of them sharing the title are two
+            # applications this could be, so neither is taken.
+            pidless = all(window.pid is None for window in windows)
+            proxied = not pidless and _is_bus_proxy(element.pid)
             toplevel = _ancestry_toplevel(element)
             if toplevel:
                 owned = [
-                    window for window in windows if _window_title(window) == toplevel
+                    window
+                    for window in windows
+                    if _window_title(window) == toplevel
+                    and (
+                        pidless
+                        or (
+                            proxied
+                            and _in_flatpak(window.pid)
+                            # One a click has paired already keeps its proxy.
+                            and window.pid not in self._bus_pid_of
+                        )
+                    )
                 ]
+            # An ignored window counts as one of the two, and is never the answer.
+            pids = {window.pid for window in owned}
+            if len(pids) > 1 or not pids.isdisjoint(self.ignore_pids):
+                owned = []
         if owned:
             return self._describe(self._best_owner(owned, element))
         self._warn(
@@ -2744,6 +2922,68 @@ class DesktopResolver:
             return self._same_process(element, window)
         return self._fits(element, window)
 
+    def _bus_pid(self, pid: int | None) -> int | None:
+        """The pid the accessible tree knows the process `pid` by.
+
+        `pid` itself, except for a sandboxed application -- see `_bus_pid_of`.
+        """
+        return None if pid is None else self._bus_pid_of.get(pid, pid)
+
+    def _learn_bus_pid(self, window: Any) -> None:
+        """Find the proxy a sandboxed window's elements are published through.
+
+        The proxy whose application has a toplevel with this window's caption,
+        if exactly one does. Only proxied applications are looked into, so this
+        costs a read of the application list and not the desktop-wide sweep
+        `_pid_from_tree` makes: 5 seconds on the KDE box this was measured on.
+        Anything unread leaves the question open, for the reason given there.
+
+        A learn that settles nothing stands for `_PID_MISS_TTL` seconds, the
+        same miss cache `_pid_from_tree` carries and for the same reason:
+        `_bus_pid_of` holds only successes, so a window whose pairing cannot
+        settle -- its accessible frame named something other than its
+        caption, two proxies matching, the caption shared -- re-ran this walk
+        with its live `session.windows()` read on *every* press and hover,
+        under the dispatch lock the effect-log pump also needs.
+        """
+        owner = window.pid
+        until = self._bus_pid_miss_until.get(owner)
+        if until is not None:
+            if time.monotonic() < until:
+                return
+            del self._bus_pid_miss_until[owner]
+        learned = self._learned_bus_pid(window)
+        if learned is None:
+            self._bus_pid_miss_until[owner] = time.monotonic() + _PID_MISS_TTL
+        else:
+            self._bus_pid_of[owner] = learned
+
+    def _learned_bus_pid(self, window: Any) -> int | None:
+        """One attempt at `_learn_bus_pid`'s question, with no cache."""
+        title = _window_title(window)
+        if not title or self._caption_ambiguous(title):
+            return None
+        found: set[int] = set()
+        try:
+            for application in self.session.root_element().children:
+                pid = application.pid
+                if pid is not None and not _is_bus_proxy(pid):
+                    continue
+                if any(
+                    (child.name or "").strip() == title
+                    for child in application.children
+                ):
+                    if pid is None:
+                        return None
+                    found.add(pid)
+        except Exception:  # noqa: BLE001 - see the docstring: unread, not absent
+            return None
+        return found.pop() if len(found) == 1 else None
+
+    def _publishes(self, element_pid: int | None, window_pid: int | None) -> bool:
+        """Whether an element with one pid can be from a window with the other."""
+        return element_pid == window_pid or element_pid == self._bus_pid(window_pid)
+
     def _same_process(self, element: ElementRef, window: WindowRef) -> bool:
         """Whether the element's process is the window's.
 
@@ -2780,7 +3020,7 @@ class DesktopResolver:
         -- and on a 150% display that is every element from every other
         process on the machine.
         """
-        if element.pid == window.pid:
+        if self._publishes(element.pid, window.pid):
             other = self._other_toplevel_of(element, window)
             if other is not None:
                 self._remember_transient_elsewhere(element, other)
@@ -3000,7 +3240,11 @@ class DesktopResolver:
             if (getattr(window, "title", "") or "").strip() != name:
                 continue
             pid = getattr(window, "pid", None)
-            if element.pid is not None and pid is not None and pid != element.pid:
+            if (
+                element.pid is not None
+                and pid is not None
+                and not self._publishes(element.pid, pid)
+            ):
                 continue
             return window
         return None
@@ -3120,7 +3364,7 @@ class DesktopResolver:
             windows = list(self.session.windows())
         except Exception:  # noqa: BLE001 - a diagnostic must not fail a recording
             return None
-        return next((w for w in windows if w.pid == element.pid), None)
+        return next((w for w in windows if self._publishes(element.pid, w.pid)), None)
 
     def _windows_mismatch(self, element: ElementRef, window: WindowRef) -> bool:
         """Whether an unequal pid on Windows means "same application", or not.
@@ -3597,6 +3841,7 @@ class DesktopResolver:
         try:
             found = self._live_at(x, y, spend=self._spending)
             if found is None:
+                self._forget_drop_down()
                 return None
             element, rect = found
             element = self._refine_disclosure(element, x, y)
@@ -3612,7 +3857,33 @@ class DesktopResolver:
             # had while it was open is what the press landed in.
             return replace(described, extents=rect) if rect is not None else described
         except Exception:  # noqa: BLE001 - a stale tree raises freely
+            self._forget_drop_down()
             return None
+
+    def _forget_drop_down(self) -> None:
+        """Take a press that named nothing as having closed an open list.
+
+        Reached two ways, and the second is deliberate rather than the first
+        one's reach being sloppy: `_live_at` found nothing, or it found
+        something and the read that follows raised. The second discards state
+        `_past_a_drop_down` may have *just* set -- an opening press over a
+        covered box stores its key, and a `_describe_element` that then raises
+        clears it, so the press that chooses from that list is read as another
+        opener and names the box instead of the item. The choice is lost from
+        the recording.
+
+        That is the lesser of the two errors available here, which is why it
+        stands. The read raises when the tree went stale under the pointer,
+        and a list closing is exactly what makes it stale, so the state is as
+        likely wrong as right. Keeping it instead means a press landing after
+        the list has closed is read as a choice, and whatever sits under that
+        point is recorded as an item the user picked -- a generated script that
+        selects something nobody selected, which is the failure this whole
+        drop-down path exists to prevent. Losing a choice degrades to a
+        coordinate; inventing one does not degrade at all.
+        """
+        if self._spending:
+            self._open_drop_down = None
 
     def _live_at(
         self, x: int, y: int, *, spend: bool
@@ -3631,7 +3902,7 @@ class DesktopResolver:
         # is never told its screen position), but a scoped one answers through
         # the window backend that placed the window -- the GNOME Shell
         # extension's geometry on Mutter. A window backend that publishes no pid
-        # (COSMIC's toplevel protocol, kdotool on KWin) leaves `_click_pid`
+        # (COSMIC's toplevel protocol) leaves `_click_pid`
         # None, and the click falls to the effect log as before. Off Wayland,
         # or with no pid or no scope support, the ordinary unscoped call,
         # unchanged.
@@ -3642,10 +3913,7 @@ class DesktopResolver:
         if element is None:
             return None
         if self._on_windows():
-            element = self._past_a_bare_text_leaf(element)
-            if spend:
-                self._remember_windows_popup(element)
-            return element, None
+            return self._named_on_windows(element, x, y, spend=spend), None
         # Not on Windows, where UI Automation hit-tests popups itself and there is
         # nothing to remember: this would be up to `POPUP_WAIT_SECONDS` and a
         # subtree read over UI Automation on every press on a menu, for an answer
@@ -3678,40 +3946,106 @@ class DesktopResolver:
                 return owner, None
         return element, None
 
+    def _named_on_windows(self, element: Any, x: int, y: int, *, spend: bool) -> Any:
+        """What UI Automation's answer at this point is to be named as."""
+        element = self._past_a_bare_text_leaf(element)
+        element = self._past_a_drop_down(element, x, y, spend=spend)
+        if spend:
+            self._remember_windows_popup(element)
+        return element
+
     def _past_a_bare_text_leaf(self, element: Any) -> Any:
-        """The element to name, where the hit test answered with a decorative run.
+        """The control to name, where the hit test answered with its caption.
 
-        A `SysListView32` row in report view publishes two accessibles at the
-        same point: the row itself (role "list item", with a real `invoke` and
-        `select`) and, hit-tested more precisely, the cell's own text (role
-        "text", whose only action is "do default action"). That action is not
-        a real one -- it is the same universal MSAA-bridge fallback
-        `_CLICK_IS_AN_EXPAND` in pyguitest's `uia.py` was written for, and
-        invoking it on this element raises the identical
-        `(-2146233079, ...)` .NET-facility HRESULT, on a plain native control
-        with no .NET anywhere in it. Measured live: `element_at` on the centre
-        of a real "Gamma" row answered the text leaf, not the row, and a
-        recorded click on it generated `gui.element(role=Role.TEXT,
-        name="Gamma").click()` -- a script with no working route at all,
-        since the row's own genuine actions were never named.
+        UI Automation publishes a control's own text as an element inside it,
+        and the hit test goes all the way down to that text. Its only action is
+        "do default action", the shim every MSAA-bridged element carries, and
+        invoking it fails or does nothing, so a click named for the text has no
+        accessible route on replay.
 
-        The signature checked -- role exactly "text", actions exactly
-        `["do default action"]` -- is structural rather than a guess from the
-        failure: a real, clickable text control is an "edit" on Windows, so a
-        "text" role publishing only the one bogus action is never a legitimate
-        target, and nothing here has to invoke anything to find that out.
-        Reaches only up to the immediate parent, and only when that parent is
-        a "list item" -- deliberately as narrow as `_CLICK_IS_AN_EXPAND`, for
-        the same reason: this is the one shape that has been measured, not a
-        general "walk up to something clickable" rule that would also decide
-        the answer for the roles that have not.
+        Measured on Windows: the cell of a `SysListView32` row, and in WPF and
+        modern WinForms the caption of a check box, radio button, tab, list or
+        tree item, menu entry and combo box.
+
+        Two parents are taken, and only an immediate one: a list item, whose
+        cells are named for themselves, and any control with the text's own
+        name that publishes an action of its own. A parent that only shares the
+        name, as a window or a group header does, is not what was clicked.
+
+        A real text field is an `entry` on Windows, so nothing editable
+        matches.
         """
-        if element.role != "text" or element.actions != ["do default action"]:
+        shim_only = element.actions == [DEFAULT_ACTION_SHIM]
+        if element.role not in BARE_TEXT_ROLES or not shim_only:
             return element
         parent = element.parent
-        if parent is not None and parent.role == "list item":
+        if parent is None:
+            return element
+        if parent.role == "list item" or (
+            element.name
+            and parent.name == element.name
+            and any(action != DEFAULT_ACTION_SHIM for action in parent.actions)
+        ):
             return parent
         return element
+
+    def _past_a_drop_down(self, element: Any, x: int, y: int, *, spend: bool) -> Any:
+        """The combo box to name, where its list opened over the point.
+
+        Resolved after the application has reacted, a press that opens a combo
+        box can find the list already covering it: Qt puts the list's first
+        item there for as long as it is open, and WPF slides its items over the
+        box for a tenth of a second. The recording then chose an item nobody
+        chose, from a list the replay had not opened.
+
+        The item leads up to its box, and the box's rectangle holds the point,
+        so the box is what was pressed, unless the press before this one opened
+        it, which makes this the choice. An item outside the rectangle is
+        always a choice, and so is one in a list that is always showing.
+
+        `spend` says whether this is a press. Only a press opens or closes a
+        list, so only one changes what is remembered.
+        """
+        box = element
+        shown = None
+        if element.role == "list item":
+            for _ in range(_MAX_POPUP_ANCESTRY):
+                box = box.parent
+                if box is None or box.role == "combo box":
+                    break
+                if box.role == "list":
+                    shown = box
+        if box is None or box.role != "combo box":
+            if spend:
+                self._open_drop_down = None
+            return element
+        rect = self._extents(box)
+        if shown is not None and self._always_showing(element, shown, rect):
+            if spend:
+                self._open_drop_down = None
+            return element
+        key = (box.pid, rect)
+        opened = _same_drop_down(self._open_drop_down, key)
+        over_the_box = rect is not None and _has_point(rect, x, y)
+        if spend:
+            self._open_drop_down = key if over_the_box and not opened else None
+        return box if over_the_box and not opened else element
+
+    def _always_showing(
+        self, item: Any, shown: Any, box: tuple[int, int, int, int] | None
+    ) -> bool:
+        """Whether this list is a fixed part of its combo box, not a drop-down.
+
+        A `CBS_SIMPLE` box, such as those in the classic Font dialog, draws its
+        list under its entry and counts both in its rectangle. Measured on
+        Windows 10: a list of 95 pixels starting 21 below the top of a box of
+        120. A drop-down laid over its box can fit inside it too, with one item
+        to show, but leaves no row free above itself.
+        """
+        inner, row = self._extents(shown), self._extents(item)
+        if box is None or inner is None or row is None:
+            return False
+        return inner[1] - box[1] >= row[3] and inner[1] + inner[3] <= box[1] + box[3]
 
     def _revealed_popup_owner(self, item: Any) -> Any | None:
         """The control a press landed on, where the popup it opened answered.
@@ -4297,6 +4631,30 @@ def _ancestry(element: Any) -> tuple[tuple[str, str], ...]:
             break
         current = parent
     return tuple(reversed(path))
+
+
+def _in_flatpak(pid: int | None) -> bool:
+    """Whether this process runs inside a Flatpak sandbox.
+
+    Asked the way xdg-desktop-portal asks it: Flatpak puts this file at the
+    root of every sandbox it builds, and nowhere else. False wherever there is
+    no `/proc` to ask, which is every platform Flatpak does not run on.
+    """
+    return pid is not None and os.path.exists(f"/proc/{pid}/root/.flatpak-info")
+
+
+def _is_bus_proxy(pid: int | None) -> bool:
+    """Whether this process is a sandbox's `xdg-dbus-proxy`."""
+    # Guarded like `_in_flatpak` above, not left to f"/proc/None/comm"
+    # raising FileNotFoundError: that worked only by accident of formatting,
+    # and the title-match fallback really does call this with a pid of None.
+    if pid is None:
+        return False
+    try:
+        with open(f"/proc/{pid}/comm", "rb") as comm:
+            return comm.read().strip() == b"xdg-dbus-proxy"
+    except OSError:
+        return False
 
 
 def _ancestry_toplevel(element: ElementRef) -> str:
