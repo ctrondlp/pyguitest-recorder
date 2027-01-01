@@ -249,9 +249,17 @@ def test_a_transient_total_miss_is_retried_and_can_still_resolve(monkeypatch):
 
 
 def test_the_retry_gives_up_after_a_bounded_number_of_attempts(monkeypatch):
+    # Built BEFORE time.sleep is patched, here and in the two retry tests
+    # below: construction runs `ps` for the terminal's own pids, and
+    # subprocess's bounded wait polls the child through time.sleep in a
+    # doubling loop on Python 3.13 and older -- whether any of those
+    # stdlib sleeps land in the list is a race against `ps` exiting, which
+    # CI's slower runners lost often while a dev box won. The lists below
+    # pin what *resolve()* sleeps, so the patch starts there.
+    made = resolver(FakeSession(fail={"window_at", "active_window"}))
     sleeps = []
     monkeypatch.setattr(resolver_module.time, "sleep", sleeps.append)
-    target = resolver(FakeSession(fail={"window_at", "active_window"})).resolve(7, 8)
+    target = made.resolve(7, 8)
     assert target.window is None
     # One initial attempt plus two retries -- not retried forever.
     assert sleeps == [0.05, 0.05]
@@ -3946,9 +3954,9 @@ def test_a_move_over_bare_desktop_does_not_sleep_through_a_retry(monkeypatch):
     # the next will ask anyway: sleeping 50ms twice per move over bare desktop
     # is a tenth of a second each, a recorder that cannot keep up with a hand
     # on the one stretch of screen nothing is drawn.
-    slept = []
-    monkeypatch.setattr(resolver_module.time, "sleep", slept.append)
     made = resolver(FakeSession(fail={"window_at", "active_window"}))
+    slept = []  # patched after construction; see the bounded-attempts test
+    monkeypatch.setattr(resolver_module.time, "sleep", slept.append)
     target = made.resolve_window(7, 8)
     assert slept == []
     assert target.window is None
@@ -3958,9 +3966,9 @@ def test_a_move_over_bare_desktop_does_not_sleep_through_a_retry(monkeypatch):
 def test_a_click_that_finds_no_window_still_waits_and_retries(monkeypatch):
     # The counterpart to the above, so the patience is not lost from the one
     # caller that has a use for it.
-    slept = []
-    monkeypatch.setattr(resolver_module.time, "sleep", slept.append)
     made = resolver(FakeSession(fail={"window_at", "active_window"}))
+    slept = []  # patched after construction; see the bounded-attempts test
+    monkeypatch.setattr(resolver_module.time, "sleep", slept.append)
     made.resolve(7, 8)
     assert slept == [0.05, 0.05]
 
