@@ -1701,7 +1701,7 @@ class DesktopResolver:
             return None
         if not title:
             return None
-        if self._caption_ambiguous(title):
+        if self._caption_ambiguous(title) is not False:
             # Uniqueness in the accessible tree is not uniqueness among the
             # windows. Two toplevels can carry one caption while only one of
             # them publishes a frame, and the sweep would then hand this
@@ -1709,7 +1709,10 @@ class DesktopResolver:
             # handle, so every later lookup is scoped wrong without another
             # sweep to correct it. Same refusal as the two-frame case, for
             # the same reason: a confidently wrong process is worse than the
-            # coordinate the caller falls back to.
+            # coordinate the caller falls back to. A list that could not be
+            # read (None) is held off the same way: "anything unread leaves
+            # uniqueness unresolved", and what would be cached here outlives
+            # the outage.
             self._pid_miss_until[key] = time.monotonic() + _PID_MISS_TTL
             return None
         pid = self._sweep_pid_for_caption(title)
@@ -2731,6 +2734,24 @@ class DesktopResolver:
             pids = {window.pid for window in owned}
             if len(pids) > 1 or not pids.isdisjoint(self.ignore_pids):
                 owned = []
+            elif len(owned) > 1:
+                # One pid -- or none published at all -- over two windows
+                # sharing the caption is still two places the focus could
+                # be, and the title that brought them here cannot split
+                # them; the pid set above collapses to one, so the
+                # two-applications refusal never fired and `_best_owner`'s
+                # title match took the first. The active window can split
+                # them -- whatever holds the keyboard is in front -- and
+                # where it does not name one of them either, neither is
+                # taken, the same rule the process check applies, enforced
+                # per window rather than per pid.
+                active = self._active_window()
+                handle = getattr(active, "handle", None) if active is not None else None
+                owned = [
+                    window
+                    for window in owned
+                    if handle is not None and getattr(window, "handle", None) == handle
+                ]
         if owned:
             return self._describe(self._best_owner(owned, element))
         self._warn(
@@ -2961,7 +2982,12 @@ class DesktopResolver:
     def _learned_bus_pid(self, window: Any) -> int | None:
         """One attempt at `_learn_bus_pid`'s question, with no cache."""
         title = _window_title(window)
-        if not title or self._caption_ambiguous(title):
+        # `is not False` on purpose: an unreadable window list (None) must
+        # not read as "unique". The pairing learned here is cached for the
+        # session in `_bus_pid_of`, and a pairing concluded during a
+        # transient windows() failure was kept after the list recovered and
+        # rejected it -- a retryable miss (the caller's TTL) is the answer.
+        if not title or self._caption_ambiguous(title) is not False:
             return None
         found: set[int] = set()
         try:
@@ -3745,8 +3771,8 @@ class DesktopResolver:
             return f"{window.app_id}\x00{window.title}"
         return window
 
-    def _caption_ambiguous(self, title: str) -> bool:
-        """Whether another open window carries this caption too.
+    def _caption_ambiguous(self, title: str) -> bool | None:
+        """Whether another open window carries this caption too; None unread.
 
         The companion to `_app_id_ambiguous`, asked before a caption is used
         to look a *process* up: `_pid_from_tree` accepts a frame whose name
@@ -3761,17 +3787,22 @@ class DesktopResolver:
         of them, so two is already ambiguous. A live list, for the reason
         that helper gives: the question is what else is open right now.
 
-        Fails open -- a list that cannot be read is not evidence of a second
-        window, and refusing every lookup
-        because the window list is unavailable would lose naming on sessions
-        where it works.
+        None where the list cannot be read at all: unreadable is not
+        evidence of a second window, but it is not evidence of uniqueness
+        either, and both callers *cache* what they conclude -- a process
+        under a window handle, a proxy under a pid -- so a conclusion
+        reached with no list behind it would outlive the outage. A transient
+        windows() failure during a learn cached a proxy pairing the
+        recovered list then rejected, and every later click in the twin
+        window was attributed through it. Both callers treat None as their
+        TTL hold-off: another look later, never a cached guess.
         """
         if self.session is None:
-            return False
+            return None
         try:
             live = self.session.windows()
-        except Exception:  # noqa: BLE001 - unreadable is not ambiguous
-            return False
+        except Exception:  # noqa: BLE001 - unreadable is not an answer
+            return None
         seen = 0
         for other in live:
             try:

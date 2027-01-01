@@ -16,6 +16,23 @@ Hyprland, KDE and GNOME as it already did elsewhere.
 
 ### Fixed
 
+- **Focus in one of two same-captioned windows of one Flatpak application
+  names the right window, or neither.** The two-applications refusal
+  compared processes, and two windows of *one* sandbox share theirs, so
+  the first title match was taken — focus in the second window reported at
+  the first one's position. The active window now splits them (whatever
+  holds the keyboard is in front), and where it names neither, neither is
+  taken — the same rule, enforced per window rather than per pid.
+
+- **A proxy pairing is never learned while the window list is unreadable.**
+  The caption-ambiguity check fails open for *naming*, but the pairing it
+  gates is cached for the session: one concluded during a transient
+  `windows()` failure was kept after the recovered list rejected it, and
+  later clicks and effects were attributed through it. An unreadable list
+  now reads as the same retryable hold-off as an unreadable tree — at the
+  caption-to-process sweep too, whose conclusion is cached under the
+  window's handle and would outlive the outage the same way.
+
 - **A Wayland recording lands its clicks correctly on a desktop that is not at
   the monitor's preferred resolution.** The evdev backend took the first line
   of the DRM connector's `modes` for the current mode; it is the preferred

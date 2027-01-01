@@ -90,6 +90,13 @@ class FakeSession:
         self._geometry = geometry
         self.fail = set(fail)
 
+    def windows(self):
+        # The one window being driven, which is what a real listing holds in
+        # these scenes. `_caption_ambiguous` now tells a readable list from
+        # an unreadable one, so the base fake answers rather than raising --
+        # a test about the unreadable case makes `windows` raise explicitly.
+        return [self.window]
+
     def window_at(self, x, y, screen=0):
         if "window_at" in self.fail:
             raise RuntimeError("no WINDOW_AT_POINT on this backend")
@@ -2542,6 +2549,58 @@ def test_an_unreadable_tree_leaves_the_pairing_open(sandbox):
     assert r._bus_pid_miss_until == {}, "the expired entry was left behind"
 
 
+def test_an_unreadable_window_list_does_not_cache_a_pairing(sandbox):
+    # `_caption_ambiguous` failing open is for *naming*; the pairing learned
+    # here is cached for the session, and one concluded while windows() was
+    # down was kept after the recovered list rejected it. An unreadable list
+    # reads as the same retryable TTL miss an unreadable tree does -- never
+    # as "unique".
+    sandbox(apps={500}, proxies={77})
+    session = SandboxedSession()
+    r = sandbox_resolver(session)
+    live = session.windows
+
+    def down():
+        raise RuntimeError("the compositor went away")
+
+    session.windows = down
+    assert r.resolve(140, 130).element is None
+    assert r._bus_pid_of == {}, "a pairing was cached with no list behind it"
+    session.windows = live
+    for key in list(r._bus_pid_miss_until):
+        r._bus_pid_miss_until[key] = 0.0
+    assert r.resolve(140, 130).element.name == "Save"
+
+
+def test_an_unreadable_window_list_holds_off_the_caption_sweep():
+    # `_pid_from_tree` caches the pid it concludes under the window's
+    # handle, so the same rule holds one layer down: with no list to check
+    # the caption against, uniqueness is unresolved, and the sweep is not
+    # even paid -- the TTL hold-off stands in, exactly as it does for an
+    # ambiguous caption.
+    session = TreePidSession(
+        window=FakeWindow(pid=None, title="Example"),
+        frames=[FakeElement("frame", "Example", pid=4321)],
+    )
+
+    def down():
+        raise RuntimeError("the compositor went away")
+
+    session.windows = down
+    r = DesktopResolver(
+        session=session,
+        elements=True,
+        resolve_windows=True,
+        windows=False,
+        macos=False,
+        wayland=True,
+    )
+    assert r._pid_from_tree(session.window) is None
+    assert session.role_queries == [], "the sweep ran with uniqueness unresolved"
+    assert r._pid_by_handle == {}, "an unresolved caption must cache nothing"
+    assert r._pid_miss_until, "the refusal must stand for the TTL, not per event"
+
+
 class _UnreadableApplication:
     @property
     def pid(self):
@@ -4483,6 +4542,40 @@ def test_a_flatpak_windows_focus_is_owned_by_title(sandbox):
 def test_a_flatpak_elements_focus_is_not_guessed_at(sandbox, windows):
     sandbox(apps={500, 501}, proxies={77})
     made = focus_resolver(_sandboxed_entry(), windows=windows, wayland=True)
+    assert made.focused() is None
+
+
+def test_two_flatpak_windows_of_one_application_resolve_by_the_active_one(sandbox):
+    # One pid over two windows sharing the caption is still two places the
+    # focus could be: the pid set collapses to one entry, so the
+    # two-applications refusal never fired and the first title match was
+    # taken -- focus in the second window was reported at the first one.
+    # The active window splits them: whatever holds the keyboard is in
+    # front.
+    sandbox(apps={500}, proxies={77})
+    first = FakeWindow("Target", pid=500)
+    second = FakeWindow("Target", pid=500)
+    first.handle, second.handle = "w-1", "w-2"
+    made = focus_resolver(_sandboxed_entry(), windows=[first, second], wayland=True)
+    made.session.active_window = lambda: second
+    described = []
+    original = made._describe
+    made._describe = lambda window: (described.append(window), original(window))[1]
+    assert made.focused() is not None
+    assert described == [second]
+
+
+def test_two_flatpak_windows_unresolved_by_the_active_one_name_neither(sandbox):
+    # The same rule the process check applies, per window: where the active
+    # window does not name one of the two either, neither is taken.
+    sandbox(apps={500}, proxies={77})
+    first = FakeWindow("Target", pid=500)
+    second = FakeWindow("Target", pid=500)
+    first.handle, second.handle = "w-1", "w-2"
+    elsewhere = FakeWindow("Other", pid=42)
+    elsewhere.handle = "w-3"
+    made = focus_resolver(_sandboxed_entry(), windows=[first, second], wayland=True)
+    made.session.active_window = lambda: elsewhere
     assert made.focused() is None
 
 
