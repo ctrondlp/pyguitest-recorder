@@ -15,16 +15,32 @@
 screen = 0
 backend = "auto"          # "auto", "xrecord", "win32", "macos" or "wayland".
                           # "auto" picks the platform's own backend: win32 on
-                          # Windows, macos on macOS, xrecord everywhere else --
-                          # including a Mac running XQuartz, where naming
-                          # "xrecord" is how you ask for the X server instead of
-                          # the desktop. On a session with no reachable X server
-                          # at all, "auto" falls back to "wayland" (evdev below
-                          # the compositor), so one file serves every machine;
-                          # that backend needs read access to /dev/input (the
-                          # "input" group, or a udev ACL) and the [wayland]
-                          # extra installed, and never engages when `display`
-                          # is set -- that asks for an X server by name.
+                          # Windows, macos on macOS -- including a Mac running
+                          # XQuartz, where naming "xrecord" is how you ask for
+                          # the X server instead of the desktop. On Linux and
+                          # the BSDs it is xrecord where the session genuinely
+                          # is X11. On a Linux Wayland session whose X server
+                          # is XWayland, "auto" declines xrecord -- it records
+                          # only the X clients' input there, which on a
+                          # native-Wayland desktop is usually nothing at all
+                          # -- and picks "wayland" (evdev below the
+                          # compositor) instead, provided /dev/input can be
+                          # read and an absolute pointer device can say where
+                          # the cursor is; without both it stays on xrecord,
+                          # whose coordinate is real where a tracked one is a
+                          # guess. A real X server inside a Wayland session,
+                          # such as a nested Xephyr, stays on xrecord too. A
+                          # Linux Wayland session with no X server at all
+                          # reaches "wayland" as well, so one file serves
+                          # every machine. That backend reads the whole machine's
+                          # input, every window, from every keyboard and
+                          # pointer it has access to; it needs read access to
+                          # /dev/input (the "input" group, or a udev ACL) and
+                          # the [wayland] extra installed, is Linux only, and
+                          # never engages when `display` is
+                          # set -- that asks for an X server by name. Naming
+                          # "xrecord" on a Wayland session is how you record
+                          # just the XWayland clients through the X server.
 # Both of these are chords: "Escape", "ctrl+Escape", "ctrl+shift+F1". They
 # match exactly, so binding ctrl+F1 leaves ctrl+shift+F1 to the application.
 stop_key = "Escape"       # key that ends a recording

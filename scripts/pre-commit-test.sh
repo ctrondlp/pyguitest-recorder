@@ -92,6 +92,7 @@ CHECKS=(
 # failure; `needs` is what to name in the SKIP line.
 FULL_CHECKS=(
     "build|check_build|needs_build|the build and twine packages"
+    "floorpy|check_floorpy|needs_uv|uv (for the floor-interpreter suite)"
 )
 
 # ---------------------------------------------------------------- arguments
@@ -221,6 +222,42 @@ needs_coverage() { "$PYTHON" -c 'import coverage, evdev' 2>/dev/null; }
 # shellcheck disable=SC2329 # invoked by name from the FULL_CHECKS table
 needs_build() { "$PYTHON" -c 'import build, twine' 2>/dev/null; }
 
+# shellcheck disable=SC2329 # invoked by name from the FULL_CHECKS table
+needs_uv() { command -v uv >/dev/null 2>&1; }
+
+# The suite once more, on the floor interpreter against the pyguitest PyPI
+# resolves today, with no display in the environment -- which is what CI's
+# `tests` matrix actually runs and the dev box never does. The gap this
+# closes is the recurring green-here-red-there shape: stdlib behavior that
+# differs between the floor and the dev interpreter (the measured one:
+# subprocess's bounded wait polls the child through time.sleep up to 3.13,
+# so a global sleep patch races `ps` exiting), and a pyguitest published
+# between the last local run and the push. One leg rather than a matrix,
+# because the floor is where the differences accumulate; uv's cache makes
+# the repeat runs cheap. The floor version is read off `requires-python`
+# so this cannot drift from pyproject.toml.
+# shellcheck disable=SC2329 # invoked by name from the FULL_CHECKS table
+check_floorpy() {
+    local venv floor status=0
+    floor="$(sed -n 's/^requires-python *= *">=\([0-9.]*\)".*/\1/p' \
+        "$ROOT/pyproject.toml")"
+    if [[ -z $floor ]]; then
+        echo "could not read requires-python from pyproject.toml"
+        return 1
+    fi
+    venv="$(mktemp -d "${TMPDIR:-/tmp}/recorder-floorpy.XXXXXX")" || return 1
+    (
+        set -e
+        uv venv --quiet --python "$floor" "$venv/env"
+        VIRTUAL_ENV="$venv/env" uv pip install --quiet pytest -e "$ROOT"
+        env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+            "$venv/env/bin/python" -m pytest -q "$ROOT/tests"
+    )
+    status=$?
+    rm -rf "$venv"
+    return "$status"
+}
+
 # CI's build job, minus the artifact upload. Everything happens in a temporary
 # directory rather than in dist/, so a release artifact already sitting in the
 # tree is neither clobbered nor mistaken for this run's output.
@@ -245,7 +282,17 @@ check_build() {
         tagged=""
         if command -v git >/dev/null &&
             tag="$(git -C "$ROOT" describe --exact-match --tags HEAD 2>/dev/null)"; then
-            [[ $tag == v* ]] && tagged="$tag"
+            # Only when the tree is clean does HEAD's tag describe what was
+            # just built. Preparing the next release leaves the version bumped
+            # and uncommitted on top of the previous release's tag, which is
+            # the normal state here and is not a mismatch -- the artifact
+            # describes the working tree, which HEAD's tag does not claim to.
+            # CI, which is what this check is for, always builds a clean
+            # checkout.
+            if [[ $tag == v* ]] &&
+                [[ -z "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+                tagged="$tag"
+            fi
         fi
         if [[ $tagged ]]; then
             built="$(cd "$dist" && printf '%s' pyguitest_recorder-*.tar.gz)"

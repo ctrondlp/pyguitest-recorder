@@ -9,6 +9,7 @@ that specific recording.
 - [Nothing was captured at all](#nothing-was-captured-at-all)
 - [On Windows, one window records nothing](#on-windows-one-window-records-nothing)
 - [The recording stopped when I did not mean it to](#the-recording-stopped-when-i-did-not-mean-it-to)
+- [Pressing the stop key does not seem to stop it](#pressing-the-stop-key-does-not-seem-to-stop-it)
 - [Text I typed came out as `SECRET_1`](#text-i-typed-came-out-as-secret_1)
 - [I killed the recorder and lost the recording](#i-killed-the-recorder-and-lost-the-recording)
 - [A coordinate click replays a title bar too high on GNOME](#a-coordinate-click-replays-a-title-bar-too-high-on-gnome)
@@ -122,23 +123,40 @@ Two further causes worth knowing, both of which look identical from here:
 
 ## Nothing was captured at all
 
-**Are you on Wayland?** The default Linux backend is XRecord, which reaches
-XWayland clients and nothing else — recording a native Wayland application
-through it produces nothing, and
+**Are you recording through XRecord on Wayland?** XRecord reaches XWayland
+clients and nothing else — recording a native Wayland application through it
+produces nothing, and
 [developers/architecture.md](developers/architecture.md#wayland-capture-evdev-not-a-compositor-protocol)
 explains why that is a property of the platform rather than a missing feature.
 What closes it is the experimental `wayland` backend, which reads the kernel's
-input devices *below* the compositor instead; `backend = "auto"` falls back to
-it on a session that is actually Wayland with no reachable X server. It needs
-the `[wayland]` extra and read access to `/dev/input` — see
-[getting-started.md](getting-started.md#recording-on-wayland-experimental) for
-the setup and the privacy consequences of granting that.
+input devices *below* the compositor instead, and since 0.27.0
+`backend = "auto"` chooses it on a Linux session running XWayland too, because
+recording the X clients alone is exactly the empty capture this section is
+about — not only where no X server is reachable at all.
 
-If you are staying on the default backend, check which kind the application
-under test actually is: in a GNOME Wayland session, some applications are
-native Wayland and some are XWayland, and they look identical on screen.
+It can only choose it where it would work, though, and with XWayland running
+`auto` otherwise falls back to XRecord — so an empty recording under `auto`
+can still be this blind spot. The `Capture:` line in the generated script's
+header names the backend. If it was XRecord, one of these was missing:
 
-**Is `python-xlib` installed?** On Linux and the BSDs, the default backend
+- the `[wayland]` extra and read access to `/dev/input` — see
+  [getting-started.md](getting-started.md#recording-on-wayland-experimental)
+  for the setup and the privacy consequences of granting that;
+- an absolute pointer device. A mouse or touchpad does not say where the
+  cursor is, so with nothing else attached `auto` keeps XRecord, whose click
+  positions are real. `--backend wayland` records the native clients anyway,
+  with a position that is tracked rather than read.
+
+XRecord is also what captures when you named `--backend xrecord`, when you set
+`display`, which asks for an X server by name, and under any release older than
+0.27.0, whose `auto` still preferred the X server.
+
+If you are recording through `xrecord` on a Wayland session, check which kind
+the application under test actually is: in a GNOME Wayland session, some
+applications are native Wayland and some are XWayland, and they look identical
+on screen.
+
+**Is `python-xlib` installed?** On an X11 session, the `xrecord` backend
 needs the `x11` extra: `pip install 'pyguitest-recorder[x11]'`. (The `wayland`
 backend needs the `wayland` extra instead.)
 
@@ -186,12 +204,16 @@ run; slower than that, the first press is handed on as a keystroke and the
 count restarts. Recording now prints `Escape (1/2) — press again within
 2s to stop.` the moment the first press registers, precisely so there is no
 need to guess whether it was seen. If it is still happening with presses
-close together in time, check what has focus: under the default Linux backend
-(XRecord) a press landing on a genuinely native-Wayland surface (no XWayland
-presence at all) never reaches the recorder in the first place — see
-`docs/developers/architecture.md#wayland-capture-evdev-not-a-compositor-protocol`. The
-`wayland` backend has no such blind spot: it reads below the compositor, so
-the stop chord is seen wherever focus happens to be.
+close together in time, check which backend is capturing — the recording's
+header says. Under `xrecord` on a Wayland session — chosen by name with
+`--backend xrecord`, by setting `display`, or by an `auto` that could not use
+the `wayland` backend ([why](#nothing-was-captured-at-all)) — a press landing on a genuinely
+native-Wayland surface never reaches the recorder in the first place — see
+`docs/developers/architecture.md#wayland-capture-evdev-not-a-compositor-protocol`.
+A genuine X11 session has no such surface to lose the press to, and the
+`wayland` backend has
+no such blind spot either: it reads below the compositor, so the stop chord
+is seen wherever focus happens to be.
 
 **A chord with a modifier used to be unstoppable by the obvious gesture —
 fixed in 0.9.1.** Pressing `ctrl+F12` twice as two separate chords puts a
@@ -212,8 +234,10 @@ whole group and `{KEY N}` repeats within it, rather than
 recording left open keeps capturing everything, from every window, in
 plaintext — including an unrelated window someone types into while you are
 working out why the stop key did not take. `--regenerate <session>.json --to
-<seconds>` trims the tail afterwards, but the session file still holds what
-was captured.
+<seconds>` trims the tail off the script afterwards. Add `--save-session
+<trimmed>.json` to write a trimmed recording as well; it cannot be the input
+itself — a recording is never scrubbed in place — and the original still
+holds everything that was captured until you delete it.
 
 ## Text I typed came out as `SECRET_1`
 
@@ -419,7 +443,7 @@ the generated script to the coordinate pair the recording carries —
 for a click that has no element at all — or act on the control as above.
 
 **With an `AttributeError` on `gui.something`**, your installed pyguitest is
-older than the recording expects. **pyguitest 0.39.0 or newer is required
+older than the recording expects. **pyguitest 0.40.0 or newer is required
 outright** — the floor the generated code is verified against. Generated scripts
 may call `Element.expand()`/`.collapse()` or read `.selectable` directly
 (0.12.0), call the `expect_` family as `Session` methods (0.9.0 and later),

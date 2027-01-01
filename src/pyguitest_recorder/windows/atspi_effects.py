@@ -149,7 +149,7 @@ class AtspiEffect:
     toplevel: str
     """The name of the window-role ancestor, used to tie the effect to the
     window a click landed in -- the one match available when the window
-    backend (kdotool, COSMIC) publishes no pid to match on."""
+    backend (COSMIC's) publishes no pid to match on."""
 
     selectable: bool = False
     """Whether this effect was a *selection* state change rather than a focus

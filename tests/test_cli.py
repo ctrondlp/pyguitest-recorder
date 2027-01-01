@@ -461,6 +461,184 @@ def test_regenerate_writes_to_stdout_without_output(saved, tmp_path, capsys):
     assert "import pyguitest" in capsys.readouterr().out
 
 
+class TestSaveSessionUnderRegenerate:
+    """`--save-session` persists a trim, instead of being silently ignored.
+
+    `_regenerate` hardcoded `save_session=False`, so a trim could not be
+    written anywhere at all: the privacy-relevant tail stayed in the only
+    session file, while the long-recording reminder was advertising
+    `--regenerate --to` as the remedy and `_emit`'s own rationale said
+    trimming exists so the recording is fixed once. The one destination that
+    stays refused is the input itself -- a recording is never scrubbed in
+    place.
+    """
+
+    def _regenerate(self, source, tmp_path, *extra):
+        return main(
+            [
+                "--regenerate",
+                str(source),
+                "-o",
+                str(tmp_path / "script.py"),
+                "--config",
+                str(_empty(tmp_path)),
+                *extra,
+            ]
+        )
+
+    def test_the_trimmed_copy_is_written_and_reflects_the_trim(
+        self, multi_saved, tmp_path
+    ):
+        dest = tmp_path / "trimmed.json"
+        code = self._regenerate(
+            multi_saved, tmp_path, "--to", "10", "--save-session", str(dest)
+        )
+        assert code == 0
+        loaded = Recording.load(dest)
+        # The fixture's clicks sit at 0, 5, 9 and 12 seconds; --to 10 drops
+        # the last, and the saved copy has to match what the script was
+        # generated from, not what was read in.
+        assert [event.timestamp for event in loaded.events] == [0.0, 5.0, 9.0]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_the_trimmed_copy_is_owner_only_like_any_session_file(
+        self, multi_saved, tmp_path
+    ):
+        # The same `Recording.save` tempfile-and-rename path the record path
+        # uses, 0600 included: the copy holds the same typed text the
+        # original does.
+        dest = tmp_path / "trimmed.json"
+        self._regenerate(
+            multi_saved, tmp_path, "--to", "10", "--save-session", str(dest)
+        )
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+
+    def test_the_input_path_is_refused_with_the_input_untouched(
+        self, multi_saved, tmp_path, capsys
+    ):
+        before = multi_saved.read_bytes()
+        code = self._regenerate(
+            multi_saved, tmp_path, "--to", "10", "--save-session", str(multi_saved)
+        )
+        assert code == 2
+        assert "--save-session" in capsys.readouterr().err
+        assert multi_saved.read_bytes() == before
+        # Refused before anything ran: no script either.
+        assert not (tmp_path / "script.py").exists()
+
+    def test_the_input_is_recognized_through_a_different_spelling(
+        self, multi_saved, tmp_path, capsys
+    ):
+        # Compared through realpath, not as text: `a/../multi.json` is the
+        # same file wearing a different path.
+        dodged = tmp_path / "a" / ".." / multi_saved.name
+        before = multi_saved.read_bytes()
+        code = self._regenerate(
+            multi_saved, tmp_path, "--to", "10", "--save-session", str(dodged)
+        )
+        assert code == 2
+        assert multi_saved.read_bytes() == before
+
+    def test_the_input_is_recognized_where_only_the_file_system_can_tell(
+        self, multi_saved, tmp_path, capsys
+    ):
+        # On a case-insensitive volume `MULTI.json` is `multi.json`, and
+        # `realpath` keeps both spellings, so only `samefile` can say so. A
+        # hard link is two such names on any file system.
+        other = tmp_path / "other-name.json"
+        os.link(multi_saved, other)
+        code = self._regenerate(
+            multi_saved, tmp_path, "--to", "10", "--save-session", str(other)
+        )
+        assert code == 2
+        assert "--save-session" in capsys.readouterr().err
+        assert not (tmp_path / "script.py").exists()
+
+    def test_an_empty_save_session_path_is_refused(self, multi_saved, tmp_path, capsys):
+        # `--save-session "$DEST"` with $DEST unset: the flag is gated on
+        # `is not None` while every consumer tests truthiness, so this passed
+        # every refusal, exited 0, and silently persisted nothing -- the
+        # privacy-relevant tail the flag exists to scrub stayed in the only
+        # session file with no indication the save was skipped.
+        code = self._regenerate(
+            multi_saved, tmp_path, "--to", "10", "--save-session", ""
+        )
+        assert code == 2
+        assert "empty path" in capsys.readouterr().err
+        assert not (tmp_path / "script.py").exists()
+
+    def test_case_variant_spellings_are_one_file_on_macos(
+        self, multi_saved, tmp_path, monkeypatch
+    ):
+        # Neither file exists yet, so `samefile` cannot answer and POSIX
+        # `normcase` is the identity -- on the default case-insensitive APFS
+        # the session was written first and the script `os.replace`d onto the
+        # same inode under the other spelling, destroying the just-captured
+        # recording while the run reported both files written.
+        from pyguitest_recorder import cli
+
+        monkeypatch.setattr(cli.sys, "platform", "darwin")
+        assert cli._is_same_file(str(tmp_path / "Run.py"), str(tmp_path / "RUN.PY"))
+        assert not cli._is_same_file(
+            str(tmp_path / "run.py"), str(tmp_path / "other.py")
+        )
+
+    def test_a_script_aimed_at_the_input_is_refused(
+        self, multi_saved, tmp_path, capsys
+    ):
+        # `-o` is written last and exits 0, so the only copy of the recording
+        # became a Python file with nothing said.
+        before = multi_saved.read_bytes()
+        code = self._regenerate(multi_saved, tmp_path, "-o", str(multi_saved))
+        assert code == 2
+        assert "--output" in capsys.readouterr().err
+        assert multi_saved.read_bytes() == before
+
+    def test_one_path_for_the_script_and_the_session_is_refused(
+        self, multi_saved, tmp_path, capsys
+    ):
+        both = tmp_path / "both.json"
+        code = self._regenerate(
+            multi_saved, tmp_path, "-o", str(both), "--save-session", str(both)
+        )
+        assert code == 2
+        err = capsys.readouterr().err
+        assert "--output" in err and "--save-session" in err
+        assert not both.exists()
+
+    def test_without_the_flag_a_regenerate_still_writes_no_session_file(
+        self, multi_saved, tmp_path
+    ):
+        code = self._regenerate(multi_saved, tmp_path, "--to", "10")
+        assert code == 0
+        written = {p.name for p in tmp_path.rglob("*.json")}
+        assert written == {multi_saved.name}
+
+    def test_a_config_session_file_does_not_make_a_regenerate_write_one(
+        self, multi_saved, tmp_path
+    ):
+        # The config key means "save every recording I make" on the capture
+        # path; honored here, every regenerate would silently rewrite
+        # whatever file it names -- a trim of one recording clobbering the
+        # saved copy of another. Only the command-line flag opts a
+        # regenerate in.
+        stray = tmp_path / "stray.json"
+        config = tmp_path / "with-session.toml"
+        config.write_text(f"[output]\nsession_file = '{stray.as_posix()}'\n")
+        code = main(
+            [
+                "--regenerate",
+                str(multi_saved),
+                "-o",
+                str(tmp_path / "script.py"),
+                "--config",
+                str(config),
+            ]
+        )
+        assert code == 0
+        assert not stray.exists()
+
+
 class _Stdout:
     """A stdout with a text layer over a byte buffer, as a redirected one has.
 
@@ -1545,8 +1723,8 @@ def test_saving_a_recording_says_what_the_file_holds(tmp_path, window, capsys):
     Redaction is applied by the generator, so the events in the file carry
     the text that was typed even when the script withheld it -- and the
     only thing said at the moment the file appeared was "Recording saved
-    to X". `_emit` directly, not `--regenerate`: that path passes
-    `save_session=False` and writes no session file at all.
+    to X". `_emit` directly, not `--regenerate`: that path only writes a
+    session file when `--save-session` asks for one.
     """
     from pyguitest_recorder import cli
 
@@ -1864,6 +2042,72 @@ class TestDoctorOnWindows:
         out = capsys.readouterr().out
         assert "display:           n/a (Windows has no X display)" in out
         assert "elevation:" in out
+
+
+class TestDoctorHonorsAnExplicitDisplay:
+    """The `display:` row reports the server a recording would actually use.
+
+    `_doctor` described the ambient environment unconditionally, so
+    `--doctor --display :7` printed the shell's own `$DISPLAY` -- the doctor
+    contradicting the flag it was invoked with, for exactly the run where the
+    flag matters. The capture backend is pinned unavailable so nothing here
+    depends on what the host running the tests offers, and the XWayland probe
+    is answered without a server to ask.
+    """
+
+    def _doctor_output(self, monkeypatch, tmp_path, capsys, *flags):
+        from types import SimpleNamespace
+
+        from pyguitest_recorder import cli
+        from pyguitest_recorder import recorder as recorder_module
+        from pyguitest_recorder.backends.base import CaptureUnavailable
+
+        def refuse(_settings):
+            raise CaptureUnavailable("pinned unavailable for this test")
+
+        # macOS has no X display to report, whatever $DISPLAY says.
+        monkeypatch.setattr(recorder_module.sys, "platform", "linux")
+        monkeypatch.setattr(cli, "choose_backend", refuse)
+        monkeypatch.setattr(
+            recorder_module, "_is_xwayland_display", lambda _display: None
+        )
+        import pyguitest
+
+        monkeypatch.setattr(
+            pyguitest,
+            "detect",
+            lambda *_a, **_k: SimpleNamespace(
+                session_type="SessionType.X11", compositor="", desktop=""
+            ),
+        )
+        main(["--doctor", *flags, "--config", str(_empty(tmp_path))])
+        return capsys.readouterr().out
+
+    def test_an_explicit_display_is_the_one_reported(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        monkeypatch.setenv("DISPLAY", ":0")
+        out = self._doctor_output(monkeypatch, tmp_path, capsys, "--display", ":7")
+        assert "display:           :7" in out
+        assert "display:           :0" not in out
+
+    def test_without_the_flag_the_ambient_display_still_reports(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        monkeypatch.setenv("DISPLAY", ":0")
+        out = self._doctor_output(monkeypatch, tmp_path, capsys)
+        assert "display:           :0" in out
+
+
+def test_every_flag_carries_a_help_string():
+    """`--debug` sat in `--help` with no text at all, the only flag that did.
+
+    A flag with no help line is indistinguishable from one that does nothing,
+    and nothing else holds the parser to explaining itself -- so the check is
+    over every action rather than the one that was caught missing.
+    """
+    for action in build_parser()._actions:
+        assert action.help, f"{action.option_strings} has no help string"
 
 
 def test_help_names_the_three_modes():
@@ -2217,10 +2461,26 @@ class TestTheOutputPathIsCheckedBeforeRecording:
         with pytest.raises(ConfigError, match="--save-session"):
             _validate_writable_outputs(settings)
 
+    def test_one_path_for_both_is_refused_before_anything_is_captured(self, tmp_path):
+        # Neither file exists yet on this path, so the names have to settle it.
+        from pyguitest_recorder.cli import _validate_writable_outputs
+        from pyguitest_recorder.config import ConfigError
+
+        settings = Settings(
+            output=str(tmp_path / "take.json"),
+            session_file=str(tmp_path / "." / "sub" / ".." / "take.json"),
+        )
+        (tmp_path / "sub").mkdir()
+        with pytest.raises(ConfigError, match="same file"):
+            _validate_writable_outputs(settings)
+        # A regenerate that saves no session writes only the one of them.
+        _validate_writable_outputs(settings, session_file=False)
+
     def test_the_session_file_is_not_checked_on_a_regenerate(self, tmp_path):
-        # `_regenerate` passes `save_session=False`, so no session file is
-        # ever written there -- checking it refused a regenerate whose script
-        # destination was perfectly writable.
+        # A regenerate writes a session file only when `--save-session` asks
+        # for one (main passes `session_file=` accordingly); without the
+        # flag, checking the config's `session_file` refused a regenerate
+        # whose script destination was perfectly writable.
         from pyguitest_recorder.cli import _validate_writable_outputs
 
         settings = Settings(

@@ -107,7 +107,10 @@ class StopKey:
     """How many times it must be pressed in a row. Two by default, because a
     single Escape belongs to the application being recorded. A 0 or a negative
     is read as one: a stop key that can never be pressed enough to stop is not
-    a setting anybody wants."""
+    a setting anybody wants. `Settings` refuses those values by name before a
+    recording starts, so the clamp here is a backstop for a recognizer built
+    directly, not the way configuration is answered -- see
+    `Settings._validate_stop_key_numbers`."""
 
     interval: float = 2.0
     """Seconds within which those presses must arrive to be one run."""

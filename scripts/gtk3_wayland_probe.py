@@ -4,8 +4,11 @@ The GTK3 counterpart of `win32_probe_window.py` and `macos_probe_window.py`:
 real toolkit controls whose accessibility comes for free, each action with a
 consequence the check can read back. A labeled entry, a button that proves
 its click (the status label flips to 'clicked'), and a menubar menu whose
-one item retitles the window ('-DONE') -- the only state change a Wayland
-session lets an outside observer confirm without a coordinate.
+first item retitles the window ('-DONE') -- the only state change a Wayland
+session lets an outside observer confirm without a coordinate. The items
+below it do nothing but make the menu taller than the menu bar: a hit test
+that mistakes the popup's coordinates for the window's then names an item
+for the click on the opener, which a one-item menu is too short to show.
 
 GTK3 rather than GTK4, measured: GTK4's zenity emits no AT-SPI events at
 all on COSMIC and GNOME (a bare gi listener sees nothing), while GTK3's
@@ -42,6 +45,8 @@ def main() -> int:
     do_thing = Gtk.MenuItem(label="Do Thing")
     do_thing.connect("activate", lambda *_: window.set_title(options.title + "-DONE"))
     menu.append(do_thing)
+    for number in range(2, 9):
+        menu.append(Gtk.MenuItem(label=f"Spare {number}"))
     actions.set_submenu(menu)
     bar.append(actions)
 

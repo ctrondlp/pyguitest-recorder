@@ -9,25 +9,30 @@ the end, which is what turns "renders and validates" into "does what it says":
 a script can validate clean and still do the wrong thing, and until the replay
 step every X11 replay to date had been run by hand.
 
-It runs against a **private, throwaway X server**, never the desktop you are
-sitting in front of. XRecord sees every application's keystrokes, so pointing
-this at a real session would capture whatever else you happened to type.
+By default it runs against a **private, throwaway X server**, not the desktop
+you are sitting in front of. XRecord sees every application's keystrokes, so a
+run on a real session captures whatever else is typed while it lasts, and
+drives that desktop's pointer and keyboard.
 
     scripts/live-capture-check.py              # start Xvfb, run, tear down
     scripts/live-capture-check.py --display :5 # use a server already running
+    scripts/live-capture-check.py --display :0 # a test machine's own desktop
     scripts/live-capture-check.py --record-motion   # the costly setting too
 
-Xvfb is the requirement (`xorg-x11-server-Xvfb` on Fedora, `xvfb` on Debian).
-A rootless XWayland is *not* a substitute: the compositor owns the pointer
-there, so XTEST cannot inject and there is no input to record. That is worth
-knowing rather than working around -- it is the same wall the recorder itself
-hits, from the other side.
+Only the private server needs Xvfb (`xorg-x11-server-Xvfb` on Fedora, `xvfb`
+on Debian). `--display` needs none, and on a machine kept for testing it is
+the better check: a real window manager, and the desktop's own accessibility
+bus. A rootless XWayland is *not* a substitute for either: the compositor owns
+the pointer there, so XTEST cannot inject and there is no input to record.
+That is worth knowing rather than working around -- it is the same wall the
+recorder itself hits, from the other side.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import os
 import shutil
 import subprocess
@@ -60,7 +65,7 @@ TYPED_TEXT = "Ada"
 
 Which *entry* receives it is the scene's business and is not named here: an
 earlier version of this check asserted on a `Name` field until a run showed
-the recorded scenario leaves its text in `Second` instead, so naming the
+the scenario of the time left its text in `Second` instead, so naming the
 field up front made the check wrong about a replay that was right.
 """
 
@@ -97,6 +102,39 @@ INNER = "PYGUITEST_RECORDER_CHECK_INNER"
 OWN_RUNTIME = "PYGUITEST_RECORDER_CHECK_OWN_RUNTIME"
 """Carries the private XDG_RUNTIME_DIR across the re-exec, so the inner run
 removes what the outer one made -- the outer process is gone by then."""
+
+
+@functools.cache
+def publishes_a11y_bus(display: str) -> bool:
+    """Whether a session already publishes its accessibility bus on `display`.
+
+    A desktop does, in the `AT_SPI_BUS` property of the root window, and there
+    this check has to use that bus rather than start its own. A second
+    `at-spi-bus-launcher` replaces the property and deletes it on the way out,
+    so the desktop loses its own entry until the next login. Seen on FreeBSD's
+    XFCE on 2026-12-28, after a run that started its own.
+
+    Cached per display, because the run commits to the answer in main()
+    before anything starts and `app_environment` re-asks per subprocess: one
+    X connection decides for the whole run, where fresh reads could even
+    disagree mid-run (the FreeBSD incident above is a property changing
+    under a running session). A dead or mistyped display raises
+    `Failure` -- the one-line exit every other precondition gets -- rather
+    than an Xlib traceback.
+    """
+    from Xlib import display as xdisplay
+
+    try:
+        connection = xdisplay.Display(display)
+    except Exception as exc:
+        raise Failure(f"cannot open display {display!r}: {exc}") from exc
+    try:
+        found = connection.screen().root.get_full_property(
+            connection.intern_atom("AT_SPI_BUS"), 0
+        )
+    finally:
+        connection.close()
+    return bool(found and found.value)
 
 
 def reexec_on_a_private_bus() -> None:
@@ -186,15 +224,18 @@ def start_a11y_bus() -> list[subprocess.Popen[bytes]]:
     return started
 
 
-def _a11y_verdict(started: list[subprocess.Popen[bytes]]) -> str:
+def _a11y_verdict(started: list[subprocess.Popen[bytes]], display: str) -> str:
     """How to describe the accessibility bus this run actually has.
 
-    Three answers, because there are three states and only two used to be
+    The desktop's own, where `display` belongs to one. Otherwise three
+    answers, because there are three states and only two used to be
     reported: a bus that is up, one whose processes have died, and one that
     was never fully started because `at-spi2-registryd` is not installed --
     the registry is what resolves elements, and without it the bus exists
     and answers nothing.
     """
+    if not started and publishes_a11y_bus(display):
+        return "the desktop's own"
     if not started:
         return "none (elements off)"
     dead = [process for process in started if process.poll() is not None]
@@ -232,13 +273,13 @@ def app_environment(display: str) -> dict[str, str]:
     warning -- stops the toolkit registering with the accessibility bus at all.
     Inherited into the application under test it leaves the private bus up and
     empty, every click resolving to no element, and the check still passing:
-    found running it on GhostBSD from a shell that set it. With no private bus
-    the bridge is turned off instead, because without one GTK stalls looking
-    for it.
+    found running it on GhostBSD from a shell that set it. With no bus, private
+    or the desktop's own, the bridge is turned off instead, because without one
+    GTK stalls looking for it.
     """
     environment = {**os.environ, "DISPLAY": display, "GDK_BACKEND": "x11"}
     environment.pop("WAYLAND_DISPLAY", None)
-    if os.environ.get(INNER):
+    if os.environ.get(INNER) or publishes_a11y_bus(display):
         environment.pop("NO_AT_BRIDGE", None)
     else:
         environment["GTK_A11Y"] = "none"
@@ -254,10 +295,11 @@ def start_server(number: int) -> subprocess.Popen[bytes]:
     xvfb = shutil.which("Xvfb")
     if xvfb is None:
         raise Failure(
-            "Xvfb is not installed, and this check will not run against a real "
-            "session: XRecord captures every application's keystrokes. Install "
-            "xorg-x11-server-Xvfb (Fedora) or xvfb (Debian), or pass --display "
-            "for a private server you started yourself."
+            "Xvfb is not installed, so there is no private server to run on. "
+            "Install xorg-x11-server-Xvfb (Fedora) or xvfb (Debian), or pass "
+            "--display. On a machine kept for testing that can be its own "
+            "desktop, such as --display :0. It captures every application's "
+            "keystrokes there while it runs, so not on a desktop in use."
         )
     if Path(f"/tmp/.X11-unix/X{number}").exists():
         raise Failure(f"display :{number} is already in use; pass --display")
@@ -392,8 +434,8 @@ def pin_backends(source: str, names: list[str]) -> str:
     return source.replace("pyguitest.connect(", pinned, 1)
 
 
-def app_state(display: str) -> list[tuple[str, str]] | None:
-    """Every entry the application holds, read through its own tree.
+def app_state(display: str, pids: set[int]) -> list[tuple[str, str]] | None:
+    """Every entry the applications `pids` hold, read through their own trees.
 
     The question `replay`'s exit status cannot answer. A generated script
     asserts on its own behalf -- `expect_window` found a window, an element
@@ -414,6 +456,9 @@ def app_state(display: str) -> list[tuple[str, str]] | None:
     sessions that cannot read one -- no bus, or no dogtail -- where the
     coordinate half of the replay is still worth having and this assertion
     simply cannot be made.
+
+    Only `pids`, because a desktop's own panels and menus publish text too, and
+    the text looked for could be in one of them.
     """
     import pyguitest
 
@@ -422,7 +467,7 @@ def app_state(display: str) -> list[tuple[str, str]] | None:
     try:
         with pyguitest.connect(backend=replay_backends()) as gui:
             fields = []
-            for element in gui.elements(role="text"):
+            for element in gui.elements(role="text", predicate=lambda e: e.pid in pids):
                 try:
                     fields.append((element.name or "<unnamed>", element.text))
                 except Exception:  # noqa: BLE001 - a field that will not read
@@ -522,6 +567,17 @@ MIN_APP_SIZE = 100
 """Smallest window worth aiming at, in pixels on a side."""
 
 
+def _toplevels(connection) -> list:
+    """The windows a manager lists as applications', then the root's children."""
+    root = connection.screen().root
+    listed = root.get_full_property(connection.intern_atom("_NET_CLIENT_LIST"), 0)
+    managed = [
+        connection.create_resource_object("window", window)
+        for window in (listed.value if listed else ())
+    ]
+    return managed + list(root.query_tree().children)
+
+
 def app_rectangle(display: str, title: str) -> tuple[int, int, int, int]:
     """Where the test application actually is, so the clicks land on it.
 
@@ -529,6 +585,11 @@ def app_rectangle(display: str, title: str) -> tuple[int, int, int, int]:
     toolkit put it, at whatever size it asked for. Clicking a fixed point in
     the middle of the screen misses it entirely, and the recorder is then only
     ever asked about empty root -- which passes, and proves nothing.
+
+    A window manager puts each window inside a frame of its own, which carries
+    no title, so the application's window is no longer a child of the root.
+    The manager's client list names it, and its position is asked for relative
+    to the root rather than to the frame.
 
     Waiting for the window by *name* matters as much as by size. A GTK client
     maps a 1x1 leader window at the origin before its real one, and a run that
@@ -542,17 +603,18 @@ def app_rectangle(display: str, title: str) -> tuple[int, int, int, int]:
     try:
         for _ in range(60):
             seen = []
-            for child in connection.screen().root.query_tree().children:
+            for child in _toplevels(connection):
                 try:
                     name = child.get_wm_name()
                     box = child.get_geometry()
+                    at = connection.screen().root.translate_coords(child, 0, 0)
                 except Exception:  # noqa: BLE001 - windows come and go
                     continue
                 seen.append(f"{name!r} {box.width}x{box.height}")
                 if name != title:
                     continue
                 if box.width >= MIN_APP_SIZE and box.height >= MIN_APP_SIZE:
-                    return (box.x, box.y, box.width, box.height)
+                    return (at.x, at.y, box.width, box.height)
             time.sleep(0.25)
     finally:
         connection.close()
@@ -615,7 +677,7 @@ def sweep_pointer(connection, xtest, motion, *, start, end, steps: int = 60) -> 
         time.sleep(0.005)
 
 
-def control_points(display: str, title: str) -> list[tuple[int, int]]:
+def control_points(display: str, title: str) -> dict[str, tuple[int, int]]:
     """The screen centres of named controls in the probe window, to aim clicks at.
 
     **Why the clicks are aimed rather than placed.** This check used to click
@@ -637,9 +699,9 @@ def control_points(display: str, title: str) -> list[tuple[int, int]]:
     what is under test is whether the recorder's resolver names the click
     that lands there. `linux-live-settings-check.py` aims the same way.
 
-    `Save` and `Enabled` only, deliberately: `Save` is a button with no
-    handler and `Enabled` a check box, so neither changes the scene that the
-    coordinates after them were computed against. `Confirm` is excluded for
+    `Save`, `Enabled` and `Name` only, deliberately: a button with no handler,
+    a check box and an entry, so none changes the scene that the coordinates
+    after them were computed against. `Confirm` is excluded for
     exactly that reason -- it raises a modal dialog, and a scenario that
     moves the thing it is clicking on invalidates everything after it (the
     same reasoning the drag's own comment gives).
@@ -653,7 +715,7 @@ def control_points(display: str, title: str) -> list[tuple[int, int]]:
 
     was = os.environ.get("DISPLAY")
     os.environ["DISPLAY"] = display
-    points: list[tuple[int, int]] = []
+    points: dict[str, tuple[int, int]] = {}
     try:
         with pyguitest.connect(backend=replay_backends()) as gui:
             # **The process comes from the accessible frame, not from
@@ -684,7 +746,11 @@ def control_points(display: str, title: str) -> list[tuple[int, int]]:
             # asks: a bare `name=` matches this fixture's `File > Save` menu
             # item as well as its `Save` button -- two elements, and the menu
             # item is not on screen to be clicked.
-            for name, role in (("Save", "push button"), ("Enabled", "check box")):
+            for name, role in (
+                ("Save", "push button"),
+                ("Enabled", "check box"),
+                ("Name", "text"),
+            ):
                 try:
                     element = gui.element(
                         role=role,
@@ -701,7 +767,7 @@ def control_points(display: str, title: str) -> list[tuple[int, int]]:
                     print(f"   aim: {name!r} publishes no rectangle")
                     continue
                 x, y, width, height = rect
-                points.append((x + width // 2, y + height // 2))
+                points[name] = (x + width // 2, y + height // 2)
     except Exception as exc:  # noqa: BLE001 - reported, then fallen back from
         print(f"   aim: the controls could not be located ({exc})")
     finally:
@@ -716,7 +782,7 @@ def send_input(
     display: str,
     rectangle: tuple[int, int, int, int],
     second: tuple[int, int, int, int] | None,
-    targets: list[tuple[int, int]] | None = None,
+    targets: dict[str, tuple[int, int]] | None = None,
 ) -> None:
     """Synthesize the interaction the recorder is supposed to see.
 
@@ -733,24 +799,11 @@ def send_input(
     button. The drag is the one that must *not* be aimed: dragging a control
     would move the thing every coordinate after it was computed against.
 
-    **The typed run does not focus an entry first, and does not need to.**
-    Raised twice in review: clicking `Save` takes focus (GTK buttons focus on
-    click), so `Ada` cannot be going into the probe window's `Name` field.
-    It is not -- it goes to the *second* window's entry, and did so before
-    these clicks were aimed at anything. With no window manager the
-    last-mapped window holds focus, XTEST keys follow focus, and
-    `start_second_window` runs after `start_app`; `TYPED_TEXT` records the
-    same thing from when it was first measured. Four live runs across Debian,
-    GhostBSD, KaOS and Mint report `fields: [('Name', ''), ('Second',
-    'Ada')]` and `replay: PASS`, identical to the runs before the fixture
-    changed.
-
-    The case that would bite -- no second window, so the text has only this
-    window to land in -- cannot reach here aimed: `gtk_probe_window.py` and
-    `check_app.py` both need PyGObject, so a box without it has no probe
-    window to find `Save` in either, falls back to zenity, and gets the
-    geometric points. Aimed clicks and a missing second window are mutually
-    exclusive by that shared dependency.
+    **The typed run clicks the `Name` entry first.** A window manager gives
+    focus to whatever was clicked, and that would otherwise be the `Save`
+    button, which takes no text. The replay then leaves `Ada` in `Name` on a
+    private server and on a desktop alike, measured both ways on GhostBSD and
+    Mint.
     """
     from Xlib import XK, X
     from Xlib import display as xdisplay
@@ -820,9 +873,9 @@ def send_input(
         time.sleep(0.3)
 
     x, y, width, height = rectangle
-    aimed = list(targets or ())
-    first = aimed[0] if aimed else (x + width // 2, y + height // 2)
-    last = aimed[1] if len(aimed) > 1 else (x + width // 2, y + height - 20)
+    aimed = targets or {}
+    first = aimed.get("Save", (x + width // 2, y + height // 2))
+    last = aimed.get("Enabled", (x + width // 2, y + height - 20))
     point(*first)
     click()
     # Sixty positions across the window, before anything else is done: cheap to
@@ -834,6 +887,8 @@ def send_input(
         start=(x + 20, y + 20),
         end=(x + width - 20, y + height - 20),
     )
+    point(*aimed.get("Name", first))
+    click()
     for char in "Ada":
         tap(key(char)) if char.islower() else tap(key("Shift_L"), key(char.lower()))
     tap(key("Control_L"), key("s"))
@@ -1037,8 +1092,8 @@ def replay(source: str, display: str) -> list[str]:
     later, and still have been shipped by a green check that proved only its
     syntax. The windows the recording was made against are gone by now (the
     capture half terminates them), so the scene is rebuilt the way a replay in
-    anger would rebuild it: same applications, same titles, and -- with no
-    window manager to have an opinion -- the same places.
+    anger would rebuild it: same applications, same titles, asked for in the
+    same places.
 
     What exit 0 proves is everything the script asserts on its own behalf:
     every `expect_window` found its window, every element lookup resolved, and
@@ -1068,7 +1123,7 @@ def replay(source: str, display: str) -> list[str]:
                 capture_output=True,
                 text=True,
                 timeout=120,
-                env={**os.environ, "DISPLAY": display},
+                env=app_environment(display),
             )
         except subprocess.TimeoutExpired:
             return ["the replay did not finish within 120s"]
@@ -1088,7 +1143,9 @@ def replay(source: str, display: str) -> list[str]:
         # tears the scene down -- the windows have to be standing. A session
         # with no accessible tree reports SKIP, since the coordinate half of
         # this replay is still worth having there.
-        state = app_state(display)
+        state = app_state(
+            display, {process.pid for process in (app, second_app) if process}
+        )
         if state is None:
             print("   state: SKIP -- no accessible tree to read it from")
             return []
@@ -1135,7 +1192,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--display",
-        help="a private X server to use; without this one is started and stopped",
+        help="an X server already running, private or a test machine's own "
+        "desktop; without this a private one is started and stopped",
     )
     parser.add_argument("--number", type=int, default=99, help="display for Xvfb")
     parser.add_argument(
@@ -1153,7 +1211,16 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    reexec_on_a_private_bus()
+    try:
+        on_desktop_bus = args.display is not None and publishes_a11y_bus(args.display)
+    except Failure as exc:
+        # The probe runs before the main try below, so without this a bad
+        # --display surfaced as a raw Xlib traceback instead of the same
+        # one-line exit every later precondition gets.
+        print(f"live-capture-check: {exc}", file=sys.stderr)
+        return 2
+    if not on_desktop_bus:
+        reexec_on_a_private_bus()
     server = None
     a11y: list[subprocess.Popen[bytes]] = []
     try:
@@ -1170,8 +1237,8 @@ def main() -> int:
         os.environ["DISPLAY"] = display
         # Held for the whole run: see `claim_window_manager` for what a
         # server with no manager does to the composite's window family. It
-        # declines where a manager already claims the server, so passing
-        # `--display` at a real session is safe.
+        # declines where a manager already claims the server, so a real
+        # desktop passed as `--display` keeps its own.
         wm_claim = claim_window_manager(display)  # noqa: F841 - held on purpose
         a11y = start_a11y_bus()
         # "private" means a bus that can actually resolve an element, not a
@@ -1180,7 +1247,7 @@ def main() -> int:
         # installed at all -- in which case `start_a11y_bus` starts only the
         # launcher and every process in the list is alive. Either way a run
         # that named nothing used to read as a pass with elements on.
-        print("accessibility bus:", _a11y_verdict(a11y))
+        print("accessibility bus:", _a11y_verdict(a11y, display))
         return check(
             display, record_motion=args.record_motion, do_replay=not args.no_replay
         )

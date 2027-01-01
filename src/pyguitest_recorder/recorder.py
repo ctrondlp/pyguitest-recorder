@@ -437,7 +437,17 @@ def choose_backend(settings: Settings) -> CaptureBackend:
     """
     name = selected_backend_name(settings)
     if not name:
-        raise CaptureUnavailable(f"unknown capture backend {settings.backend!r}")
+        # The valid spellings are named, the way `load_settings` names the
+        # known settings beside an unknown key: the likeliest wrong guess is
+        # `backend = "x11"`, because the install extra is called `x11` while
+        # the backend it enables is called `xrecord`, and a refusal that only
+        # echoed the guess left exactly that trap unexplained.
+        raise CaptureUnavailable(
+            f"unknown capture backend {settings.backend!r}; the capture "
+            'backends are "auto", "xrecord", "win32", "macos" and "wayland" '
+            '-- "x11" names the install extra, and "xrecord" the backend it '
+            "enables"
+        )
     if name == "win32":
         return _choose_win32(settings)
     if name == "macos":
@@ -690,10 +700,20 @@ def _choose_wayland(settings: Settings) -> CaptureBackend:
 
 
 def _choose_xrecord(settings: Settings) -> CaptureBackend:
-    """The xrecord backend, or explain why this machine cannot offer it."""
+    """The xrecord backend, or explain why this machine cannot offer it.
+
+    The probe is asked about the display the backend will actually open --
+    `settings.display`, or the ambient `$DISPLAY` where none was configured.
+    Asked without it, the probe answered for the ambient server while the
+    backend below was built with the configured one: `--display :1` was
+    refused because `:0` would not open, and accepted because `:0` was
+    healthy, with the real answer either way only arriving once capture
+    started. See `unavailable_reason` for the message naming which server
+    was tried.
+    """
     from .backends.x11 import X11CaptureBackend, unavailable_reason
 
-    reason = unavailable_reason()
+    reason = unavailable_reason(settings.display)
     if reason is not None:
         raise CaptureUnavailable(reason)
     # Handed the stop key so capture can end the stream where the chord
@@ -1107,7 +1127,7 @@ class Recorder:
             raise
 
     def _wire_capture_scale(self, opening: list[str]) -> None:
-        """Tell an evdev capture backend the compositor's scale factor.
+        """Tell an evdev capture backend the screen's size and scale factor.
 
         The evdev backend reads `/dev/input` below the compositor and holds no
         display connection, so it cannot learn a scale by itself -- but it
@@ -1120,6 +1140,12 @@ class Recorder:
         the scale factor and an unconverted recording mapped only the
         top-left quarter of the screen into the space it was resolved
         against.
+
+        The size is told for the same reason. Without it the backend falls
+        back to the DRM connector's preferred mode, which is not the mode in
+        use on a desktop running at any other resolution. Only one output's
+        size is passed on: several need positions, which `Screen` does not
+        carry.
 
         Wired here, the way pyguitest's own `_wire_atspi_window_geometry`
         hands one member a capability a sibling has: the Recorder is the one
@@ -1150,8 +1176,9 @@ class Recorder:
                 "element_context are both off), so a scaled desktop cannot "
                 "be detected: on one, the captured coordinates in this "
                 "recording are larger than the space a replay injects into "
-                "by the scale factor. Turn one of the context settings on, "
-                "or record an unscaled session."
+                "by the scale factor. Nor can its resolution be read, so the "
+                "monitor's preferred one is assumed. Turn one of the context "
+                "settings on, or record an unscaled session at that resolution."
             )
             return
         try:
@@ -1162,9 +1189,39 @@ class Recorder:
                 "desktop cannot be detected: on one, captured coordinates "
                 "would be larger than the space windows are reported in by "
                 "the scale factor, and clicks would be attributed to the "
-                "wrong window"
+                "wrong window. The same goes for a desktop running at other "
+                "than the monitor's preferred resolution, which is assumed"
             )
             return
+        resize = getattr(backend, "set_screen_size", None)
+        if resize is not None and len(screens) == 1:
+            # Logical times scale, so that dividing by the scale again in
+            # `_to_logical` lands back in the space `geometry()` answers in.
+            only = screens[0]
+            factor = only.scale or 1.0
+            resize(round(only.width * factor), round(only.height * factor))
+        elif resize is not None and screens:
+            opening.append(
+                f"this desktop has {len(screens)} monitors, and where each one "
+                "sits cannot be read here, so coordinates are captured as if "
+                "there were a single monitor at its preferred resolution: "
+                "clicks can be attributed to the wrong window. Record with one "
+                "monitor enabled"
+            )
+        elif resize is not None:
+            # screens() answered an empty list -- not an error, but nothing
+            # to wire either, and the backend then assumes the connector's
+            # preferred mode exactly as when nothing could be asked. Said so,
+            # like the no-session and raising paths above: silent, this
+            # reproduced the measured Hyprland miscoordinate (a click at
+            # (960, 132) captured at (512, 94)) with no note explaining it.
+            opening.append(
+                "this session lists no screens, so a scaled desktop, or one "
+                "running at other than the monitor's preferred resolution, "
+                "cannot be detected; captured coordinates assume the "
+                "preferred one, and clicks can be attributed to the wrong "
+                "window"
+            )
         scales = {float(screen.scale) for screen in screens if screen.scale}
         if not scales or scales == {1.0}:
             return

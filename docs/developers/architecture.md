@@ -7,8 +7,10 @@ why a recording came out the way it did.
 ## Wayland capture: evdev, not a compositor protocol
 
 There *is* a Wayland capture backend — `backends/wayland.py`, selected by
-`backend = "wayland"`/`--backend wayland`, and by `auto` where no X server is
-reachable. What there is not, and cannot be, is one that goes *through* a
+`backend = "wayland"`/`--backend wayland`, and by `auto` on a Wayland session
+— one running XWayland included, where recording through the X server would
+capture the X clients alone, as well as where no X server is reachable at
+all. What there is not, and cannot be, is one that goes *through* a
 compositor: passive observation — the thing XRecord does — is a property of
 the platform rather than a missing feature, so the backend reads the kernel's
 input devices *below* the compositor instead. That buys physical seat input
@@ -57,10 +59,22 @@ That is not the tier-6 violation this section rules out — it is not a Wayland
 client observing another client through the display server, it is the same
 privileged device access pyguitest's own `uinput` *replay* already requires,
 one tier, read instead of write. So there is now a fourth, Linux-only capture
-backend (`backends/wayland.py`, the `wayland` name): `auto` still prefers
-`xrecord` wherever an X server is reachable and falls back to this one only
-where none is, so the pure-Wayland trap `choose_backend` describes now ends in
-a recording instead of a refusal. Targets are supplied separately: on native
+backend (`backends/wayland.py`, the `wayland` name). `auto` keeps `xrecord`
+where the session genuinely is X11, and keeps it for a real X server reached
+*from* a Wayland session — a nested Xephyr holding the application under
+test records exactly the desktop that was meant. Where the session's X server
+is XWayland it picks this backend instead: there, xrecord *succeeds*
+and records only the input delivered to X clients — on a native-Wayland
+desktop usually nothing at all: measured on GNOME, Hyprland and COSMIC,
+clicks on a native-Wayland window produced an empty capture — so `auto`
+declines it
+(`_xrecord_would_be_a_phantom` in `recorder.py`) wherever this backend can
+read the input devices and an absolute pointer device can establish the cursor
+position, which it otherwise only tracks; and a session with no X server at all reaches the same backend
+through xrecord's own refusal, so the pure-Wayland trap `choose_backend`
+describes ends in a recording instead of a refusal. `--backend xrecord` still
+asks for the X server by name, which is how a Wayland session records just
+its XWayland clients. Targets are supplied separately: on native
 Wayland, where `element_at` cannot be trusted (AT-SPI extents there are
 window-relative), the resolver names a click from keyboard focus and from a
 live AT-SPI effect log (`windows/atspi_effects.py`) -- both strictly additive,
@@ -124,10 +138,13 @@ it next.
 
 **Recording** needs X11 or XWayland, native Windows, macOS — or, with the
 experimental `wayland` backend, read access to the kernel's input devices
-below a Wayland compositor. Under a Wayland session the *default* backend
-reaches XWayland clients and nothing else, which the recording and the
-generated script's header both say; the `wayland` backend records the whole
-session, native clients included.
+below a Wayland compositor. On a Linux Wayland session whose X server is
+XWayland, or that has none, `auto` therefore picks the `wayland` backend,
+which records the whole session, native clients included; `xrecord` there —
+asked for by name, or kept by `auto` where the input devices cannot be read or
+no absolute pointer device can place the cursor — reaches XWayland clients and
+nothing else, which the recording and the generated script's header both
+say.
 
 **Replaying** is pyguitest's problem, not this tool's, and it goes further —
 pyguitest injects on Wayland through portals, libei and per-compositor IPC.

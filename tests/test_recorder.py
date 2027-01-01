@@ -1902,14 +1902,20 @@ class TestCaptureScaleIsWiredFromTheSession:
     class _Backend:
         def __init__(self):
             self.scale = None
+            self.size = None
             self.name = "wayland-evdev"
 
         def set_scale(self, scale):
             self.scale = scale
 
+        def set_screen_size(self, width, height):
+            self.size = (width, height)
+
     class _Screen:
-        def __init__(self, scale):
+        def __init__(self, scale, width=1280, height=800):
             self.scale = scale
+            self.width = width
+            self.height = height
 
     def _recorder(self, screens, backend=None):
         recorder = object.__new__(Recorder)
@@ -1938,6 +1944,26 @@ class TestCaptureScaleIsWiredFromTheSession:
         recorder._wire_capture_scale(notes)
         assert recorder._backend.scale is None
         assert notes == []
+
+    def test_the_screen_size_is_wired_whatever_the_scale(self):
+        # Hyprland at 1920x1080 on a connector preferring 1024x768: left to
+        # the connector, every click landed at about half its real position.
+        recorder = self._recorder([self._Screen(1.0, 1920, 1080)])
+        recorder._wire_capture_scale([])
+        assert recorder._backend.size == (1920, 1080)
+
+    def test_the_screen_size_is_wired_in_physical_pixels(self):
+        # `Screen` is logical on a scaled session; the devices are not.
+        recorder = self._recorder([self._Screen(1.5, 1280, 720)])
+        recorder._wire_capture_scale([])
+        assert recorder._backend.size == (1920, 1080)
+
+    def test_one_of_several_screens_is_not_passed_off_as_the_desktop(self):
+        recorder = self._recorder([self._Screen(1.0), self._Screen(1.0)])
+        notes = []
+        recorder._wire_capture_scale(notes)
+        assert recorder._backend.size is None
+        assert any("has 2 monitors" in note for note in notes)
 
     def test_a_session_that_cannot_report_screens_says_so(self):
         # KDE was exactly this until pyguitest 0.30.0's `kscreen` member: the

@@ -188,6 +188,121 @@ def test_an_unset_event_delay_stays_unset():
     assert Settings().event_delay is None
 
 
+@pytest.mark.parametrize(
+    "value", [0, 0.0, -1.0, float("inf"), float("-inf"), float("nan")]
+)
+def test_a_degenerate_stop_key_interval_is_rejected(value):
+    # Proven by executing it: at or below zero every second press reads as
+    # "too slow to be one run" in StopKey.feed, so the stop key can never
+    # stop -- while nan, which a TOML file can deliver, fails every comparison
+    # and disarms the cadence check instead.
+    with pytest.raises(ConfigError, match="stop_key_interval"):
+        Settings(stop_key_interval=value)
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True])
+def test_a_stop_key_press_count_below_one_or_not_a_whole_number_is_rejected(value):
+    # StopKey clamps a 0 to one press so a hand-built recognizer stays robust,
+    # but the announcement built from the *setting* said "Press Escape 0
+    # times to stop." -- the Settings refusal is the authoritative one.
+    with pytest.raises(ConfigError, match="stop_key_presses"):
+        Settings(stop_key_presses=value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "motion_threshold",
+        "click_interval",
+        "double_click_interval",
+        "text_idle",
+        "pause_threshold",
+    ],
+)
+@pytest.mark.parametrize(
+    "value", [0, 0.0, -1.0, float("inf"), float("-inf"), float("nan")]
+)
+def test_a_non_positive_analyzer_threshold_is_rejected_by_name(name, value):
+    # Each is a bare comparison operand in analyzer/normalize.py, and at zero
+    # each grouping rule degenerates rather than switching off -- every
+    # press/release a drag, doubles never merging, one TextInput per
+    # keystroke, every gap a Pause -- while nan fails every comparison and
+    # turns the rule off with nothing to say so.
+    with pytest.raises(ConfigError, match=name):
+        Settings(**{name: value})
+
+
+@pytest.mark.parametrize("value", [-0.1, float("inf"), float("nan"), "0.3", True])
+def test_a_hover_threshold_below_zero_or_not_a_number_is_rejected(value):
+    # Negative would not even reach the documented off switch: it is truthy,
+    # so detection stays on while `rested < threshold` is False for every
+    # real dwell -- off, arrived at through a spelling nothing documents.
+    with pytest.raises(ConfigError, match="hover_threshold"):
+        Settings(hover_threshold=value)
+
+
+def test_a_hover_threshold_of_zero_is_the_documented_off_switch():
+    # The one analyzer zero that means something: Normalizer._dwell
+    # special-cases a falsy threshold as "hover detection off", and both the
+    # field's docstring and config.example.toml promise that spelling.
+    assert Settings(hover_threshold=0).hover_threshold == 0
+
+
+def test_the_analyzer_and_stop_key_defaults_pass_their_own_validation():
+    # The refusals exist for values someone set, never for the shipped
+    # defaults -- constructing bare Settings is the whole check.
+    settings = Settings()
+    assert settings.stop_key_presses >= 1
+    assert settings.stop_key_interval > 0
+
+
+def test_a_quoted_threshold_from_a_config_file_is_a_config_error(tmp_path):
+    # The TOML route delivers whatever the file says: a quoted "2.0" is a
+    # string by the time it reaches validation, and math.isfinite raises
+    # TypeError on it -- a traceback where ConfigError prints one line and
+    # exits 2.
+    path = tmp_path / "quoted.toml"
+    path.write_text('[analyzer]\ntext_idle = "2.0"\n')
+    with pytest.raises(ConfigError, match="text_idle"):
+        load_settings(path)
+
+
+@pytest.mark.parametrize(
+    ("section", "name"),
+    [
+        ("generator", "max_timeout"),
+        ("generator", "event_delay"),
+        ("capture", "stop_key_interval"),
+        ("analyzer", "text_idle"),
+        ("analyzer", "hover_threshold"),
+    ],
+)
+@pytest.mark.parametrize("value", ["1" + "0" * 400, '"5"', "true"])
+def test_an_unusable_number_in_a_config_file_is_a_config_error(
+    tmp_path, section, name, value
+):
+    # One setting per validator. A TOML integer has no upper bound, and
+    # `math.isfinite` raises OverflowError on one no float can hold.
+    path = tmp_path / "unusable.toml"
+    path.write_text(f"[{section}]\n{name} = {value}\n")
+    with pytest.raises(ConfigError, match=name):
+        load_settings(path)
+
+
+@pytest.mark.parametrize("name", ["screen", "max_waypoints"])
+@pytest.mark.parametrize("value", ["5", 1.5, True])
+def test_a_whole_number_setting_refuses_anything_else(name, value):
+    # A quoted max_waypoints was first compared while generating the script,
+    # after the whole interaction had been recorded.
+    with pytest.raises(ConfigError, match=name):
+        Settings(**{name: value})
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_a_max_waypoints_of_zero_or_less_still_means_no_cap(value):
+    assert Settings(max_waypoints=value).max_waypoints == value
+
+
 def test_a_max_timeout_below_default_timeout_is_rejected():
     # Below the floor, min(ceil(wanted), max_timeout) always returns
     # max_timeout -- every inferred wait comes out identical regardless of

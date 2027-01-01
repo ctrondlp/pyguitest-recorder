@@ -1952,6 +1952,19 @@ class TestDrmScreenSizeReadsSysfs:
         )
         assert self._read(monkeypatch, pattern) == (1280, 800)
 
+    def test_the_size_the_session_reports_wins_over_the_connector(self):
+        # `modes` lists the monitor's preference first, not the mode in use.
+        backend = wayland_module.WaylandCaptureBackend(paths=[])
+        backend.set_screen_size(1920, 1080)
+        backend._abs_ranges[3] = (0, 32767, 0, 32767)
+        assert backend._scale_abs(32767, 3, 0) == 1919
+        assert backend._scale_abs(32767, 3, 1) == 1079
+
+    def test_a_size_given_to_the_constructor_is_kept(self):
+        backend = wayland_module.WaylandCaptureBackend(paths=[], screen_size=(800, 600))
+        backend.set_screen_size(1920, 1080)
+        assert backend._screen_size == (800, 600)
+
     def test_an_enabled_connector_still_wins_over_a_merely_moded_one(
         self, tmp_path, monkeypatch
     ):
