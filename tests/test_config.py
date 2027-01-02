@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from pyguitest_recorder.backends import _keynames
 from pyguitest_recorder.config import ConfigError, Settings, config_paths, load_settings
 from pyguitest_recorder.config import settings as settings_module
 
@@ -592,6 +593,25 @@ def test_a_stop_key_nothing_can_press_is_refused(spec, said):
         Settings(stop_key=spec)
 
 
-@pytest.mark.parametrize("spec", ["F12", "ctrl+Page_Up", "super+q", "Cyrillic_ef", "1"])
+@pytest.mark.parametrize("spec", ["F12", "ctrl+Page_Up", "super+q", "1"])
 def test_a_real_stop_key_is_accepted(spec):
     assert Settings(stop_key=spec).stop_key == spec
+
+
+@pytest.mark.parametrize(
+    ("platform", "accepted"), [("linux", True), ("win32", False), ("darwin", False)]
+)
+def test_an_x11_only_stop_key_is_accepted_only_where_it_can_arrive(
+    monkeypatch, platform, accepted
+):
+    """The Windows and macOS backends never emit `Cyrillic_ef`; X11 does.
+
+    Only the validator's view of the platform is replaced, so every host
+    checks all three answers.
+    """
+    monkeypatch.setattr(_keynames, "sys", _FakePlatform(platform))
+    if accepted:
+        assert Settings(stop_key="Cyrillic_ef").stop_key == "Cyrillic_ef"
+    else:
+        with pytest.raises(ConfigError, match="'Cyrillic_ef' is not a key name"):
+            Settings(stop_key="Cyrillic_ef")

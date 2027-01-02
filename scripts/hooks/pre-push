@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Run the full gate on every commit about to be pushed, and refuse the push if
+# it fails. Enable once per clone:
+#
+#   git config core.hooksPath scripts/hooks
+#
+# Each commit is checked out into a temporary worktree, so what is tested is
+# what is pushed: unstaged edits and untracked files can neither break the
+# check nor hide a failure. A check that would SKIP fails here (--no-skip).
+
+set -uo pipefail
+
+# Git exports these to hooks, and they would redirect every git command below.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+
+ROOT="$(git rev-parse --show-toplevel)" || exit 1
+
+# This clone's own environment, ahead of whichever one the shell has active.
+if [[ -x $ROOT/.venv/bin/python3 ]]; then
+    export PATH="$ROOT/.venv/bin:$PATH"
+    unset PYTHON RUFF
+fi
+
+commits=()
+while read -r _ local_sha _ _; do
+    [[ $local_sha =~ ^0+$ ]] && continue   # deleting a remote ref
+    commit="$(git rev-parse --verify "$local_sha^{commit}")" || exit 1
+    [[ " ${commits[*]-} " == *" $commit "* ]] || commits+=("$commit")
+done
+((${#commits[@]})) || exit 0
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/recorder-push.XXXXXX")" || exit 1
+cleanup() {
+    git -C "$ROOT" worktree remove --force "$work/tree" >/dev/null 2>&1
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+for commit in "${commits[@]}"; do
+    git -C "$ROOT" worktree add --quiet --detach "$work/tree" "$commit" || exit 1
+    # The editable install points at $ROOT; the commit's own source must win.
+    if ! (cd "$work/tree" && PYTHONPATH="$work/tree/src" \
+        ./scripts/pre-commit-test.sh --full --no-skip </dev/null); then
+        echo "pre-push: the gate failed on ${commit:0:9}; nothing was pushed" >&2
+        exit 1
+    fi
+    git -C "$ROOT" worktree remove --force "$work/tree" || exit 1
+done

@@ -16,7 +16,7 @@ include config.example.toml
 # sdist is who would have found that.
 recursive-include tests/fixtures *.json
 # Setuptools infers only `tests/test*.py`, and the tests import from this.
-include tests/conftest.py
+include tests/conftest.py tests/_host_view.py
 recursive-include scripts *
 recursive-include docs *
 prune docs/__pycache__

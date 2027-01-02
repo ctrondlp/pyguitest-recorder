@@ -31,6 +31,14 @@
 # when HEAD is exactly a v* tag -- the tag-matches-the-packaged-version check.
 # An interpreter without the build and twine packages reports SKIP, not a pass.
 #
+# It also checks that PyPI has been serving the pyguitest floor for long enough
+# that every CI runner can install it, and runs the suite on the oldest
+# supported Python.
+#
+# The `hosts` check repeats the suite with the package seeing Windows and then
+# macOS. `scripts/hooks/pre-push` runs all of this before a push; enable it with
+# `git config core.hooksPath scripts/hooks`.
+#
 # Not covered, deliberately:
 #
 #   live     records a real application on a real X server (Xvfb, zenity, the
@@ -54,7 +62,10 @@
 #   ./scripts/pre-commit-test.sh -x          stop at the first failure
 #   ./scripts/pre-commit-test.sh --full      also build the sdist and wheel,
 #                                            twine-check them, and check the
-#                                            tag when HEAD is one
+#                                            tag when HEAD is one; check the
+#                                            pyguitest floor is published; run
+#                                            the suite on the oldest Python
+#   ./scripts/pre-commit-test.sh --no-skip   fail, not SKIP, on a missing tool
 #
 # Exit status: 0 all passed (a SKIP is not a pass, but is not a failure
 # either), 1 one or more checks failed, 2 setup problem.
@@ -82,7 +93,8 @@ CHECKS=(
     "format|$RUFF format --check ."
     "mypy|$PYTHON -m mypy"
     "tests|$PYTHON -m pytest -q"
-    "shell|shellcheck scripts/*.sh|needs_shellcheck|shellcheck"
+    "hosts|check_hosts"
+    "shell|shellcheck scripts/*.sh scripts/hooks/*|needs_shellcheck|shellcheck"
     "actions|actionlint|needs_actionlint|actionlint"
     "coverage|$PYTHON -m coverage run -m pytest -q && $PYTHON -m coverage report|needs_coverage|coverage and evdev (the floor is measured with the wayland extra)"
 )
@@ -92,6 +104,7 @@ CHECKS=(
 # failure; `needs` is what to name in the SKIP line.
 FULL_CHECKS=(
     "build|check_build|needs_build|the build and twine packages"
+    "floor|$PYTHON scripts/check-floor-published.py"
     "floorpy|check_floorpy|needs_uv|uv (for the floor-interpreter suite)"
 )
 
@@ -101,6 +114,7 @@ verbose=0
 quiet=0
 fail_fast=0
 full=0
+no_skip=0
 want_checks=()
 
 # The usage text is this script's own header: every comment line from line 2
@@ -119,6 +133,7 @@ while (($#)); do
         -q|--quiet)   quiet=1; shift ;;
         -x|--fail-fast) fail_fast=1; shift ;;
         --full)       full=1; shift ;;
+        --no-skip)    no_skip=1; shift ;;
         -h|--help)    usage; exit 0 ;;
         *) echo "pre-commit-test.sh: unknown option '$1' (try --help)" >&2; exit 2 ;;
     esac
@@ -216,6 +231,29 @@ needs_actionlint() { command -v actionlint >/dev/null 2>&1; }
 # front of you.
 # shellcheck disable=SC2329 # invoked by name from the CHECKS table
 needs_coverage() { "$PYTHON" -c 'import coverage, evdev' 2>/dev/null; }
+
+# -------------------------------------------------------------------- hosts
+
+# The suite twice more, with the package seeing Windows and then macOS: what
+# CI's `windows` and `macos` jobs catch that a Linux run cannot, so far as it
+# is a platform branch rather than a real platform API (tests/_host_view.py
+# says where that line is). Both at once, since neither needs the other.
+# shellcheck disable=SC2329 # invoked by name from the CHECKS table
+check_hosts() {
+    local host status=0
+    local -A pids=()
+    for host in win32 darwin; do
+        "$PYTHON" -m pytest -q -p no:cacheprovider --as-platform "$host" \
+            >"$LOGDIR/hosts-$host.log" 2>&1 &
+        pids[$host]=$!
+    done
+    for host in win32 darwin; do
+        wait "${pids[$host]}" || status=1
+        printf -- '-- as %s\n' "$host"
+        tail -n 18 "$LOGDIR/hosts-$host.log"
+    done
+    return "$status"
+}
 
 # --------------------------------------------------------------- full checks
 
@@ -336,6 +374,16 @@ for entry in "${active_checks[@]}"; do
     # --full on a machine without the build packages is a legitimate run, and
     # the summary says which claims it did not check.
     if [[ $guard ]] && ! "$guard"; then
+        if ((no_skip)); then
+            printf '  %-8s %sFAIL%s  %s(%s not available)%s\n' \
+                   "$name" "$RED" "$RESET" "$DIM" "$needs" "$RESET"
+            echo "$needs not available, and --no-skip was given" \
+                >"$LOGDIR/$name.log"
+            results+=("$name|FAIL|-|$LOGDIR/$name.log")
+            ((ran++)); ((failed++))
+            ((fail_fast)) && break
+            continue
+        fi
         printf '  %-8s %sSKIP%s  %s(%s not available)%s\n' \
                "$name" "$YELLOW" "$RESET" "$DIM" "$needs" "$RESET"
         results+=("$name|SKIP|-|")

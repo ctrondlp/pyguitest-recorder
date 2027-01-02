@@ -261,7 +261,7 @@ jobs:
       # happily. actionlint runs shellcheck over every embedded `run:` block,
       # which is where a workflow's shell actually lives.
       - run: pip install 'shellcheck-py==0.11.0.1' 'actionlint-py==1.7.12.25'
-      - run: shellcheck scripts/*.sh
+      - run: shellcheck scripts/*.sh scripts/hooks/*
       - run: actionlint
 
   lint-next:

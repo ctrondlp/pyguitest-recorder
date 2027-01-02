@@ -107,7 +107,12 @@ Then attach:
 ```sh
 python -m venv .venv && . .venv/bin/activate
 pip install -e '.[x11,dev]'
+git config core.hooksPath scripts/hooks
 ```
+
+The last line makes `git push` run the full gate on the commits being pushed,
+and refuse the push if it fails. It wants every tool the gate can use: the
+`wayland` extra, coverage, build, twine, shellcheck, actionlint and uv.
 
 ## Lint, types, tests
 
@@ -134,6 +139,9 @@ extra executes none of the evdev reader's statements.
 wheel built into a temporary directory, `twine check --strict` over them, and
 the tag-matches-the-packaged-version check when HEAD is a `v*` tag. An
 interpreter without the build and twine packages reports SKIP, not a pass.
+It also runs the suite on the oldest supported Python, and checks that PyPI has
+been serving the declared pyguitest floor for long enough that every CI runner
+can install it. `--no-skip` turns a SKIP into a failure.
 `-k NAME` narrows to the checks matching a name, `-v` streams output, `-q`
 prints the summary only, `-x` stops at the first failure, and `--help` lists
 them. It checks the working tree, not the index.

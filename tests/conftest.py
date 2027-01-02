@@ -6,6 +6,7 @@ in it run without an X server and without an accessibility bus behind them.
 
 import pytest
 
+import _host_view
 from pyguitest_recorder.backends.base import RawEvent
 from pyguitest_recorder.model import ElementRef, Target, WindowRef
 from pyguitest_recorder.windows import Observation
@@ -127,8 +128,18 @@ def key():
     return make
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--as-platform",
+        choices=("linux", "win32", "darwin"),
+        help="run with the package seeing this sys.platform (see _host_view.py)",
+    )
+
+
 def pytest_configure(config):
-    """Register the markers this suite defines."""
+    """Pin the platform if asked to, and register this suite's markers."""
+    if config.getoption("--as-platform"):
+        _host_view.pin(config.getoption("--as-platform"))
     config.addinivalue_line(
         "markers",
         "needs_ruff: asserts on output `ruff format` normalized; skipped without it",
