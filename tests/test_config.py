@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from pyguitest_recorder.backends import _keynames
 from pyguitest_recorder.config import ConfigError, Settings, config_paths, load_settings
 from pyguitest_recorder.config import settings as settings_module
 
@@ -457,6 +458,23 @@ def test_a_non_string_exclude_pattern_is_refused_at_load_time(tmp_path):
         load_settings(path)
 
 
+@pytest.mark.parametrize("value", ['"*Bitwarden*"', '"*"', "3", "true"])
+def test_exclude_windows_that_is_not_an_array_is_refused(tmp_path, value):
+    # `exclude_windows = "*Bitwarden*"` where an array was meant. A string is
+    # iterable, so it was walked a character at a time, and its first
+    # character is `*` -- which matches every window, so the whole recording
+    # was discarded under a clean exit.
+    path = tmp_path / "config.toml"
+    path.write_text(f"[privacy]\nexclude_windows = {value}\n")
+    with pytest.raises(ConfigError, match="must be a list of patterns"):
+        load_settings(str(path))
+
+
+def test_exclude_windows_given_as_a_string_in_code_is_refused_too():
+    with pytest.raises(ConfigError, match="must be a list of patterns"):
+        Settings(exclude_windows="*Vault*")
+
+
 def test_exclude_windows_with_record_raw_is_a_self_defeating_combination():
     # The raw stream is captured before windows are resolved, so it keeps
     # everything exclusion promised to withhold; a session file carrying both
@@ -541,3 +559,71 @@ def test_every_error_the_package_hands_a_caller_is_exported() -> None:
         "raised by the package but unimportable from it: "
         f"{ {n: found[n] for n in missing} }"
     )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "said"),
+    [
+        ("comments", "false", "true or false"),
+        ("debug", 1, "true or false"),
+        ("locators", "elements", "element, relative, absolute"),
+        ("motion", 3, "teleport"),
+        ("header", 7, "text"),
+        ("output", False, "text"),
+        ("stop_key", 5, "text"),
+    ],
+)
+def test_a_value_of_the_wrong_kind_is_refused_by_name(field, value, said):
+    with pytest.raises(ConfigError, match=rf"{field}.*{said}"):
+        Settings(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("spec", "said"),
+    [
+        ("Esc", "'Escape'"),
+        ("escape", "'Escape'"),
+        ("ctrl+PageUp", "'Prior'"),
+        ("ctl+F1", "'ctl' is not a modifier"),
+        ("", "names no key"),
+    ],
+)
+def test_a_stop_key_nothing_can_press_is_refused(monkeypatch, spec, said):
+    # The library's own answer, given for it: a host without libxkbcommon has
+    # nothing to ask, and then refuses nothing.
+    monkeypatch.setattr(_keynames, "_is_keysym", lambda name: False)
+    with pytest.raises(ConfigError, match=said):
+        Settings(stop_key=spec)
+
+
+@pytest.mark.parametrize("spec", ["F12", "ctrl+Page_Up", "super+q", "1"])
+def test_a_real_stop_key_is_accepted(spec):
+    assert Settings(stop_key=spec).stop_key == spec
+
+
+@pytest.mark.parametrize(
+    ("platform", "accepted"), [("linux", True), ("win32", False), ("darwin", False)]
+)
+def test_an_x11_only_stop_key_is_accepted_only_where_it_can_arrive(
+    monkeypatch, platform, accepted
+):
+    """The Windows and macOS backends never emit `Cyrillic_ef`; X11 does.
+
+    Only the validator's view of the platform is replaced, so every host
+    checks all three answers.
+    """
+    monkeypatch.setattr(_keynames, "sys", _FakePlatform(platform))
+    # By name, `xrecord` reads an X server on every one of them.
+    named = Settings(stop_key="Cyrillic_ef", backend="xrecord")
+    assert named.stop_key == "Cyrillic_ef"
+    if accepted:
+        assert Settings(stop_key="Cyrillic_ef").stop_key == "Cyrillic_ef"
+    else:
+        with pytest.raises(ConfigError, match="'Cyrillic_ef' is not a key name"):
+            Settings(stop_key="Cyrillic_ef")
+
+
+def test_without_libxkbcommon_an_unknown_key_name_is_let_through(monkeypatch):
+    monkeypatch.setattr(_keynames, "sys", _FakePlatform("linux"))
+    monkeypatch.setattr(_keynames, "_is_keysym", lambda name: None)
+    assert Settings(stop_key="Cyrillic_ef").stop_key == "Cyrillic_ef"

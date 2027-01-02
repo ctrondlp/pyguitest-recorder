@@ -25,7 +25,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .analyzer import MODIFIERS, chord_matches, parse_chord
+from .analyzer import (
+    HeldModifiers,
+    canonical_key,
+    chord_matches,
+    modifier_of,
+    parse_chord,
+)
 from .backends.base import RawEvent
 from .config import Settings
 
@@ -44,7 +50,7 @@ def _is_chord_press(event: RawEvent, key: str) -> bool:
 
     The one spelling of the question, asked three ways -- counting a run's
     progress (`_presses`), registering a new press (`feed`) and timing the
-    interval between taps (`_last_chord_press`) -- so the three cannot
+    interval between taps (`_last_press`) -- so the three cannot
     drift apart about what advances a run.
     """
     return event.kind == "key_press" and (not key or bool(_names(event) & {key}))
@@ -60,7 +66,7 @@ def _names(event: RawEvent) -> set[str]:
     """
     resolved = getattr(event, "keysym", "") or ""
     base = getattr(event, "base_keysym", "") or ""
-    return {name for name in (resolved, base) if name}
+    return {canonical_key(name) for name in (resolved, base) if name}
 
 
 def _presses(events: list[RawEvent], key: str = "") -> int:
@@ -123,9 +129,30 @@ class StopKey:
     """
 
     _held: list[RawEvent] = field(default_factory=list, init=False)
-    """Presses collected so far for a run that may still complete."""
+    """Presses collected so far for a run that may still complete.
 
-    _mods: set[str] = field(default_factory=set, init=False)
+    With the releases, modifiers and pointer movement that arrived among them,
+    so that a run which does not complete is handed back in order.
+    """
+
+    _last_press: float | None = field(default=None, init=False)
+    """When the run's last press of the chord's own key arrived, or None.
+
+    The interval is between the *taps* a person makes, so it has to be
+    measured against the last of those and not against whatever event happens
+    to be held last. The chord's modifiers pass through `_belongs` --
+    deliberately, so releasing and re-pressing them between taps does not
+    break the run -- and comparing against one of those meant a modifier
+    arriving in the gap kept resetting the clock: two taps further apart than
+    `interval` still completed the run, because the only comparison ever made
+    was against the modifier traffic between them.
+
+    Kept rather than looked up in `_held`, which fills with pointer movement:
+    searching back through that on every movement made each one cost as much
+    as all those before it, inside the capture callback.
+    """
+
+    _mods: HeldModifiers = field(default_factory=HeldModifiers, init=False)
     """Modifiers currently down, tracked from the stream itself.
 
     The stop key is read before normalization, so its modifier state cannot
@@ -162,44 +189,39 @@ class StopKey:
         part of that run either, and starts one of its own. And a press that
         belongs to the run is held, until either the run completes or something
         else ends it.
+
+        Pointer movement inside the interval is held with them rather than
+        ending the run: a hand resting on the mouse moves it, and a nudge
+        between the two presses made the stop key need pressing twice again.
+        Past the interval the run can no longer complete, so movement ends it
+        then, and is not held back any longer than that.
         """
         mods = self._modifiers_after(raw)
+        if raw.kind == "motion" and self._held:
+            last = self._last_press
+            if last is not None and raw.timestamp - last <= self.interval:
+                self._held.append(raw)
+                return Outcome([])
         if not self._belongs(raw, mods):
             return Outcome([*self._hand_back(), raw])
         # A press of the chord's key, as opposed to one of its modifiers
         # passing through mid-run: only the former registers as progress.
         _, key = parse_chord(self.chord)
         counted = _is_chord_press(raw, key)
-        last = self._last_chord_press(key)
+        last = self._last_press
         if counted and last is not None and raw.timestamp - last > self.interval:
             # Too slow to be one run, so the earlier presses were the
             # application's and this one starts a new run of its own.
             record = self._hand_back()
-            self._held = [raw]
+            self._held, self._last_press = [raw], raw.timestamp
             return Outcome(record, registered=counted)
         self._held.append(raw)
+        if counted:
+            self._last_press = raw.timestamp
         if self.pending_presses >= max(1, self.presses):
-            self._held = []
+            self._held, self._last_press = [], None
             return Outcome([], stop=True)
         return Outcome([], registered=counted)
-
-    def _last_chord_press(self, key: str) -> float | None:
-        """When the run's last press of the chord's own key arrived, or None.
-
-        The interval is between the *taps* a person makes, so it has to be
-        measured against the last of those and not against whatever event
-        happens to be held last. The chord's modifiers pass through
-        `_belongs` -- deliberately, so releasing and re-pressing them between
-        taps does not break the run -- and comparing against one of those
-        meant a modifier arriving in the gap kept resetting the clock: two
-        taps further apart than `interval` still completed the run, because
-        the only comparison ever made was against the modifier traffic
-        between them.
-        """
-        for event in reversed(self._held):
-            if _is_chord_press(event, key):
-                return event.timestamp
-        return None
 
     def release(self) -> list[RawEvent]:
         """Hand back whatever is held, for a run that ended without completing.
@@ -221,7 +243,7 @@ class StopKey:
         a keystroke. A completed run hands back nothing: those presses are the
         stop, and are the recorder's.
         """
-        spent, self._held = self._held, []
+        spent, self._held, self._last_press = self._held, [], None
         _, key = parse_chord(self.chord)
         # Presses of the key, not of a modifier the run let through: the
         # count is "stop-key presses that became keystrokes", and a ctrl
@@ -231,13 +253,11 @@ class StopKey:
 
     def _modifiers_after(self, raw: RawEvent) -> set[str]:
         """Track which modifiers are down, which the normalizer cannot do here."""
-        modifier = MODIFIERS.get(getattr(raw, "keysym", "") or "")
-        if modifier is not None:
-            if raw.kind == "key_press":
-                self._mods.add(modifier)
-            elif raw.kind == "key_release":
-                self._mods.discard(modifier)
-        return self._mods
+        if raw.kind == "key_press":
+            self._mods.press(raw)
+        elif raw.kind == "key_release":
+            self._mods.release(raw)
+        return self._mods.names
 
     def _belongs(self, raw: RawEvent, mods: set[str]) -> bool:
         """Whether this event belongs to a run of stop-key presses.
@@ -260,7 +280,7 @@ class StopKey:
         if raw.kind not in ("key_press", "key_release"):
             return False
         modifiers, key = parse_chord(self.chord)
-        if self._held and MODIFIERS.get(getattr(raw, "keysym", "") or "") in modifiers:
+        if self._held and modifier_of(raw) in modifiers:
             # One of this chord's own modifiers, mid-run: transparent, and
             # advancing nothing, because `pending_presses` counts presses of
             # the chord's key alone. Counting every press instead made a

@@ -130,17 +130,19 @@ as the check key can then never be typed into the recorded application again.
 
 ## Recording hovers and menus
 
-By default pointer movement is recorded only as part of a drag — a recording
-full of every intermediate position is noise, not a test.
+Hovers are recorded without asking. Where the pointer rests for
+`hover_threshold` seconds (0.3 by default), the script moves it there and waits,
+which is what opens a submenu, shows a tooltip, or reveals a toolbar's controls.
+Rest on the thing for a moment rather than passing over it. Set
+`hover_threshold = 0` to record clicks, drags and keys only.
 
-Anything driven by *hovering* needs the movement itself:
+The movement *between* those places is left out: a recording full of every
+intermediate position is noise, not a test. Ask for it when the path itself
+matters — a gesture, or something drawn:
 
 ```sh
 pyguitest-recorder --record-motion
 ```
-
-Use it for a menu that opens on hover, a tooltip you want to assert on, or a
-toolbar that reveals controls under the pointer.
 
 A click on an open menu is recorded by the item's name --
 `gui.menu_item("New").click()` after `gui.element(role=Role.MENU, name="File")
@@ -192,8 +194,9 @@ writes in clear.
 `--exclude-window PATTERN` keeps whole windows out of the recording rather
 than redacting what was typed into them — anything typed, clicked or dragged
 in a window whose title or app_id matches the pattern never reaches the
-session file or the script at all. Patterns are case-insensitive globs and the
-flag repeats:
+session file or the script at all. Patterns are case-insensitive globs, the
+flag repeats, and what it names is added to any `exclude_windows` your config
+file lists rather than replacing it — a standing exclusion stays in force:
 
 ```sh
 pyguitest-recorder --exclude-window '*Bitwarden*' --exclude-window 'signal'

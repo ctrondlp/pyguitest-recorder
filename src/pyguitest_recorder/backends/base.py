@@ -34,7 +34,17 @@ __all__ = [
     "pending_from",
 ]
 
-PORTABLE_BASE_KEYS = frozenset({"Tab", "Print", "Pause"})
+CANONICAL_KEYS = {
+    "Page_Up": "Prior",
+    "Page_Down": "Next",
+    "KP_Page_Up": "KP_Prior",
+    "KP_Page_Down": "KP_Next",
+}
+"""Keys X11 gives two names, and the one every capture backend records."""
+
+PORTABLE_BASE_KEYS = frozenset(
+    {"Tab", "Print", "Pause", "Alt_L", "Alt_R", "Shift_L", "Shift_R"}
+)
 """Named keys a *shifted* keysym may be rewritten to as its base spelling.
 
 `RawEvent.base_keysym` is offered wherever both keysyms name a character --
@@ -67,7 +77,13 @@ hex keysym nothing can press either way. `tests/test_keysyms.py` is the
 authority that each name here really does resolve on every replay backend;
 this set must stay a subset of the vocabulary that file holds to them, and a
 name added here without going through that check is a name that can raise at
-replay."""
+replay.
+
+`Alt_L` and `Alt_R` are here because a PC keymap puts `Meta_L`/`Meta_R` on their
+shift level, so Alt pressed while Shift is down arrives as Meta -- a different
+modifier, and the chord built on it pressed the Windows key. `Shift_L` and
+`Shift_R` carry `ISO_Next_Group` there on a keymap that switches layouts with
+Alt+Shift."""
 
 RawKind = Literal[
     "motion",
@@ -104,6 +120,14 @@ class RawEvent:
     not fill this in. See `analyzer/normalize.py`'s `_on_key_press`, which is
     where the choice between the two is made.
 
+    `keycode` identifies the *physical* key in whatever numbering the backend
+    reads -- an X keycode, an evdev code, a Windows virtual key, a Mac virtual
+    keycode -- and 0 means "not said". It is only ever compared with another
+    `keycode` of the same recording. A release has to be paired with its press
+    by this and not by `keysym`, because the name a key resolves to depends on
+    what else is down: Shift then Alt, with Shift let go first, presses
+    `Meta_L` and releases `Alt_L`. See `HeldModifiers`.
+
     `injected` is False everywhere except the win32 backend, which is the one
     capture source that can actually tell: `KBDLLHOOKSTRUCT`/`MSLLHOOKSTRUCT`
     carry `LLKHF_INJECTED`/`LLMHF_INJECTED`, a bit XRecord has no equivalent
@@ -124,6 +148,7 @@ class RawEvent:
     text: str = ""
     base_keysym: str | None = None
     injected: bool = False
+    keycode: int = 0
 
     def to_dict(self) -> dict[str, object]:
         """Serialize for the raw diagnostic log."""
@@ -140,6 +165,7 @@ class RawEvent:
             "text": self.text,
             "base_keysym": self.base_keysym,
             "injected": self.injected,
+            "keycode": self.keycode,
         }
 
 

@@ -1307,6 +1307,13 @@ class Recorder:
         gap = getattr(self._backend, "hook_lost_seconds", None)
         if isinstance(gap, float):
             self.recording.environment.notes.append(_hook_lost_note(gap))
+        missed = getattr(self._backend, "missed_events", 0)
+        if isinstance(missed, int) and missed:
+            self.recording.environment.notes.append(
+                f"{missed} input event(s) could not be read and are missing from "
+                f"this recording (the first failed with "
+                f"{getattr(self._backend, 'missed_reason', '')})"
+            )
         if self._injected_keys or self._injected_text_keys:
             # Both halves, because an auto-typed password is *only* the half
             # this recorder deliberately did not keep by name -- a note that

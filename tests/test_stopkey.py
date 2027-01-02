@@ -127,12 +127,43 @@ def test_a_press_held_when_the_stream_ends_is_counted_as_handed_back():
     assert stop.passed == 1
 
 
-def test_a_non_key_event_ends_a_run_and_is_recorded_itself():
+def test_a_click_ends_a_run_and_is_recorded_itself():
     stop = StopKey()
     stop.feed(key(1.0))
-    outcome = stop.feed(motion(1.1))
+    outcome = stop.feed(RawEvent(kind="button_press", timestamp=1.1, button=1))
     assert not outcome.stop
-    assert [e.kind for e in outcome.record] == ["key_press", "motion"]
+    assert [e.kind for e in outcome.record] == ["key_press", "button_press"]
+
+
+def test_pointer_movement_between_the_presses_does_not_cancel_the_stop():
+    stop = StopKey()
+    stop.feed(key(1.0))
+    assert stop.feed(motion(1.1)) == Outcome([])
+    assert stop.pending_presses == 1
+    stop.feed(key(1.2, kind="key_release"))
+    stop.feed(motion(1.3))
+    assert stop.feed(key(1.4)) == Outcome([], stop=True)
+    assert stop.release() == []
+
+
+def test_movement_held_with_a_run_that_breaks_is_recorded_in_order():
+    stop = StopKey()
+    stop.feed(key(1.0))
+    stop.feed(motion(1.1))
+    outcome = stop.feed(key(1.2, keysym="a"))
+    assert [e.timestamp for e in outcome.record] == [1.0, 1.1, 1.2]
+    assert stop.passed == 1
+
+
+def test_movement_past_the_interval_ends_the_run():
+    # Movement does not extend the time allowed between presses, and is not
+    # held once the run can no longer complete.
+    stop = StopKey(interval=1.0)
+    stop.feed(key(1.0))
+    stop.feed(motion(1.9))
+    outcome = stop.feed(motion(2.1))
+    assert [e.timestamp for e in outcome.record] == [1.0, 1.9, 2.1]
+    assert stop.feed(key(2.2)) == Outcome([], registered=True)
 
 
 def test_a_chord_needs_its_modifier():
@@ -264,3 +295,29 @@ def test_a_stop_key_with_no_base_spelling_is_unaffected():
     stop = StopKey(presses=1)  # Escape by default: no shifted variant
     event = RawEvent(kind="key_press", timestamp=1.0, keysym="Escape")
     assert stop.feed(event).stop
+
+
+def test_movement_between_the_presses_is_not_searched_again_each_time(monkeypatch):
+    from pyguitest_recorder import stopkey
+
+    asked = []
+    real = stopkey._is_chord_press
+    monkeypatch.setattr(
+        stopkey, "_is_chord_press", lambda *a: asked.append(1) or real(*a)
+    )
+    stop = StopKey()
+    stop.feed(key(1.0))
+    asked.clear()
+    for n in range(500):
+        assert stop.feed(motion(1.0 + n / 1000)) == Outcome([])
+    assert not asked
+    assert stop.feed(key(1.9)).stop
+
+
+def test_a_run_that_was_handed_back_does_not_time_the_next_one():
+    stop = StopKey()
+    stop.feed(key(1.0))
+    stop.feed(key(1.1, "a"))
+    assert stop.feed(motion(1.2)) == Outcome([motion(1.2)])
+    assert stop.feed(key(9.0)) == Outcome([], registered=True)
+    assert stop.feed(key(9.5)).stop

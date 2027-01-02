@@ -355,7 +355,7 @@ dependencies = [
     # `&` sigil a recorded AltGr chord is rendered as: below it Windows
     # pressed the right Alt alone, which is plain Alt on a layout without a
     # third level, so the replay reached for a menu accelerator instead.
-    "pyguitest>=0.40.0",
+    "pyguitest>=0.41.0",
     # tomllib is 3.11+; 3.10 reads the configuration file through tomli.
     "tomli>=2.0; python_version < '3.11'",
 ]

@@ -22,6 +22,7 @@ import sys
 import textwrap
 import threading
 import time
+import types
 
 import pytest
 
@@ -1227,7 +1228,7 @@ class TestKeysymVocabulary:
         # every backend but uinput, eiinput included. "" is the contract's
         # spelling for a key this table cannot name portably; a key worth
         # replaying earns a `_KEYSYMS` entry by passing test_keysyms.py.
-        keysym, text = keysym_and_text(e.KEY_VOLUMEUP, False)
+        keysym, text = keysym_and_text(e.KEY_KBDILLUMUP, False)
         assert keysym == "" and text == ""
         keysym, text = keysym_and_text(0x7FFF, False)  # no kernel name either
         assert keysym == "" and text == ""
@@ -2224,3 +2225,94 @@ class TestPointerPositionIsTrustworthy:
             "/dev/input/event1": self._mouse(),
         }
         assert self._answer(monkeypatch, caps) is False
+
+
+@pytest.mark.skipif(
+    XkbTranslator.create("us") is None, reason="libxkbcommon.so.0 not loadable"
+)
+class TestLocksAlreadyOn:
+    """Num Lock is lit before the recording starts, on most desktops."""
+
+    @staticmethod
+    def _typed(*lit):
+        backend = WaylandCaptureBackend([])
+        backend._devices = [
+            types.SimpleNamespace(leds=lambda: list(lit)),
+            types.SimpleNamespace(),  # a pointer: no lights to ask about
+        ]
+        backend._xkb = XkbTranslator.create("us")
+        backend._xkb.toggle_locks(backend._lit_locks(e))
+        return [backend._xkb.key(code, True)[:2] for code in (e.KEY_KP7, e.KEY_A)]
+
+    def test_the_keypad_types_digits_when_num_lock_is_lit(self):
+        assert self._typed(e.LED_NUML) == [("KP_7", "7"), ("a", "a")]
+
+    def test_it_moves_the_cursor_when_it_is_not(self):
+        assert self._typed() == [("KP_Home", ""), ("a", "a")]
+
+    def test_caps_lock_gives_capitals(self):
+        assert self._typed(e.LED_CAPSL) == [("KP_Home", ""), ("A", "A")]
+
+
+@pytest.mark.skipif(
+    XkbTranslator.create("us") is None, reason="libxkbcommon.so.0 not loadable"
+)
+class TestALockPressedWhileStarting:
+    """Pressed once the devices were open, before their lights were read."""
+
+    @staticmethod
+    def _backend(*lit):
+        backend = WaylandCaptureBackend([])
+        backend._devices = [
+            types.SimpleNamespace(
+                leds=lambda: list(lit),
+                capabilities=lambda: {e.EV_LED: [e.LED_NUML, e.LED_CAPSL]},
+            )
+        ]
+        backend._clock_offset = 0.0
+        backend._xkb = XkbTranslator.create("us")
+        backend._xkb.toggle_locks(backend._lit_locks(e))
+        assert backend._has_lights(e)
+        backend._lights_read_at = 1000.0
+        return backend
+
+    @staticmethod
+    def _tap(backend, code, ts):
+        _feed(
+            backend,
+            _FakeEvent(e.EV_KEY, code, 1, ts),
+            _FakeEvent(e.EV_KEY, code, 0, ts + 0.01),
+        )
+
+    def _types(self, backend, code=e.KEY_KP7):
+        _drain(backend)
+        self._tap(backend, code, 1002.0)
+        return _drain(backend)[0].text
+
+    def test_a_press_the_light_already_showed_is_not_counted_twice(self):
+        backend = self._backend(e.LED_NUML)
+        self._tap(backend, e.KEY_NUMLOCK, 999.9)
+        assert [raw.keysym for raw in _drain(backend)] == ["Num_Lock"] * 2
+        assert self._types(backend) == "7"
+
+    def test_a_press_the_light_had_not_shown_yet_counts_when_it_does(self):
+        backend = self._backend()
+        self._tap(backend, e.KEY_NUMLOCK, 999.9)
+        _feed(backend, _FakeEvent(e.EV_LED, e.LED_NUML, 1, 1000.1))
+        assert self._types(backend) == "7"
+
+    def test_caps_lock_the_same(self):
+        backend = self._backend(e.LED_CAPSL)
+        self._tap(backend, e.KEY_CAPSLOCK, 999.9)
+        assert self._types(backend, e.KEY_A) == "A"
+
+    def test_a_press_since_counts_at_once_and_its_light_changes_nothing(self):
+        backend = self._backend(e.LED_NUML)
+        self._tap(backend, e.KEY_NUMLOCK, 1000.1)
+        _feed(backend, _FakeEvent(e.EV_LED, e.LED_NUML, 0, 1000.2))
+        assert self._types(backend) == ""
+
+    def test_another_key_from_before_is_still_held(self):
+        backend = self._backend()
+        _feed(backend, _FakeEvent(e.EV_KEY, e.KEY_LEFTSHIFT, 1, 999.9))
+        assert self._types(backend, e.KEY_A) == "A"

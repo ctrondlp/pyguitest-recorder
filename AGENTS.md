@@ -104,9 +104,19 @@ over the workflow, and the coverage floor, mirroring
 run here is what CI means. The last three report SKIP where the tool is absent
 (shellcheck and actionlint are pinned in CI's lint job rather than in the `dev`
 extra; the coverage floor needs evdev, since that is the extra it was measured
-with). `--full` adds the sdist/wheel build and `twine check --strict`; `live`
+with). `--full` adds the sdist/wheel build, `twine check --strict`, the suite on the
+oldest supported Python, and a check that PyPI is serving the pyguitest floor;
+`live`
 (recording a real application on a real X server) is deliberately not covered
 — see the script's own header before running it by hand.
+
+The `hosts` check repeats the suite with the package seeing Windows and then
+macOS. A test whose answer depends on the platform must pin the platform
+itself, for every answer, rather than assert the one its author's host gives.
+
+`scripts/hooks/pre-push` runs the full gate on each commit being pushed and
+refuses the push if it fails. Enable it once per clone with
+`git config core.hooksPath scripts/hooks`, and do not bypass it.
 
 Fix lint/format/type issues right the first time rather than looping
 edit-check-edit-check; run the full gate once near the end of a change, not

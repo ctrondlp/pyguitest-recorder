@@ -1844,3 +1844,17 @@ class TestTheHookHealthHeartbeat:
         made = Win32CaptureBackend()
         made.stop()
         assert made.hook_lost_seconds is None
+
+
+def test_an_event_a_hook_could_not_read_is_counted(monkeypatch):
+    patch_windows(monkeypatch)
+    made = Win32CaptureBackend()
+
+    def fail(*_args):
+        raise OSError("bad structure")
+
+    made._record_mouse = fail
+    made._on_mouse_event(HC_ACTION, 0, 0)
+    made._on_mouse_event(HC_ACTION, 0, 0)
+    assert made.missed_events == 2
+    assert made.missed_reason == "OSError: bad structure"

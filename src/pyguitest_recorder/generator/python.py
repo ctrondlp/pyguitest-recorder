@@ -55,9 +55,10 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, fields, replace
-from typing import Literal
+from typing import Any, Literal
 
 from ..model import (
     CHECKS,
@@ -93,7 +94,7 @@ __all__ = [
     "ValidationError",
 ]
 
-PROFILE = "pyguitest-0.40"
+PROFILE = "pyguitest-0.41"
 """The API profile this generator targets, recorded in the output header.
 
 Bumped with the pyguitest whose surface the emitted calls were actually
@@ -253,9 +254,14 @@ Alt: a menu accelerator in place of the chord that was recorded. 0.40.0
 presses Ctrl with it, which is what AltGr is there. The same release has
 `expect_window` answer with the focused window when several share a title,
 where Sway, Hyprland, KDE and GNOME could hand back the one behind it.
+
+0.41 is a requirement twice over. A chord on the Pause key renders as
+`{PAU}`, which does not exist below it. And a horizontal scroll recorded on a
+Mac is written with positive `dx` meaning right, which `macquartz` scrolled
+left before 0.41.0 -- so an older one replays it backwards with no error.
 """
 
-FLOOR = "0.40.0"
+FLOOR = "0.41.0"
 """The oldest pyguitest a generated script replays correctly on every platform.
 
 What `--require-version` writes into a script (`_require_version_line`), and
@@ -608,6 +614,31 @@ def _opened_in_the_same_process(opener: Click, appeared: WindowRef | None) -> bo
     return clicked.pid == appeared.pid
 
 
+def _continued_runs(recording: Recording) -> set[int]:
+    """The runs into a field of unknown content that was typed into before.
+
+    What a password field held is never read, so `prior_text` cannot say that
+    such a run adds to an earlier one: a password typed around a press of Num
+    Lock came back as its last part alone, each part having replaced the one
+    before. The recording itself says it. Keystrokes are right whatever
+    happened in between, too, because a field emptied by its application takes
+    them the same way, and one emptied by hand was emptied by recorded keys.
+    """
+    found: set[int] = set()
+    typed: set[tuple[str, str, tuple[tuple[str, str], ...]]] = set()
+    for event in recording.events:
+        if not isinstance(event, TextInput):
+            continue
+        element = event.target.element if event.target else None
+        if element is None:
+            continue
+        field_key = (element.role, element.name, element.path)
+        if event.prior_text is None and field_key in typed:
+            found.add(id(event))
+        typed.add(field_key)
+    return found
+
+
 def _caret_clicks(recording: Recording) -> set[int]:
     """The clicks that placed a caret a later run of typing went in at.
 
@@ -617,7 +648,9 @@ def _caret_clicks(recording: Recording) -> set[int]:
     wanted it. Nothing between the two has to be skipped by kind -- a pause, a
     hover, a wait all leave the caret alone -- so the search is simply
     backwards for the first click on that element, and it stops at a click
-    elsewhere, which would have moved the caret out of this field.
+    elsewhere, which would have moved the caret out of this field. It stops at
+    an earlier run of typing too: that one left the caret after its own text,
+    as `set_text` does, so this one goes on from there.
 
     A run with no such click (one reached by Tab, by an accelerator, or by the
     application focusing the field) pairs with nothing, and needs nothing: the
@@ -625,17 +658,18 @@ def _caret_clicks(recording: Recording) -> set[int]:
     caret the toolkit leaves is the caret the recording had.
     """
     found: set[int] = set()
+    continued = _continued_runs(recording)
     for index, event in enumerate(recording.events):
-        if not isinstance(event, TextInput) or _replaces_the_value(event):
+        if not isinstance(event, TextInput) or _replaces_the_value(event, continued):
             continue
         element = event.target.element if event.target else None
         if element is None:
             continue
         for earlier in reversed(recording.events[:index]):
-            if not isinstance(earlier, Click):
+            if not isinstance(earlier, (Click, TextInput)):
                 continue
-            clicked = earlier.target.element
-            if clicked is None:
+            clicked = earlier.target.element if earlier.target else None
+            if clicked is None or isinstance(earlier, TextInput):
                 break
             if (clicked.role, clicked.name, clicked.path) != (
                 element.role,
@@ -648,7 +682,7 @@ def _caret_clicks(recording: Recording) -> set[int]:
     return found
 
 
-def _replaces_the_value(event: TextInput) -> bool:
+def _replaces_the_value(event: TextInput, continued: set[int]) -> bool:
     """Whether setting this field's value is the same act as the run recorded.
 
     True for a field that was empty when the typing began, where the two end
@@ -668,7 +702,9 @@ def _replaces_the_value(event: TextInput) -> bool:
     `prior_text` existed, a sensitive run (never read, so the secret cannot
     reach the recording by this hand either), a field whose text the bridge
     would not give up. Every one of them renders exactly as it did before this
-    existed, which is also the rendering five platforms' live runs measured.
+    existed, which is also the rendering five platforms' live runs measured --
+    unless it is one of the `continued` runs, which `_continued_runs` found to
+    add to text typed earlier in the recording.
 
     The prefix test is the race named on `TextInput.prior_text`: the read
     happens as the run opens and the application may already have taken the
@@ -678,6 +714,8 @@ def _replaces_the_value(event: TextInput) -> bool:
     replacement -- and buys every ordinary login form keeping the rendering
     that was measured on it.
     """
+    if id(event) in continued:
+        return False
     prior = event.prior_text
     return prior is None or not prior or event.text.startswith(prior)
 
@@ -1221,6 +1259,10 @@ class GeneratorOptions:
     """
 
 
+_Scope = tuple[str, ...]
+"""A container to look inside: its role and name, then, for a window that was
+renamed around the event, anything else it may be called at that point."""
+
 _ElementKey = tuple[str, str, tuple[tuple[str, str], ...]]
 """An element's (role, name, ancestry path) -- what tells two mentions of the
 same widget apart from two different widgets that happen to share a role and
@@ -1351,6 +1393,9 @@ class _State:
     read as 0.2s, under the floor, on an interval the recording had spent 0.9s
     on. `_settle_after_key_action` subtracts the two timestamps instead.
     """
+    upcoming: Any = None
+    """What is rendered after the current event, or None at the end."""
+
     replayed_until: float | None = None
     """The recording time the script has replayed up to, under `verbatim`.
 
@@ -1371,7 +1416,7 @@ class _State:
     `write_text` of a generated script as clear-text handling of a secret.
     """
     warnings: list[str] = field(default_factory=list)
-    element_scopes: dict[_ElementKey, tuple[str, str]] = field(default_factory=dict)
+    element_scopes: dict[_ElementKey, _Scope] = field(default_factory=dict)
     """Ambiguous element identity -> the ancestor that disambiguates it.
 
     Computed once, over the whole recording, before rendering starts -- see
@@ -1386,7 +1431,7 @@ class _State:
     them apart. The header warning is the whole story for these.
     """
 
-    scope_vars: dict[tuple[str, str], str] = field(default_factory=dict)
+    scope_vars: dict[_Scope, str] = field(default_factory=dict)
     """Ancestor (role, name) -> the variable it was bound to, so two elements
     needing the same scoping container share one lookup rather than
     searching for it twice."""
@@ -1405,6 +1450,9 @@ class _State:
     Computed over the whole recording before rendering, like `opening_clicks`
     and for the same reason. See `_menu_walk_clicks`.
     """
+
+    continued_runs: set[int] = field(default_factory=set)
+    """Runs that add to text typed earlier. See `_continued_runs`."""
 
     caret_clicks: set[int] = field(default_factory=set)
     """`id()` of each Click whose point is what placed a caret.
@@ -1459,7 +1507,7 @@ class _State:
     """One entry per action counted into `aimed_relative`/`aimed_absolute`,
     in file order -- the detail half of `TargetingReport`."""
 
-    waited_scopes: set[tuple[str, str]] = field(default_factory=set)
+    waited_scopes: set[_Scope] = field(default_factory=set)
     """The ancestors whose *presence* the script has already waited for.
 
     A binding in `scope_vars` is not a wait: one made for a click looked the
@@ -1766,7 +1814,7 @@ def _iter_element_refs(recording: Recording) -> Iterator[ElementRef]:
 
 def _compute_element_scopes(
     recording: Recording,
-) -> tuple[dict[_ElementKey, tuple[str, str]], list[str], set[_ElementKey]]:
+) -> tuple[dict[_ElementKey, _Scope], list[str], set[_ElementKey]]:
     """Which addressable elements need `within=` to replay correctly.
 
     Two elements collide when they share a (role, name) pyguitest would
@@ -1795,7 +1843,7 @@ def _compute_element_scopes(
             continue
         key: _ElementKey = (ref.role, ref.name, ref.path)
         groups.setdefault((ref.role, ref.name), {})[key] = ref
-    scopes: dict[_ElementKey, tuple[str, str]] = {}
+    scopes: dict[_ElementKey, _Scope] = {}
     warnings: list[str] = []
     ambiguous: set[_ElementKey] = set()
     for (role, name), members in groups.items():
@@ -1976,7 +2024,14 @@ def _one_line(text: str) -> str:
     than splitting on `\n` alone, so a `\r` or any other boundary it knows
     cannot do it either.
     """
-    return " ".join(text.splitlines())
+    return _UNWRITABLE.sub(
+        lambda found: ascii(found.group())[1:-1], " ".join(text.splitlines())
+    )
+
+
+_UNWRITABLE = re.compile("[\x00-\x08\x0e-\x1f\x7f\ud800-\udfff]")
+"""Characters a source file cannot hold: Python refuses a NUL anywhere in one,
+and half of a surrogate pair cannot be encoded to write it."""
 
 
 def _literal(value: str | int | float | bool | None) -> str:
@@ -1991,7 +2046,11 @@ def _literal(value: str | int | float | bool | None) -> str:
     return ast.unparse(ast.Constant(value))
 
 
-def _identifier(base: str, taken: set[str]) -> str:
+_ORIGIN_SUFFIXES = ("_x", "_y")
+"""What `_ensure_geometry` appends to a window's variable for its origin."""
+
+
+def _identifier(base: str, taken: set[str], companions: tuple[str, ...] = ()) -> str:
     """Make a readable, unique Python identifier from a window's identity.
 
     Reverse-DNS app ids are common and their leading segments carry no
@@ -2005,10 +2064,25 @@ def _identifier(base: str, taken: set[str]) -> str:
     """
     if base.count(".") >= 2 and " " not in base:
         base = base.rsplit(".", 1)[-1]
-    cleaned = "".join(c if c.isalnum() else "_" for c in base.lower()).strip("_")
+    # Normalized the way Python itself normalizes an identifier (NFKC) and
+    # *before* anything is decided about it, then kept character by character
+    # only where the language accepts that character in a name. Both halves
+    # are load-bearing. `str.isalnum` is true for a superscript, a subscript,
+    # a vulgar fraction and a circled digit, none of which Python allows, so
+    # a window titled `x² calc` was bound to `x²_calc` and the whole script
+    # was a SyntaxError -- a recording that produced a file which could not
+    # run. And a name Python reads as another name has to be compared as the
+    # name it will be: a fullwidth spelling of `gui` is the identifier `gui` to the
+    # parser, so it slipped past the reserved-name check below and rebound
+    # the session the rest of the script calls.
+    normalized = unicodedata.normalize("NFKC", base).lower()
+    normalized = unicodedata.normalize("NFKC", normalized)
+    cleaned = "".join(c if f"_{c}".isidentifier() else "_" for c in normalized).strip(
+        "_"
+    )
     while "__" in cleaned:
         cleaned = cleaned.replace("__", "_")
-    if not cleaned or cleaned[0].isdigit():
+    if not cleaned or not cleaned[0].isidentifier():
         cleaned = f"win_{cleaned}" if cleaned else "win"
     if keyword.iskeyword(cleaned) or keyword.issoftkeyword(cleaned):
         cleaned = f"{cleaned}_window"
@@ -2019,7 +2093,7 @@ def _identifier(base: str, taken: set[str]) -> str:
     if len(cleaned) > 28 and "_" in candidate[1:]:
         candidate = candidate.rsplit("_", 1)[0]
     suffix = 2
-    while candidate in taken:
+    while {candidate, *(candidate + end for end in companions)} & taken:
         candidate = f"{cleaned[:26]}_{suffix}"
         suffix += 1
     return candidate
@@ -2053,6 +2127,7 @@ class PythonGenerator:
         state = _State()
         state.natural_motion = _NATURAL_MOTION in _session_methods()
         state.session_type = recording.environment.session_type
+        state.continued_runs = _continued_runs(recording)
         state.caret_clicks = _caret_clicks(recording)
         state.opening_clicks = _opening_clicks(recording)
         state.menu_walk_clicks = _menu_walk_clicks(recording)
@@ -2082,7 +2157,8 @@ class PythonGenerator:
                 f"move under motion = {self.options.motion!r} was rendered as a "
                 "teleport"
             )
-        for item in _group_motion(recording.events, self.options):
+        items = list(_group_motion(recording.events, self.options))
+        for item, state.upcoming in zip(items, [*items[1:], None], strict=False):
             if isinstance(item, _MotionRun):
                 self._emit_motion_run(item, state)
             else:
@@ -2277,10 +2353,28 @@ class PythonGenerator:
 
     def _emit_pause(self, event: Pause, state: _State) -> None:
         """Render an explicit sleep, which is always a last resort."""
+        seconds = event.seconds
+        hover = state.upcoming
+        if (
+            self.options.motion != "verbatim"
+            and isinstance(hover, MouseMove)
+            and hover.dwell
+        ):
+            # The same idle seconds, recorded twice: as the gap between two
+            # actions, and as the rest the pointer took during it. The hover
+            # waits once it has put the pointer there, which is the half that
+            # does something, so only what it leaves over is waited here.
+            # (`verbatim` keeps a clock, which settles this by itself.)
+            spent = min(hover.dwell, _HOVER_WAIT_CAP)
+            begins = max(event.timestamp, hover.timestamp)
+            ends = min(event.timestamp + seconds, hover.timestamp + hover.dwell)
+            seconds -= min(spent, max(0.0, ends - begins))
+            if seconds < _VERBATIM_HOVER_FLOOR:
+                return
         state.capabilities.add("TIMING")
         if self.options.comments:
             state.lines.append("# no state change to synchronize on here")
-        state.lines.append(f"gui.wait({event.seconds:.2f})")
+        state.lines.append(f"gui.wait({seconds:.2f})")
         if self.options.motion == "verbatim":
             # A Pause is timestamped where the idle it stands for *began* (see
             # `_gap`), so `_wait_for_gap` has only carried the clock as far as
@@ -3163,6 +3257,8 @@ class PythonGenerator:
         """
         state.capabilities.update({"POINTER_MOVE", "POINTER_BUTTON", "TIMING"})
         button = "" if event.button == 1 else f", button={event.button}"
+        if event.start.screen:
+            button += f", screen={event.start.screen}"
         if _dragged_its_own_window(event):
             self._tally_aim(
                 None,
@@ -3337,7 +3433,7 @@ class PythonGenerator:
             and element is not None
             and element.role in _TEXT_ROLES
             and element.name
-            and _replaces_the_value(event)
+            and _replaces_the_value(event, state.continued_runs)
         ):
             state.capabilities.update({"ELEMENT_TREE", "ELEMENT_ACTION"})
             # Scoped like every other named lookup. This one was left
@@ -3433,7 +3529,11 @@ class PythonGenerator:
         says at save time that it holds what was on screen.
         """
         element = event.target.element if event.target else None
-        if element is None or not element.name or _replaces_the_value(event):
+        if (
+            element is None
+            or not element.name
+            or _replaces_the_value(event, state.continued_runs)
+        ):
             return
         self._comment(
             f"{element.name!r} already held text when this was recorded, so this "
@@ -3762,7 +3862,7 @@ class PythonGenerator:
         """
         return self.options.locators == "element" and element.addressable
 
-    def _scope_for(self, element: ElementRef, state: _State) -> tuple[str, str] | None:
+    def _scope_for(self, element: ElementRef, state: _State) -> _Scope | None:
         """The `within=` scope for `element`: collision first, window second.
 
         The one place this is decided, for the three emitters that need the
@@ -3781,6 +3881,8 @@ class PythonGenerator:
         scope = state.element_scopes.get(key)
         if scope is None and key not in state.ambiguous_elements:
             scope = _window_scope(element)
+        if scope is not None and scope[0] in _SCOPE_ROLES and element.former_titles:
+            scope = (*scope, *element.former_titles)
         return scope
 
     def _element_expr(self, element: ElementRef | None, state: _State) -> str | None:
@@ -3823,7 +3925,7 @@ class PythonGenerator:
         return f"gui.element({args}, name={_literal(element.name)}, within={within})"
 
     def _ancestor_var(
-        self, ancestor: tuple[str, str], state: _State, wait: float | None = None
+        self, ancestor: _Scope, state: _State, wait: float | None = None
     ) -> str:
         """Bind a disambiguating ancestor to a variable, finding it once.
 
@@ -3854,10 +3956,9 @@ class PythonGenerator:
             if wait is not None and ancestor not in state.waited_scopes:
                 self._emit_scope_wait(ancestor, wait, state)
             return state.scope_vars[ancestor]
-        role, name = ancestor
+        role, name, *former = ancestor
         state.capabilities.add("ELEMENT_TREE")
-        taken = set(state.scope_vars.values()) | set(state.windows.values()) | _RESERVED
-        var_name = _identifier(name or role, taken)
+        var_name = _identifier(name or role, self._taken_names(state))
         if wait is not None and role in _SCOPE_ROLES and name:
             # `window_element` does not wait -- it is `find_window`'s
             # element-returning sibling and raises the same way -- so the
@@ -3884,13 +3985,13 @@ class PythonGenerator:
             state.scope_vars[ancestor] = var_name
             state.waited_scopes.add(ancestor)
             return var_name
-        state.lines.append(f"{var_name} = {self._ancestor_lookup(role, name, state)}")
+        state.lines.append(
+            f"{var_name} = {self._ancestor_lookup(role, name, state, former)}"
+        )
         state.scope_vars[ancestor] = var_name
         return var_name
 
-    def _emit_scope_wait(
-        self, ancestor: tuple[str, str], wait: float, state: _State
-    ) -> None:
+    def _emit_scope_wait(self, ancestor: _Scope, wait: float, state: _State) -> None:
         """Emit the wait that makes a scope safe to look up, and record it.
 
         Two spellings, matching the two kinds of ancestor `_ancestor_lookup`
@@ -3904,12 +4005,13 @@ class PythonGenerator:
         form in `_ancestor_var` gives: `wait_for_element` answers None on
         timeout and `within=None` means *unscoped*, not "not found".
         """
-        role, name = ancestor
+        role, name, *former = ancestor
         if role in _SCOPE_ROLES and name:
             state.capabilities.add("WINDOW_LIST")
             state.needs_re = True
             state.lines.append(
-                f"gui.expect_window({_exact_title_pattern(name)}, timeout={wait:g})"
+                f"gui.expect_window({_exact_title_pattern(name, *former)}, "
+                f"timeout={wait:g})"
             )
         else:
             args = self._role_arg(role, state)
@@ -3919,7 +4021,9 @@ class PythonGenerator:
             )
         state.waited_scopes.add(ancestor)
 
-    def _ancestor_lookup(self, role: str, name: str, state: _State) -> str:
+    def _ancestor_lookup(
+        self, role: str, name: str, state: _State, former: Sequence[str] = ()
+    ) -> str:
         """How to find a scoping ancestor, by the kind of thing it is.
 
         A *toplevel* ancestor is found with `window_element`, not with
@@ -3963,7 +4067,14 @@ class PythonGenerator:
         """
         if role in _SCOPE_ROLES and name:
             state.needs_re = True
-            return f"gui.window_element({_exact_title_pattern(name)})"
+            # Waits, because the title may be one the step before has only
+            # just asked for: a click that renames its window returns before
+            # the accessible name has changed, and the recording leaves no
+            # pause there to wait in.
+            return (
+                f"gui.window_element({_exact_title_pattern(name, *former)}, "
+                f"timeout={self.options.default_timeout:g})"
+            )
         args = self._role_arg(role, state)
         return f"gui.element({args}, name={_literal(name)})"
 
@@ -4085,6 +4196,17 @@ class PythonGenerator:
         # means something different now.
         state.pointer = None
 
+    def _taken_names(self, state: _State) -> set[str]:
+        """Every name a new variable may not use, each window's origin included.
+
+        `_ensure_geometry` binds `<window>_x` and `<window>_y`, so a second
+        window titled "Report X" beside one titled "Report" took the variable
+        the first one's origin is read into, and was replaced by a number.
+        """
+        windows = set(state.windows.values())
+        origins = {f"{name}{end}" for name in windows for end in _ORIGIN_SUFFIXES}
+        return windows | origins | set(state.scope_vars.values()) | _RESERVED
+
     def _window_var(
         self, window: WindowRef, state: _State, timeout: float | None = None
     ) -> str:
@@ -4127,7 +4249,8 @@ class PythonGenerator:
             # reservation has to run both ways or whichever is bound second
             # silently reassigns the first. See `_ancestor_var`, which has
             # always reserved these window names.
-            set(state.windows.values()) | set(state.scope_vars.values()) | _RESERVED,
+            self._taken_names(state),
+            companions=_ORIGIN_SUFFIXES,
         )
         state.windows[key] = name
         wait = timeout if timeout is not None else self.options.default_timeout
@@ -4894,8 +5017,10 @@ def _title_pattern(title: str) -> str:
     return _literal(title)
 
 
-def _exact_title_pattern(title: str) -> str:
+def _exact_title_pattern(title: str, *former: str) -> str:
     r"""Render a title as a pattern matching that title and nothing longer.
+
+    Or any of `former`, for a window recorded as it was being renamed.
 
     `window_element` matches a plain string **as a substring**, which is
     right for finding a window and wrong for scoping a lookup to one. Caught
@@ -4915,6 +5040,9 @@ def _exact_title_pattern(title: str) -> str:
     `re.compile(r'^Save\\ As$')` matches a backslash before the space and so
     matches nothing real. Caught by the tests that name a two-word title.
     """
+    if former:
+        either = "|".join(re.escape(each) for each in (*former, title))
+        return f"re.compile({_literal(f'^(?:{either})$')})"
     return f"re.compile({_literal('^' + re.escape(title) + '$')})"
 
 
@@ -4962,11 +5090,16 @@ def _sendkeys_atom(key: str) -> str:
     while `{RET}` -- which is not the alias, `ENT` is -- resolves as neither.
     Truncating was wrong for Return, Down, Next and Prior alike.
 
+    `Pause` is the one exception: `{PAUSE n}` is the grammar's own wait, so
+    the key is spelled by its alias, `{PAU}`.
+
     A one-character key that happens to be grammar (`+`, `(`, `^`) is braced
     for the same reason `quote_for_type` braces it.
     """
     if len(key) == 1 and key not in _SENDKEYS_SPECIAL:
         return key
+    if key.upper() == "PAUSE":
+        return "{PAU}"
     return "{" + key + "}"
 
 

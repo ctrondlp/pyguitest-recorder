@@ -5,6 +5,8 @@
 # the sdist -- where the tree those links resolve against is the unpacked
 # directory -- is who finds out they are missing rather than shipped.
 include CHANGELOG.md
+include CONTRIBUTING.md
+include SECURITY.md
 include config.example.toml
 # The live-check scripts the README names by path, and the pages it links to.
 # The session-format fixtures `tests/test_format_migration.py` reads back.
@@ -13,6 +15,8 @@ include config.example.toml
 # coverage check reported format 1 missing. A packager building from the
 # sdist is who would have found that.
 recursive-include tests/fixtures *.json
+# Setuptools infers only `tests/test*.py`, and the tests import from this.
+include tests/conftest.py tests/_host_view.py
 recursive-include scripts *
 recursive-include docs *
 prune docs/__pycache__

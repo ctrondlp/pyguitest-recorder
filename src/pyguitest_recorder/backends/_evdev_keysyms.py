@@ -32,6 +32,8 @@ keypad is accepted there at all.
 
 from __future__ import annotations
 
+import functools
+
 from evdev import ecodes as _e
 
 __all__ = ["keysym_and_text"]
@@ -127,6 +129,22 @@ _KEYSYMS: dict[int, tuple[str, str, str]] = {
 }
 
 
+@functools.cache
+def _table() -> dict[int, tuple[str, str, str]]:
+    """`_KEYSYMS` and the media keys, whose names are pyguitest's own.
+
+    Built on first use, so that importing this module does not import
+    pyguitest.
+    """
+    from pyguitest.backends.base import MEDIA_KEYS  # noqa: PLC0415
+
+    media = {
+        getattr(_e, f"KEY_{kernel}"): (keysym, "", "")
+        for keysym, (_, kernel, _, _) in MEDIA_KEYS.items()
+    }
+    return {**_KEYSYMS, **media}
+
+
 def keysym_and_text(code: int, shifted: bool) -> tuple[str, str]:
     """Return (X keysym name, typed character) for an evdev key code.
 
@@ -142,7 +160,7 @@ def keysym_and_text(code: int, shifted: bool) -> tuple[str, str]:
     A key worth replaying earns a portable entry in `_KEYSYMS` instead,
     by passing `test_keysyms.py`'s every-resolver check.
     """
-    entry = _KEYSYMS.get(code)
+    entry = _table().get(code)
     if entry is None:
         return ("", "")
     keysym, lo, hi = entry

@@ -1019,7 +1019,7 @@ def test_a_keyboard_with_no_numlock_bound_reads_the_keypad_unshifted():
 def test_an_unmapped_keycode_is_reported_rather_than_dropped():
     made = backend()
     made._handle(FakeReply(key(200)))
-    assert drain(made)[0].keysym == "0x0"
+    assert drain(made)[0].keysym == ""
 
 
 def test_each_press_is_decoded_by_the_mapping_in_force_when_it_was_made():
@@ -1171,10 +1171,47 @@ def test_delete_is_not_the_letter_y_with_a_diaeresis():
     assert _printable(XK.XK_Delete) == ""
 
 
-def test_no_keysym_in_the_miscellaneous_block_is_a_character():
-    # Home, the arrows, Insert, F1-F35, the keypad, the modifiers, Delete: all of
-    # 0xFF00-0xFFFF is keys, not text, whatever a keysym-to-string table says.
-    assert [k for k in range(0xFF00, 0x10000) if _printable(k)] == []
+def test_only_the_keypad_characters_in_the_miscellaneous_block_are_text():
+    # Home, the arrows, Insert, F1-F35, the modifiers, Delete, and the keypad's
+    # *navigation* legends: 0xFF00-0xFFFF is keys, not text, whatever a
+    # keysym-to-string table says. The one exception is what the keypad types
+    # with Num Lock on.
+    from Xlib import XK
+
+    text = {k: _printable(k) for k in range(0xFF00, 0x10000) if _printable(k)}
+    assert text == {
+        XK.XK_KP_Space: " ",
+        XK.XK_KP_Multiply: "*",
+        XK.XK_KP_Add: "+",
+        XK.XK_KP_Separator: ",",
+        XK.XK_KP_Subtract: "-",
+        XK.XK_KP_Decimal: ".",
+        XK.XK_KP_Divide: "/",
+        XK.XK_KP_Equal: "=",
+        **{XK.XK_KP_0 + digit: str(digit) for digit in range(10)},
+    }
+    for legend in ("KP_Home", "KP_Left", "KP_Enter", "KP_Tab", "KP_Delete", "KP_Begin"):
+        assert _printable(getattr(XK, f"XK_{legend}")) == "", legend
+
+
+def test_the_keypad_text_is_what_libxkbcommon_answers_for_the_same_keysyms():
+    # The Wayland capture path asks libxkbcommon, this one cannot rely on it
+    # being installed -- so the table is spelled out, and held to the library's
+    # answer wherever the library is there to give one. A keypad key recorded on
+    # one path has to mean what it means on the other.
+    from pyguitest_recorder.backends._xkb import keysym_text
+
+    if not keysym_text(0x0041):
+        pytest.skip("libxkbcommon is not available to compare against")
+
+    def character(keysym):
+        text = keysym_text(keysym)
+        control = len(text) == 1 and (ord(text) < 0x20 or ord(text) == 0x7F)
+        return "" if control else text
+
+    assert {k: _printable(k) for k in range(0xFF00, 0x10000)} == {
+        k: character(k) for k in range(0xFF00, 0x10000)
+    }
 
 
 def test_latin1_and_the_unicode_block_are_unaffected_by_that():
@@ -1522,7 +1559,14 @@ def test_multimedia_keysyms_are_named_too():
     # sends media keys unless Fn is held recorded Ctrl+F1 as
     # `send_keys("^({0x1008ff12})")` -- a name press_key cannot resolve, and
     # one `validate()` cannot catch because it is a string argument.
-    assert keysym_names().get(0x1008FF12) == "XF86_AudioMute"
+    assert keysym_names().get(0x1008FF12) == "XF86AudioMute"
+
+
+def test_a_key_with_several_names_gets_the_one_x11_answers_with():
+    names = keysym_names()
+    assert names[0xFF7E] == "Mode_switch"  # not `Arabic_switch`
+    assert names[0xFF55] == "Prior"  # as Wayland and Windows record it
+    assert names[0xFF9A] == "KP_Prior"
 
 
 def test_level3_mask_finds_iso_level3_shift_on_whichever_mod():

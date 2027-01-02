@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 
-from ..backends.base import RawEvent
+from ..backends.base import CANONICAL_KEYS, RawEvent
 from ..model import (
     Assertion,
     Click,
@@ -34,7 +34,12 @@ from ..model import (
     Target,
     TextInput,
 )
-from ..windows.resolver import ContextResolver, NullResolver, Observation
+from ..windows.resolver import (
+    ContextResolver,
+    NullResolver,
+    Observation,
+    _FocusUnreadable,
+)
 
 __all__ = [
     "NormalizerOptions",
@@ -43,6 +48,7 @@ __all__ = [
     "check_for",
     "chord_matches",
     "parse_chord",
+    "canonical_key",
 ]
 
 MODIFIERS = {
@@ -60,6 +66,54 @@ MODIFIERS = {
 }
 """X keysym names for modifiers, mapped to send_keys' modifier vocabulary."""
 
+
+def modifier_of(raw: RawEvent) -> str | None:
+    """Which modifier this key is, or None for any other key.
+
+    By its unshifted name where it has one: Alt pressed with Shift already
+    down is `Meta_L` on a PC keymap, and Shift+Alt+F is not Shift+Win+F.
+    """
+    base = MODIFIERS.get(getattr(raw, "base_keysym", "") or "")
+    return base or MODIFIERS.get(getattr(raw, "keysym", "") or "")
+
+
+class HeldModifiers:
+    """The modifiers that are down, tracked by physical key.
+
+    Tracked by name alone this went wrong two ways. A modifier whose release
+    resolves to another name than its press was never let go, so every key for
+    the rest of the recording became a chord. And letting go of one of two
+    keys that are the same modifier -- both Shifts, both Ctrls -- read as
+    letting go of both.
+    """
+
+    def __init__(self) -> None:
+        """Nothing is down yet."""
+        self._down: dict[int | str, str] = {}
+
+    @property
+    def names(self) -> set[str]:
+        """The modifiers down now, in send_keys' vocabulary."""
+        return set(self._down.values())
+
+    def press(self, raw: RawEvent) -> str | None:
+        """Note a key going down. Returns its modifier, None for another key."""
+        modifier = modifier_of(raw)
+        if modifier is not None:
+            self._down[getattr(raw, "keycode", 0) or modifier] = modifier
+        return modifier
+
+    def release(self, raw: RawEvent) -> str | None:
+        """Note a key coming up. Returns its modifier, None for another key."""
+        held = self._down.pop(getattr(raw, "keycode", 0), None)
+        if held is not None:
+            return held
+        modifier = modifier_of(raw)
+        if modifier is not None:
+            self._down.pop(modifier, None)
+        return modifier
+
+
 # Modifiers that change which character a key produces rather than what the
 # keystroke means. Text containing capitals is still text, not a hotkey.
 _TEXT_SAFE = frozenset({"shift", "altgr"})
@@ -74,6 +128,25 @@ and a second one quietly diverged from it on everything `chord_matches` also
 handles -- base keysyms, and whatever its matching rules grow next."""
 
 
+_MODIFIER_NAMES = {
+    "control": "ctrl",
+    "option": "alt",
+    "super": "meta",
+    "win": "meta",
+    "cmd": "meta",
+    "command": "meta",
+}
+"""Other names a configuration file may give a modifier."""
+
+CHORD_MODIFIERS = frozenset(MODIFIERS.values())
+"""The modifier names a chord may hold, once `_MODIFIER_NAMES` is applied."""
+
+
+def canonical_key(name: str) -> str:
+    """The one spelling this recorder uses for a key X11 gives two names."""
+    return CANONICAL_KEYS.get(name, name)
+
+
 def parse_chord(spec: str) -> tuple[frozenset[str], str]:
     """Split a key specification like `ctrl+F1` into its modifiers and key.
 
@@ -84,7 +157,11 @@ def parse_chord(spec: str) -> tuple[frozenset[str], str]:
     parts = [part for part in spec.split("+") if part]
     if not parts:
         return (frozenset(), "")
-    return (frozenset(part.lower() for part in parts[:-1]), parts[-1])
+    held = (part.lower() for part in parts[:-1])
+    return (
+        frozenset(_MODIFIER_NAMES.get(name, name) for name in held),
+        canonical_key(parts[-1]),
+    )
 
 
 def chord_matches(spec: str, held: set[str], keysym: str, base: str = "") -> bool:
@@ -110,7 +187,7 @@ def chord_matches(spec: str, held: set[str], keysym: str, base: str = "") -> boo
     modifiers, key = parse_chord(spec)
     if not key or held != modifiers:
         return False
-    return key in (spelling for spelling in (keysym, base) if spelling)
+    return key in (canonical_key(spelling) for spelling in (keysym, base) if spelling)
 
 
 # AT-SPI roles that receive typed text. Used to decide which element a run of
@@ -361,7 +438,7 @@ class Normalizer:
 
     _held: dict[int, _Pending] = field(default_factory=dict, init=False)
     _typed: _Typed = field(default_factory=_Typed, init=False)
-    _mods: set[str] = field(default_factory=set, init=False)
+    _modifiers: HeldModifiers = field(default_factory=HeldModifiers, init=False)
     _lone_modifier: RawEvent | None = field(default=None, init=False)
     """The modifier press that may yet be a lone tap -- see _on_key_release.
 
@@ -922,7 +999,10 @@ class Normalizer:
             pid=deferred.pid,
         )
         if ref is not None:
-            self._rename(deferred, replace(target, element=ref, reason=None))
+            self._rename(
+                deferred,
+                self._dated(replace(target, element=ref, reason=None), deferred.when),
+            )
 
     def _rename(self, deferred: _Deferred, target: Target) -> Target:
         """Give a settled click its corrected target, the fallback included.
@@ -972,6 +1052,11 @@ class Normalizer:
 
     # -- keyboard ------------------------------------------------------------
 
+    @property
+    def _mods(self) -> set[str]:
+        """The modifiers held right now."""
+        return self._modifiers.names
+
     def _on_key_press(self, raw: RawEvent) -> list[Event]:
         """Record a check, accumulate text, or emit a hotkey or a named key."""
         if chord_matches(
@@ -985,12 +1070,12 @@ class Normalizer:
             # opens the application's menu bar.
             self._lone_modifier = None
             return self._check(raw)
-        modifier = MODIFIERS.get(raw.keysym)
+        already_held = self._mods
+        modifier = self._modifiers.press(raw)
         if modifier is not None:
             # A candidate lone tap only when nothing else is already held: a
             # second modifier joining the first is a chord forming, not a tap.
-            self._lone_modifier = raw if not self._mods else None
-            self._mods.add(modifier)
+            self._lone_modifier = raw if not already_held else None
             return []
         # Any real key consumes whatever modifiers are down -- the tap, if
         # one was forming, became a chord instead.
@@ -1099,6 +1184,7 @@ class Normalizer:
         """
         out = self._flush_text()
         observed = self.resolver.inspect(raw.x, raw.y, raw.screen)
+        observed = replace(observed, target=self._dated(observed.target, raw.timestamp))
         check, expected = check_for(observed)
         element = observed.target.element
         out.append(
@@ -1127,9 +1213,8 @@ class Normalizer:
         covers the MODIFIERS names like any other name the generator can
         emit.
         """
-        modifier = MODIFIERS.get(raw.keysym)
+        modifier = self._modifiers.release(raw)
         if modifier is not None:
-            self._mods.discard(modifier)
             lone, self._lone_modifier = self._lone_modifier, None
             if lone is not None and lone.keysym == raw.keysym:
                 # A completed tap is an action, and gets the same next-action
@@ -1181,18 +1266,40 @@ class Normalizer:
                     ),
                 )
             else:
-                focused = self.resolver.focused()
-                target = self._text_target(raw, focused)
-                sensitive = self.options.sensitive or self._is_secret(target, focused)
-                self._typed = _Typed(
-                    target=target,
-                    timestamp=self._at(raw),
-                    sensitive=sensitive,
-                    prior_text=None if sensitive else self._prior_text(target),
-                )
+                self._typed = self._started_run(raw)
         self._typed.text += raw.text
         self._typed.last = raw.timestamp
         return out
+
+    def _started_run(self, raw: RawEvent) -> _Typed:
+        """A new run of typing, attributed to the field focus is in now."""
+        try:
+            focused = self.resolver.focused()
+        except _FocusUnreadable:
+            # Fail closed, as for a read that came too late: the field is
+            # unknown, and it may have been a password's.
+            return _Typed(
+                target=None,
+                timestamp=self._at(raw),
+                sensitive=True,
+                note=(
+                    "the field this went into could not be read; the text is "
+                    "withheld in case it was a password"
+                ),
+            )
+        target = self._text_target(raw, focused)
+        sensitive = self.options.sensitive or self._is_secret(target, focused)
+        prior = None if sensitive else self._prior_text(target)
+        if prior and _MASKS.issuperset(prior):
+            # A field that shows masks for what it holds is a password field,
+            # whatever role it was given.
+            sensitive, prior = True, None
+        return _Typed(
+            target=None if target is None else self._dated(target, raw.timestamp),
+            timestamp=self._at(raw),
+            sensitive=sensitive,
+            prior_text=prior,
+        )
 
     def _focus_untrusted(self, behind: float) -> bool:
         """Whether a focus read taken `behind` seconds late may name the wrong field.
@@ -1355,9 +1462,25 @@ class Normalizer:
         the same thing through `resolve_keyboard`; these paths have no door
         of their own and had no way to say it at all.
         """
-        return self.resolver.resolve(
+        target = self.resolver.resolve(
             raw.x, raw.y, raw.screen, when=raw.timestamp, spend=spend
         )
+        return self._dated(target, raw.timestamp)
+
+    def _dated(self, target: Target, when: float) -> Target:
+        """`target`, with the other titles its window may have had at `when`.
+
+        The element is read after the event, so the window name it carries can
+        be one this very event brought about. See `ElementRef.former_titles`.
+        """
+        ask = getattr(self.resolver, "former_titles", None)
+        if target.element is None or ask is None:
+            return target
+        former = ask(target.element, when)
+        if not former:
+            return target
+        element = replace(target.element, former_titles=former)
+        return replace(target, element=element)
 
     def _key_target(self, raw: RawEvent) -> Target:
         """Resolve the window a keyboard event went to.
@@ -1490,6 +1613,14 @@ def _is_text_field(element: ElementRef | None) -> bool:
     that works for one that does not.
     """
     return element is not None and element.role in _TEXT_ROLES and element.addressable
+
+
+_MASKS = frozenset("\u2022\u25cf\uf79a")
+"""What toolkits show in place of a password's characters.
+
+A bullet from Qt and GTK, a black circle from Windows, and AppKit's own
+private character. Not `*`, which ordinary fields hold.
+"""
 
 
 def _is_secret(target: Target) -> bool:

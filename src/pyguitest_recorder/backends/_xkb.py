@@ -24,9 +24,10 @@ Wayland session exports; reading the compositor's active keymap over
 from __future__ import annotations
 
 import ctypes
+from collections.abc import Iterable
 from typing import Any
 
-from .base import PORTABLE_BASE_KEYS
+from .base import CANONICAL_KEYS, PORTABLE_BASE_KEYS
 
 __all__ = ["XkbTranslator", "keysym_text"]
 
@@ -87,6 +88,8 @@ def _declare(lib: Any) -> None:
     lib.xkb_state_update_key.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int]
     lib.xkb_state_key_get_one_sym.restype = ctypes.c_uint32
     lib.xkb_state_key_get_one_sym.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.xkb_state_led_name_is_active.restype = ctypes.c_int
+    lib.xkb_state_led_name_is_active.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.xkb_keysym_get_name.restype = ctypes.c_int
     lib.xkb_keysym_get_name.argtypes = [
         ctypes.c_uint32,
@@ -224,6 +227,10 @@ def _is_character(keysym: int) -> bool:
     return not (len(text) == 1 and (ord(text) < 0x20 or ord(text) == 0x7F))
 
 
+_LOCKS = {"Num_Lock": b"Num Lock", "Caps_Lock": b"Caps Lock"}
+"""Each lock's keysym, and what XKB calls the light that shows it."""
+
+
 class XkbTranslator:
     """Translate (evdev code, pressed) to (X keysym name, typed text, base name)."""
 
@@ -242,6 +249,8 @@ class XkbTranslator:
         if layout is not None:
             self._names = _RuleNames(None, None, layout.encode(), None, None)
             names = ctypes.byref(self._names)
+        self._uncounted: dict[str, int] = {}
+        """Locks with a press that was not counted, and the key each is on."""
         self._keymap = self._lib.xkb_keymap_new_from_names(self._ctx, names, 0)
         if not self._keymap:
             raise ValueError("xkb_keymap_new_from_names failed")
@@ -257,7 +266,9 @@ class XkbTranslator:
         except (OSError, ValueError):
             return None
 
-    def key(self, evdev_code: int, pressed: bool) -> tuple[str, str, str]:
+    def key(
+        self, evdev_code: int, pressed: bool, *, lock_already_read: bool = False
+    ) -> tuple[str, str, str]:
         """Return (keysym name, text, base keysym name) for a key event.
 
         Queried against the current modifier state and only then does the
@@ -279,6 +290,9 @@ class XkbTranslator:
         and every punctuation keysym either capture table emits. See
         `_base_spelling` for when a base is offered, and `RawEvent.base_keysym`
         for what the caller does with it.
+
+        `lock_already_read` is for a press older than the lights the locks were
+        set from: a lock key is then named but does not turn its lock round.
         """
         kc = evdev_code + _EVDEV_OFFSET
         sym = self._lib.xkb_state_key_get_one_sym(self._state, kc)
@@ -304,20 +318,53 @@ class XkbTranslator:
             n = self._lib.xkb_state_key_get_utf8(self._state, kc, text_buf, 16)
             if n > 0:
                 text = text_buf.value.decode("utf-8", "replace")
-        self._lib.xkb_state_update_key(
-            self._state, kc, _XKB_KEY_DOWN if pressed else _XKB_KEY_UP
-        )
+        if pressed and lock_already_read and keysym in _LOCKS:
+            self._uncounted[keysym] = evdev_code
+        else:
+            self._lib.xkb_state_update_key(
+                self._state, kc, _XKB_KEY_DOWN if pressed else _XKB_KEY_UP
+            )
         # A control key's "text" is a control character, not something typed;
         # the normalizer wants printable text only, so drop C0/C1 and DEL.
         if text and (len(text) == 1 and (ord(text) < 0x20 or ord(text) == 0x7F)):
             text = ""
         return keysym, text, base
 
+    def toggle_locks(self, evdev_codes: Iterable[int]) -> None:
+        """Press and release these lock keys, to match a keyboard already locked.
+
+        Through the keymap's own key handling rather than by setting a modifier
+        mask, so a layout that puts something else on Caps Lock gets what that
+        key does there instead of a lock it does not have.
+        """
+        for code in evdev_codes:
+            for direction in (_XKB_KEY_DOWN, _XKB_KEY_UP):
+                self._lib.xkb_state_update_key(
+                    self._state, code + _EVDEV_OFFSET, direction
+                )
+
+    def match_light(self, lock: str, lit: bool) -> None:
+        """Follow a lock's light, where a press of that lock was not counted.
+
+        Only then: the other locks are kept by their own presses, which
+        arrive before the light does.
+        """
+        if lock not in self._uncounted:
+            return
+        active = self._lib.xkb_state_led_name_is_active(self._state, _LOCKS[lock])
+        if active >= 0 and bool(active) != lit:
+            self.toggle_locks([self._uncounted[lock]])
+
     def _name(self, keysym: int) -> str:
-        """One keysym's X11 name, or its hex value where the library has none."""
+        """One keysym's X11 name, or "" where the library has none."""
         buf = ctypes.create_string_buffer(64)
         self._lib.xkb_keysym_get_name(keysym, buf, 64)
-        return buf.value.decode("ascii", "replace") or f"0x{keysym:x}"
+        name = buf.value.decode("ascii", "replace")
+        if name.startswith("0x"):
+            # The library's spelling of "no name". A number is not a key any
+            # replay can press; empty is how `RawEvent.keysym` says unnamed.
+            return ""
+        return CANONICAL_KEYS.get(name, name)
 
     def _base_spelling(self, kc: int, sym: int, keysym: str) -> str:
         """This key's unshifted name, where offering one is sound. "" otherwise.

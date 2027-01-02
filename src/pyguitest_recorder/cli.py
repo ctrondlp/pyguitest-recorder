@@ -15,6 +15,7 @@ import contextlib
 import dataclasses
 import math
 import os
+import re
 import signal
 import stat
 import sys
@@ -172,9 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--record-motion",
         action="store_true",
         default=None,
-        help="record pointer movement in its own right, not only as part of a"
-        " drag; needed for anything driven by hovering, such as opening a menu"
-        " without clicking it",
+        help="record every pointer movement, for when the path itself matters;"
+        " places the pointer rests are recorded as hovers without this",
     )
     capture.add_argument(
         "--no-window-context",
@@ -413,7 +413,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATTERN",
         help="leave out every event in windows whose title or app_id matches"
-        " this case-insensitive glob (e.g. '*Bitwarden*'); repeatable",
+        " this case-insensitive glob (e.g. '*Bitwarden*'); repeatable, and"
+        " added to any exclude_windows the config file lists",
     )
 
     parser.add_argument(
@@ -432,14 +433,49 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolved_settings(args: argparse.Namespace) -> tuple[Settings, Path | None]:
+    """The settings this run uses -- config file, then the command line over it.
+
+    Raises `ConfigError` for a command line that cannot mean what it says,
+    before a config file is read or a mode is chosen.
+    """
+    if args.regenerate == "":
+        # Given but empty -- an unset shell variable, usually. Every mode
+        # test in `main` asks truthiness, so this read as "no --regenerate"
+        # and the run fell through to the default mode: a command written
+        # to re-render a file began capturing every keystroke on the
+        # desktop instead. Refused before anything else is looked at.
+        raise ConfigError(
+            "--regenerate was given an empty path; name the recording to "
+            "re-render (nothing was recorded)"
+        )
+    settings, source = load_settings(args.config)
+    overrides = _overrides(args)
+    if args.exclude_windows:
+        # Added to the config file's list, where every other flag
+        # replaces its setting. An exclusion is a standing promise: a
+        # config that keeps the password manager out of every recording
+        # must not stop doing so because one run also named a second
+        # window, which is what replacing the list did -- silently, and
+        # in the direction that records more than was asked for.
+        overrides["exclude_windows"] = list(
+            dict.fromkeys((*settings.exclude_windows, *args.exclude_windows))
+        )
+    if args.regenerate and not args.record_raw:
+        # A capture setting. Left standing from a configuration file it made
+        # `--regenerate --to` impossible: a trim is refused beside a raw stream
+        # it cannot trim, and no flag turns the setting off.
+        overrides["record_raw"] = False
+    return settings.merged(**overrides), source
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the recorder. Returns the process exit status."""
     _tolerate_unencodable_output()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        settings, source = load_settings(args.config)
-        settings = settings.merged(**_overrides(args))
+        settings, source = _resolved_settings(args)
         _validate_trim(settings, args.trim_from, args.trim_to, args.drop)
         if not args.regenerate:
             # Only a run that captures can be asked to capture motion; a
@@ -471,9 +507,11 @@ def main(argv: list[str] | None = None) -> int:
                 _refuse_saving_over_the_input(args.regenerate, args.save_session)
             _refuse_a_script_over_the_input(args.regenerate, settings.output)
     except ConfigError as exc:
-        print(f"pyguitest-recorder: {exc}", file=sys.stderr)
+        _say(
+            f"pyguitest-recorder: {exc}",
+        )
         return 2
-    if args.debug:
+    if settings.debug:
         _report_settings(settings, source)
     if args.doctor:
         return _doctor(settings)
@@ -489,7 +527,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         return _record(settings, args.trim_from, args.trim_to, args.drop)
     except ValueError as exc:
-        print(f"pyguitest-recorder: {exc}", file=sys.stderr)
+        _say(
+            f"pyguitest-recorder: {exc}",
+        )
         return 2
 
 
@@ -876,45 +916,50 @@ def _record(
     """Record until the stop key or Ctrl-C, then generate."""
     try:
         recorder = Recorder(settings=settings)
-        recorder.on_stop_progress = lambda got, needed: print(
-            _stop_progress_message(settings, got, needed), file=sys.stderr
+        recorder.on_stop_progress = lambda got, needed: _say(
+            _stop_progress_message(settings, got, needed),
         )
         if settings.announce_checks:
 
             def announce(assertion: Assertion) -> None:
                 shown = describe_assertion(_as_secret_as_asked(settings, assertion))
-                print(f"Check: {shown}", file=sys.stderr)
+                _say(
+                    f"Check: {shown}",
+                )
 
             recorder.on_check = announce
         # Nothing else can explain a stop key that appears to do nothing: the
         # presses are in the queue behind the backlog, so saying how far behind
         # the recorder is says why the key has not been answered yet.
-        recorder.on_lag = lambda behind: print(
+        recorder.on_lag = lambda behind: _say(
             f"note: the recorder is {behind:.1f}s behind live input. It is "
             "still recording, but it can only end once it has worked through "
             "that backlog: the stop key and Ctrl-C both wait for it, and "
             "Ctrl-C a second time gives up on whatever is still queued.",
-            file=sys.stderr,
         )
         recorder.start()
     except CaptureUnavailable as exc:
-        print(f"pyguitest-recorder: {exc}", file=sys.stderr)
+        _say(
+            f"pyguitest-recorder: {exc}",
+        )
         return 1
     # What the session could not open is known the moment it starts. Left to
     # `_summarize`, a recording made without element context (every click a bare
     # coordinate) says so only once it is over, after the whole interaction has
     # been performed for nothing.
     for note in recorder.recording.environment.notes:
-        print(f"note: {note}", file=sys.stderr)
-    print(f"Recording. {_stop_hint(settings)} to stop.", file=sys.stderr)
-    if settings.check_key:
-        print(
-            f"Point at something and press {settings.check_key} to check it.",
-            file=sys.stderr,
+        _say(
+            f"note: {note}",
         )
-    print(
+    _say(
+        f"Recording. {_stop_hint(settings)} to stop.",
+    )
+    if settings.check_key:
+        _say(
+            f"Point at something and press {settings.check_key} to check it.",
+        )
+    _say(
         "Everything you type is captured, including from other windows.",
-        file=sys.stderr,
     )
     try:
         with _interrupt_on_termination(recorder), _elapsed_reminders(settings):
@@ -927,25 +972,25 @@ def _record(
         # is by then a keystroke in the script. Handing it on is the right
         # default, but it is worth saying out loud the once.
         presses = recorder.unstopped_presses
-        print(
+        _say(
             f"note: {presses} {settings.stop_key} press"
             f"{'es were' if presses > 1 else ' was'} recorded as "
             f"{'keystrokes' if presses > 1 else 'a keystroke'}, not as a stop. "
             f"Stopping takes {settings.stop_key_presses} within "
             f"{settings.stop_key_interval:g}s; delete "
             f"{'them' if presses > 1 else 'it'} if that was a missed attempt.",
-            file=sys.stderr,
         )
-    return _emit(
-        recording,
-        settings,
-        trim_from=trim_from,
-        trim_to=trim_to,
-        drop=drop,
-        # The recording has already been made: a bad `--drop` index must not
-        # be allowed to refuse the run and take it with it. See `_emit`.
-        strict_drop=False,
-    )
+    with _finishing():
+        return _emit(
+            recording,
+            settings,
+            trim_from=trim_from,
+            trim_to=trim_to,
+            drop=drop,
+            # The recording has already been made: a bad `--drop` index must not
+            # be allowed to refuse the run and take it with it. See `_emit`.
+            strict_drop=False,
+        )
 
 
 def _regenerate(
@@ -979,7 +1024,9 @@ def _regenerate(
     try:
         recording = Recording.load(path)
     except (OSError, ValueError) as exc:
-        print(f"pyguitest-recorder: {exc}", file=sys.stderr)
+        _say(
+            f"pyguitest-recorder: {exc}",
+        )
         return 2
     return _emit(
         recording,
@@ -1055,12 +1102,11 @@ def _elapsed_reminders(settings: Settings) -> Iterator[None]:
 def _say_elapsed(elapsed: float, settings: Settings) -> None:
     """One elapsed-time reminder, naming the way out."""
     minutes = int(elapsed // 60)
-    print(
+    _say(
         f"note: still recording -- {minutes} minutes so far, capturing every "
         f"window. {_stop_hint(settings)} to stop; "
         "`--regenerate <session> --to <seconds>` trims a tail that was "
         "recorded by accident.",
-        file=sys.stderr,
     )
 
 
@@ -1105,11 +1151,10 @@ def _warn_motion_without_waypoints(recording: Recording, settings: Settings) -> 
         else "A recording made with --record-motion carries the waypoints "
         "this setting draws from."
     )
-    print(
+    _say(
         f"note: motion = {settings.motion!r} has no route to render in this "
         "recording -- it holds no pointer motion, so every move renders as a "
         f"plain teleport. {remedy}",
-        file=sys.stderr,
     )
 
 
@@ -1184,6 +1229,46 @@ def _typing_ended_before(events: list[Event], index: int, cut: float) -> bool:
     )
 
 
+def _say(line: str) -> None:
+    """Print one line on stderr, if there is still anyone to read it.
+
+    A recording outlives its terminal: closing the window ends the recording,
+    and the first message after that used to raise -- before the script or the
+    session file was written, which lost the recording to a status line.
+    """
+    with contextlib.suppress(OSError, ValueError):
+        print(line, file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def _finishing() -> Iterator[None]:
+    """Let one more interrupt go by while a finished recording is written.
+
+    Pressing Ctrl-C twice to stop is a habit, and the second one landed here,
+    where the recording exists nowhere but in memory. It is answered with a
+    line instead; a third one is meant, and ends the program.
+    """
+    previous: dict[int, Any] = {}
+    seen = [0]
+
+    def wait(_signum: int, _frame: FrameType | None) -> None:
+        seen[0] += 1
+        if seen[0] > 1:
+            raise KeyboardInterrupt
+        _say("writing the recording; interrupt again to lose it")
+
+    for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+        number = getattr(signal, name, None)
+        if number is not None:
+            with contextlib.suppress(ValueError, OSError):
+                previous[number] = signal.signal(number, wait)
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
 def _note(what: str) -> None:
     """Say something about the run on stderr, in the `note:` voice the rest uses.
 
@@ -1191,7 +1276,9 @@ def _note(what: str) -> None:
     `warn`: the filter decides what had to be said, the caller decides where it
     goes, and a test can read the notes without reading the terminal.
     """
-    print(f"note: {what}", file=sys.stderr)
+    _say(
+        f"note: {what}",
+    )
 
 
 def _trimmed_events(
@@ -1636,22 +1723,22 @@ def _emit(
         # did not match what the user expected it to.
         if trimming or removed:
             what = "Trimmed" if trimming else "Excluded"
-            print(f"{what} {removed} of {before} events", file=sys.stderr)
+            _say(
+                f"{what} {removed} of {before} events",
+            )
         if before and not kept:
             # The `_trimmed_events` docstring's stance is to notice, not trim
             # quietly: a window or a drop list that removed every event leaves a
             # script that does nothing, which is worth saying out loud.
             cause = "the trim" if trimming else "--exclude-window"
-            print(
+            _say(
                 f"note: {cause} removed every event; the generated script will "
                 "do nothing",
-                file=sys.stderr,
             )
     _warn_motion_without_waypoints(recording, settings)
-    analyzed = _analyze(recording, settings)
-    source, targeting = generate_with_targeting(analyzed, _generator_options(settings))
-    problems = validate(source)
     if save_session and settings.session_file:
+        # Ahead of the analysis and the rendering, neither of which can take
+        # the recording with it once it is in a file.
         Recording(
             events=recording.events,
             environment=recording.environment,
@@ -1680,18 +1767,22 @@ def _emit(
         # Path, not the configured string: `_mode_note` stats the file, and
         # `session_file` is plain text out of the config or the flag.
         saved = Path(settings.session_file)
-        print(
+        _say(
             f"Recording saved to {saved}{_mode_note(saved)}; it holds the "
             "text that was typed, which script redaction does not cover."
             f"{raw_note} Treat it like a password file.",
-            file=sys.stderr,
         )
+    analyzed = _analyze(recording, settings)
+    source, targeting = generate_with_targeting(analyzed, _generator_options(settings))
+    problems = validate(source)
     written: Path | None = None
     if settings.output:
         written = _write_script(
             Path(settings.output), source, restrict=not settings.redact_sensitive
         )
-        print(f"Script written to {written}", file=sys.stderr)
+        _say(
+            f"Script written to {written}",
+        )
     else:
         _write_source(source)
     if not settings.redact_sensitive:
@@ -1706,7 +1797,7 @@ def _emit(
         # field the accessibility tree never published as one, which is
         # exactly when redaction had nothing to redact and the literal went
         # in anyway. Fail closed, and do not claim more than is known.
-        print(
+        _say(
             "WARNING: --no-redact is in effect, so password-field text goes "
             "into the script as a literal instead of os.environ. "
             + (
@@ -1714,7 +1805,6 @@ def _emit(
                 if written is not None
                 else "The script went to stdout, so it is wherever that went."
             ),
-            file=sys.stderr,
         )
     _summarize(analyzed, problems, targeting)
     return 1 if problems else 0
@@ -1741,9 +1831,8 @@ def _summarize(
     """Print what was recorded and anything that needs the user's attention."""
     observed = sum(1 for e in recording.events if e.origin is Origin.OBSERVED)
     inferred = len(recording.events) - observed
-    print(
+    _say(
         f"{len(recording.events)} events ({observed} observed, {inferred} inferred)",
-        file=sys.stderr,
     )
     # The span, not just the count, because the count does not say how much of
     # the desktop went past. A recording left open keeps capturing everything
@@ -1752,12 +1841,18 @@ def _summarize(
     # eight minutes rather than the twenty seconds the author meant to record.
     span = _recorded_span(recording)
     if span >= 1.0:
-        print(f"Recorded span: {span:.0f}s", file=sys.stderr)
+        _say(
+            f"Recorded span: {span:.0f}s",
+        )
     _report_quality(recording, targeting)
     for note in recording.environment.notes:
-        print(f"note: {note}", file=sys.stderr)
+        _say(
+            f"note: {note}",
+        )
     for problem in problems:
-        print(f"INVALID: {problem}", file=sys.stderr)
+        _say(
+            f"INVALID: {problem}",
+        )
 
 
 def _report_quality(recording: Recording, targeting: TargetingReport) -> None:
@@ -1779,16 +1874,14 @@ def _report_quality(recording: Recording, targeting: TargetingReport) -> None:
     """
     total = targeting.named + targeting.window_relative + targeting.absolute
     if total:
-        print(
+        _say(
             f"Pointer actions: {total} -- {targeting.named} named, "
             f"{targeting.window_relative} window-relative, "
             f"{targeting.absolute} absolute",
-            file=sys.stderr,
         )
         for aim in targeting.degraded:
-            print(
+            _say(
                 f"  {aim.shape}: {aim.kind} at ({aim.x}, {aim.y}) -- {aim.reason}",
-                file=sys.stderr,
             )
     checks = sum(1 for event in recording.events if isinstance(event, Assertion))
     # HotKey too: a shortcut-only recording (one Ctrl+S) holds neither a
@@ -1798,18 +1891,19 @@ def _report_quality(recording: Recording, targeting: TargetingReport) -> None:
         isinstance(event, (HotKey, KeyStroke, TextInput)) for event in recording.events
     )
     if checks:
-        print(f"Checks recorded: {checks}", file=sys.stderr)
+        _say(
+            f"Checks recorded: {checks}",
+        )
     elif acted:
         # Keyboard-only workflows need the notice exactly as pointer ones do
         # -- a recording that only types and never checks is still a replay
         # without a verdict. Only a recording with no actions at all is
         # spared it, since there is nothing a check could assert on.
-        print(
+        _say(
             "Checks recorded: none -- the script replays the workflow "
             "without verifying its outcome; press the check key over a "
             "control while recording (--check-key, default ctrl+1) to "
             "assert on it.",
-            file=sys.stderr,
         )
 
 
@@ -1866,6 +1960,12 @@ def _doctor(settings: Settings) -> int:
         )
     )
     print(f"pyguitest:         {environment.pyguitest_version or 'not importable'}")
+    if _older_than_profile(environment.pyguitest_version):
+        print(
+            f"note:              this pyguitest is older than the {PROFILE} the "
+            "generated scripts are written for; upgrade it, or some of what "
+            "they call will be missing or behave differently"
+        )
     if on_windows:
         for line in _windows_lines():
             print(line)
@@ -1884,6 +1984,19 @@ def _doctor(settings: Settings) -> int:
         print(f"  {'*' if path.is_file() else '-'} {path}")
     print(f"verdict:           {_verdict(capture_ok, context)}")
     return 0 if capture_ok else 1
+
+
+def _older_than_profile(version: str | None) -> bool:
+    """Whether the installed pyguitest is older than the scripts are written for.
+
+    pip keeps to the version this package asks for, and a checkout on
+    `PYTHONPATH` or an install made with `--no-deps` does not.
+    """
+    installed = re.match(r"(\d+)\.(\d+)", version or "")
+    wanted = re.search(r"(\d+)\.(\d+)$", PROFILE)
+    if installed is None or wanted is None:
+        return False
+    return [int(n) for n in installed.groups()] < [int(n) for n in wanted.groups()]
 
 
 def _windows_lines() -> list[str]:
@@ -1995,9 +2108,13 @@ def _verdict(capture_ok: bool, context: ContextReport) -> str:
 
 def _report_settings(settings: Settings, source: Path | None) -> None:
     """Print the settings actually in force, and where they came from."""
-    print(f"config: {source or 'defaults only'}", file=sys.stderr)
+    _say(
+        f"config: {source or 'defaults only'}",
+    )
     for name, value in sorted(vars(settings).items()):
-        print(f"  {name} = {value!r}", file=sys.stderr)
+        _say(
+            f"  {name} = {value!r}",
+        )
 
 
 def _version_string() -> str:

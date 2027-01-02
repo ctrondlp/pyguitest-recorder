@@ -35,6 +35,65 @@ claiming everything works.
 | Keyboard attribution on native Wayland (`resolve_keyboard`) | run live on KWin and GNOME Shell 51 -- 122/122 keystrokes named the application, replay exit 0; see below |
 | win32 hook health (a hook Windows removed silently) | run live on Windows 11 -- a real hook removed by hand, reported 2.7s later; see below |
 
+## A PIN typed on the keypad, measured both ways (2027-01-01)
+
+Found in review and confirmed on a live X11 session (FreeBSD, XFCE, a Qt
+window with one unnamed password field). The same run was made twice with
+one variable changed — the recorder tree — and everything else held: a click
+into the field, Num Lock on, the keypad's 1, 2, 3 and 4 as real key events,
+Num Lock off, the stop key.
+
+- **Before:** the script held `gui.tap_key("KP_1")`, `"KP_2"`, `"KP_3"`,
+  `"KP_4"` — the PIN, in order, in clear. The field was resolved as
+  `password text` the whole time (the click into it is reported as "recorded
+  on password text"); redaction never ran because a keypad digit arrived
+  with no text, and only a run of text carries the sensitive flag.
+- **After:** the same four presses are one `gui.type_text(SECRET_1)`, and no
+  `KP_` name reaches the script or the session file.
+
+The session file still holds the typed text, as it does for every withheld
+run and as the save-time notice says: redaction is a property of the script.
+
+## A password typed into a hung application (2027-01-01)
+
+Measured on a live X11 session (Cinnamon, a Qt window with a text field and a
+password field). Each run clicked and typed into the text field, pressed Tab to
+reach the password field, stopped the application and typed the password.
+
+| | Before | After |
+|---|---|---|
+| application never stopped | withheld | withheld |
+| stopped, resumed later | in the script, as text for the other field | withheld, with a note |
+| stopped, then ended | in the script, as text for the other field | withheld, with a note |
+
+Clicking the password field instead of pressing Tab was withheld in every run,
+before and after, because the click had already named it. Two things were
+needed: pyguitest 0.41.0 refuses to say where focus is when the active
+application does not answer, and the recorder takes that refusal as a reason to
+withhold.
+
+## Record and replay, compared by what the application ended up with (2027-01-01)
+
+One Qt form recorded and replayed on KWin, Cinnamon, Hyprland, COSMIC, GNOME,
+Windows 10, macOS 26.7 and XFCE on FreeBSD: two text fields, a password field,
+a check box and a window that renames itself. The form wrote its own state out
+after the recording and again after the replay, and the two were identical on
+every one. On niri the text and the password replayed right, but the clicks
+there were made through the accessibility layer, which sends no input events to
+record.
+
+What the runs found, each fixed and run again:
+
+- On macOS a password field reported itself as an ordinary text field, so **the
+  password was written into the script**. It is now withheld, both by role and,
+  failing that, by a value that shows only mask characters.
+- On macOS, keys sent by another program were recorded with the wrong shift
+  state. The text is now worked out from each event's own modifier flags.
+- A password typed in two parts replayed only the second part, because
+  `set_text` replaced the first.
+- A window that changed its title a moment after opening was looked up once and
+  missed. Generated lookups now wait for it.
+
 ## The pointer-confidence note, and the false positive it started as (2026-11-24)
 
 The note `start` writes when nothing can correct a delta-tracked pointer

@@ -513,7 +513,7 @@ class X11CaptureBackend:
         else:
             self._down.discard(event.detail)
         keysym, base = self._resolve_keysym(event.detail, event.state)
-        name = self._keysyms.get(keysym, f"0x{keysym:x}")
+        name = self._keysyms.get(keysym, "")
         return RawEvent(
             kind="key_press" if kind == _KEY_PRESS else "key_release",
             timestamp=now,
@@ -523,6 +523,7 @@ class X11CaptureBackend:
             keysym=name,
             base_keysym=self._base_spelling(keysym, base, name),
             text=_printable(keysym),
+            keycode=int(event.detail),
         )
 
     def _base_spelling(self, keysym: int, base: int, name: str) -> str | None:
@@ -545,8 +546,8 @@ class X11CaptureBackend:
         character; `equal`, `2` and `q` do.
 
         A pair of *named* keys is offered where the unshifted one is a name
-        every replay backend accepts -- `PORTABLE_BASE_KEYS`, which is `Tab`,
-        `Print` and `Pause`. That is what tells Shift+Tab from the keypad:
+        every replay backend accepts -- `PORTABLE_BASE_KEYS`: `Tab`, `Print`,
+        `Pause` and the Alt and Shift keys. That tells Shift+Tab from the keypad:
         nothing in the keysyms separates them, and the thing that actually
         matters is whether the name can be pressed. `ISO_Left_Tab`, `Sys_Req`
         and `Break` cannot be, on three backends each.
@@ -557,8 +558,8 @@ class X11CaptureBackend:
         accepts; see `_resolve_keysym` for why the pair the press was made in
         is the one read.
         """
-        base_name = self._keysyms.get(base, f"0x{base:x}")
-        if base_name == name:
+        base_name = self._keysyms.get(base, "")
+        if not base_name or base_name == name:
             return None
         if _is_character(keysym) and _is_character(base):
             return base_name
@@ -1048,7 +1049,8 @@ def _keysym_names(xlib: dict[str, Any]) -> dict[int, str]:
     was nameless and fell through to its hex value: a laptop whose F-row
     sends media keys unless Fn is held recorded `gui.send_keys("^({0x1008ff12})")`
     for Ctrl+F1, which is XF86AudioMute and which `press_key` cannot resolve.
-    Loading the groups first makes that `XF86_AudioMute`, which it can.
+    Loading the groups first makes that a name, spelled `XF86AudioMute` as X11
+    spells it rather than with python-xlib's underscore.
 
     Every group python-xlib ships is loaded, not a chosen few, because the
     same failure reaches every non-Latin-1 layout. Measured on a live X11
@@ -1090,7 +1092,15 @@ def _keysym_names(xlib: dict[str, Any]) -> dict[int, str]:
     for attribute in dir(XK):
         if attribute.startswith("XK_"):
             names.setdefault(getattr(XK, attribute), attribute[3:])
-    return names
+    # Several names can share one keysym, and the first alphabetically is not
+    # the one X11 itself answers with: AltGr on a Latin layout came out as
+    # `Arabic_switch`. These are the ones the Wayland path reads from
+    # libxkbcommon, so a key has one name whichever way it was recorded.
+    for preferred in ("Mode_switch", "Henkan_Mode", "kra", "Prior", "KP_Prior"):
+        keysym = getattr(XK, f"XK_{preferred}", 0)
+        if keysym:
+            names[keysym] = preferred
+    return {keysym: name.replace("XF86_", "XF86", 1) for keysym, name in names.items()}
 
 
 def _xkb_map_requests() -> tuple[type, type] | None:
@@ -1438,7 +1448,28 @@ bug this project already fixed (see status.md), on X11 instead.
 
 _MISC_KEYSYM_FIRST = 0xFF00
 _MISC_KEYSYM_LAST = 0xFFFF
-"""X11's miscellaneous-function-keys block, where no keysym is a character."""
+"""X11's miscellaneous-function-keys block, where almost no keysym is a character."""
+
+_KEYPAD_TEXT = {
+    0xFF80: " ",  # KP_Space
+    0xFFAA: "*",  # KP_Multiply
+    0xFFAB: "+",  # KP_Add
+    0xFFAC: ",",  # KP_Separator
+    0xFFAD: "-",  # KP_Subtract
+    0xFFAE: ".",  # KP_Decimal
+    0xFFAF: "/",  # KP_Divide
+    0xFFBD: "=",  # KP_Equal
+    **{0xFFB0 + digit: str(digit) for digit in range(10)},  # KP_0 .. KP_9
+}
+"""The keypad keysyms that *are* characters, and the one each types.
+
+The exception inside the miscellaneous block. With Num Lock on the keypad
+types digits and operators, and the keysym says so: `KP_7` is what arrives,
+where `KP_Home` arrives with it off. Spelled out rather than asked of a
+library, so the answer does not depend on libxkbcommon being installed --
+and it is exactly libxkbcommon's own answer for this block, which is what the
+Wayland capture path records for the same keys; a test holds the two equal.
+"""
 
 
 def _printable(keysym: int) -> str:
@@ -1458,12 +1489,21 @@ def _printable(keysym: int) -> str:
             return ""
     if _MISC_KEYSYM_FIRST <= keysym <= _MISC_KEYSYM_LAST:
         # The miscellaneous block: Delete, Home, the arrows, F1-F35, the keypad
-        # and the modifiers. None of it is a character, but python-xlib's
+        # and the modifiers. Its keys are not characters, but python-xlib's
         # `keysym_to_string` answers for Delete (0xFFFF) with `chr(0xFF)`, so
         # every press of Delete was recorded as typing "ÿ" -- and replayed as
         # `type_text("ÿ")`, which a scancode backend rightly refuses. Found
         # replaying a recorded text-editing session on a live desktop.
-        return ""
+        #
+        # The keypad with Num Lock on is the exception, and leaving it out
+        # was a leak rather than an untidiness: a digit typed there came back
+        # with no text, so it was recorded as a bare `KeyStroke` -- and only
+        # a `TextInput` carries the sensitive flag. A PIN typed on the keypad
+        # into a password field was written into the script one
+        # `tap_key("KP_7")` at a time, where the same keys on the Wayland and
+        # macOS capture paths were a redacted run of text. It also replayed
+        # wrong: `KP_7` with Num Lock off on the replaying desktop is Home.
+        return _KEYPAD_TEXT.get(keysym, "")
     # libxkbcommon's own keysym table first, then python-xlib's. The order is
     # the point: `Xlib.XK.keysym_to_string` answers for Latin-1 and eight
     # named control keys and returns None for everything else -- its own
