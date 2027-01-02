@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 import time
 import types
+from typing import ClassVar
 
 import pytest
 
@@ -202,6 +204,7 @@ def install(monkeypatch: pytest.MonkeyPatch, quartz: FakeQuartz) -> None:
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     monkeypatch.setattr(macos_module.sys, "platform", "darwin")
     monkeypatch.setattr(macos_module, "_mach_timebase", lambda: (1, 1))
+    monkeypatch.setattr(macos_module._KeyLayout, "read", classmethod(lambda _cls: None))
 
 
 def started(monkeypatch: pytest.MonkeyPatch, quartz: FakeQuartz, **kwargs: object):
@@ -558,9 +561,9 @@ class TestTranslation:
         )
 
     def test_a_scroll_carries_both_axes_in_pyguitests_order(self, monkeypatch):
-        # Axis1 is dy and Axis2 is dx, passed straight through: `Session.scroll(dy=)`
-        # feeds the same number back into `CGEventCreateScrollWheelEvent`, so a
-        # recorded scroll replays with the same sign rather than an inverted one.
+        # Axis1 is dy, passed straight through. Axis2 is dx negated: Quartz's
+        # horizontal delta is positive to the left, and everywhere else here
+        # positive dx is right, which is what `Session.scroll(dx=)` replays.
         quartz = FakeQuartz()
         backend = started(monkeypatch, quartz)
         raw = backend._translate(
@@ -572,7 +575,7 @@ class TestTranslation:
                 }
             ),
         )
-        assert (raw.dx, raw.dy) == (-1, 3)
+        assert (raw.dx, raw.dy) == (1, 3)
         assert raw.kind == "scroll"
 
     def test_an_event_outside_the_mask_is_ignored(self, monkeypatch):
@@ -709,6 +712,20 @@ class TestTheStream:
         backend = started(monkeypatch, FakeQuartz())
         backend._callback(None, -999, FakeEvent(), None)
         assert backend._finished is False
+        assert backend._queue.empty()
+
+    def test_an_event_that_fails_to_translate_is_counted_not_fatal(self, monkeypatch):
+        # Queued, the failure was raised by `events` and ended the recording.
+        backend = started(monkeypatch, FakeQuartz())
+        press = event_type(backend, "kCGEventKeyDown")
+
+        def fail(_kind, _event):
+            raise ValueError("no such field")
+
+        backend._translate = fail
+        backend._callback(None, press, FakeEvent(keycode=0), None)
+        assert backend.missed_events == 1
+        assert backend.missed_reason == "ValueError: no such field"
         assert backend._queue.empty()
 
 
@@ -922,3 +939,78 @@ class TestTheMacEnvironmentSnapshot:
         # header -- the fact explaining where its coordinates came from.
         env = self._describe(monkeypatch, "xrecord", {"DISPLAY": ":0"})
         assert env.display == ":0"
+
+
+class TestTheTextIsWhatTheApplicationWasSent:
+    """`CGEventKeyboardGetUnicodeString` can miss a modifier the event carries.
+
+    Measured on macOS 26.7: Shift+X read `x` where Shift was let go at once.
+    """
+
+    US: ClassVar = {
+        (7, 0): "x", (7, 2): "X", (7, 4): "X", (7, 6): "X", (7, 8): "\u2248",
+        (18, 0): "1", (18, 2): "!", (18, 4): "1", (18, 6): "!",
+        (14, 0): "e", (14, 2): "E", (14, 4): "E", (14, 6): "E",
+    }  # fmt: skip
+    SHIFT, CAPS, CONTROL, OPTION = 0x20000, 0x10000, 0x40000, 0x80000
+
+    def _typed(self, monkeypatch, code, text, flags, selected=lambda: "US"):
+        quartz = FakeQuartz()
+        backend = started(monkeypatch, quartz)
+        backend._layout = macos_module._KeyLayout(
+            lambda key, mods: self.US.get((key, mods), ""), selected
+        )
+        event = FakeEvent(keycode=code, text=text, flags=flags)
+        return backend._as_sent(event, code)
+
+    @pytest.mark.parametrize(
+        ("code", "text", "flags", "sent"),
+        [
+            (7, "x", SHIFT, "X"),
+            (18, "1", SHIFT, "!"),
+            (7, "x", CAPS, "X"),
+            (18, "1", CAPS, "1"),
+            (7, "X", 0, "x"),
+            (7, "X", SHIFT, "X"),
+            (7, "x", 0, "x"),
+            (7, "x", OPTION, "\u2248"),
+        ],
+    )
+    def test_the_events_own_modifiers_decide(
+        self, monkeypatch, code, text, flags, sent
+    ):
+        assert self._typed(monkeypatch, code, text, flags) == sent
+
+    def test_a_dead_keys_text_is_left_alone(self, monkeypatch):
+        # Option+E types nothing by itself, and the letter after it comes out
+        # as a character no modifier puts on that key.
+        assert self._typed(monkeypatch, 14, "\u00b4", self.OPTION) == "\u00b4"
+        assert self._typed(monkeypatch, 14, "\u00e9", self.SHIFT) == "\u00e9"
+
+    def test_a_chord_types_nothing_to_correct(self, monkeypatch):
+        flags = self.SHIFT | self.CONTROL
+        assert self._typed(monkeypatch, 7, "x", flags) == "x"
+
+    def test_a_layout_chosen_since_is_not_the_one_to_correct_by(self, monkeypatch):
+        # AZERTY types "1" with Shift on the key where US types "!".
+        answers = iter(("US", "French"))
+        typed = self._typed(
+            monkeypatch, 18, "1", self.SHIFT, selected=lambda: next(answers)
+        )
+        assert typed == "1"
+
+    def test_no_layout_means_no_correction(self, monkeypatch):
+        backend = started(monkeypatch, FakeQuartz())
+        assert backend._layout is None
+        event = FakeEvent(keycode=7, text="x", flags=self.SHIFT)
+        assert backend._as_sent(event, 7) == "x"
+
+    def test_the_layout_is_not_read_off_the_main_thread(self):
+        # Text Input Sources aborts the process there.
+        found = []
+        thread = threading.Thread(
+            target=lambda: found.append(macos_module._KeyLayout.read())
+        )
+        thread.start()
+        thread.join()
+        assert found == [None]

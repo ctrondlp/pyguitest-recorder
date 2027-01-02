@@ -1192,3 +1192,36 @@ def test_a_stop_after_the_failure_limit_exit_still_finds_an_owner(monkeypatch):
         time.sleep(0.02)
     assert released == ["focus:"], "nothing retried once the reader released"
     assert log._listeners == []
+
+
+class _Source:
+    """An accessible with a raw role, its states and a parent."""
+
+    def __init__(self, role, parent=None, states=()):
+        self._role, self._parent, self._states = role, parent, states
+
+    def get_role_name(self):
+        return self._role
+
+    def get_parent(self):
+        return self._parent
+
+    def get_state_set(self):
+        held = self._states
+        return type("States", (), {"contains": lambda _self, state: state in held})()
+
+
+@pytest.mark.parametrize(
+    ("source", "role"),
+    [
+        (_Source("button"), "push button"),
+        (_Source("text", states=("EDITABLE",)), "entry"),
+        (_Source("text", states=("EDITABLE", "MULTI_LINE")), "text"),
+        (_Source("filler", parent=_Source("application")), "frame"),
+        (_Source("filler", parent=_Source("frame")), "filler"),
+        (_Source("list item"), "list item"),
+    ],
+)
+def test_an_effects_role_is_spelled_as_pyguitest_reads_it(monkeypatch, source, role):
+    monkeypatch.setattr(atspi_effects, "_atspi_state", lambda name: name)
+    assert atspi_effects._role_of(source) == role

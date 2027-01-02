@@ -22,6 +22,7 @@ import sys
 import textwrap
 import threading
 import time
+import types
 
 import pytest
 
@@ -1227,7 +1228,7 @@ class TestKeysymVocabulary:
         # every backend but uinput, eiinput included. "" is the contract's
         # spelling for a key this table cannot name portably; a key worth
         # replaying earns a `_KEYSYMS` entry by passing test_keysyms.py.
-        keysym, text = keysym_and_text(e.KEY_VOLUMEUP, False)
+        keysym, text = keysym_and_text(e.KEY_KBDILLUMUP, False)
         assert keysym == "" and text == ""
         keysym, text = keysym_and_text(0x7FFF, False)  # no kernel name either
         assert keysym == "" and text == ""
@@ -2224,3 +2225,30 @@ class TestPointerPositionIsTrustworthy:
             "/dev/input/event1": self._mouse(),
         }
         assert self._answer(monkeypatch, caps) is False
+
+
+@pytest.mark.skipif(
+    XkbTranslator.create("us") is None, reason="libxkbcommon.so.0 not loadable"
+)
+class TestLocksAlreadyOn:
+    """Num Lock is lit before the recording starts, on most desktops."""
+
+    @staticmethod
+    def _typed(*lit):
+        backend = WaylandCaptureBackend([])
+        backend._devices = [
+            types.SimpleNamespace(leds=lambda: list(lit)),
+            types.SimpleNamespace(),  # a pointer: no lights to ask about
+        ]
+        backend._xkb = XkbTranslator.create("us")
+        backend._xkb.toggle_locks(backend._lit_locks(e))
+        return [backend._xkb.key(code, True)[:2] for code in (e.KEY_KP7, e.KEY_A)]
+
+    def test_the_keypad_types_digits_when_num_lock_is_lit(self):
+        assert self._typed(e.LED_NUML) == [("KP_7", "7"), ("a", "a")]
+
+    def test_it_moves_the_cursor_when_it_is_not(self):
+        assert self._typed() == [("KP_Home", ""), ("a", "a")]
+
+    def test_caps_lock_gives_capitals(self):
+        assert self._typed(e.LED_CAPSL) == [("KP_Home", ""), ("A", "A")]

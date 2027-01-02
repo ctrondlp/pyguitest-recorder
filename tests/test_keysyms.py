@@ -59,7 +59,10 @@ ran in no workflow at all.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
+from pyguitest.backends.base import MEDIA_KEYS
 
 from pyguitest_recorder.backends.base import RawEvent
 
@@ -114,6 +117,7 @@ _EVDEV_NAMES = (
     "Print",
     "Pause",
     "Menu",
+    *MEDIA_KEYS,
 )
 """Every keysym the fixed US evdev table can emit from its own entries.
 
@@ -181,6 +185,7 @@ _UNPRESSABLE_ON_MACQUARTZ = (
     "F22",
     "F23",
     "F24",
+    *MEDIA_KEYS,
     "Insert",
     "KP_Separator",
     "Menu",
@@ -344,7 +349,7 @@ class TestEvdevTable:
         # it into an explanatory comment; a key worth replaying earns a
         # `_KEYSYMS` entry by passing this file's every-resolver checks.
         e, _, keysym_and_text = self._table()
-        keysym, text = keysym_and_text(e.KEY_VOLUMEUP, False)
+        keysym, text = keysym_and_text(e.KEY_KBDILLUMUP, False)
         assert (keysym, text) == ("", "")
 
     def test_the_evdev_table_emits_exactly_these_names(self):
@@ -369,10 +374,16 @@ class TestReplayVocabulary:
             pytest.skip("python-xlib is not installed; pyguitest cannot resolve names")
         # The same call `X11Backend._keysym_keycode` makes, with the same
         # keysym groups loaded -- `_xlib()` is what loads them.
-        XK = bundle[1]
-        refused = [
-            name for name in _every_recorded_name() if XK.string_to_keysym(name) == 0
-        ]
+        backend = pyguitest_x11.X11Backend.__new__(pyguitest_x11.X11Backend)
+        backend._XK = bundle[1]
+        backend._refresh_keymap = lambda: None
+        backend._display = SimpleNamespace(keysym_to_keycode=lambda keysym: keysym)
+        refused = []
+        for name in _every_recorded_name():
+            try:
+                backend._keycode(name)
+            except ValueError:
+                refused.append(name)
         assert not refused, (
             f"pyguitest's X11 backend cannot name {refused}; a recording that "
             "writes one of these generates a tap_key/send_keys that raises"
@@ -517,3 +528,35 @@ def test_a_raw_event_with_one_spelling_logs_no_second_one():
     logged = RawEvent(kind="key_press", timestamp=1.0, keysym="Return").to_dict()
     assert logged["keysym"] == "Return"
     assert logged["base_keysym"] is None
+
+
+def test_every_recorded_name_survives_the_send_keys_grammar():
+    """A chord is a string `send_keys` parses, not a name handed to a backend.
+
+    The resolvers above all accept `Pause`; the grammar read `{Pause}` as its
+    own wait and refused it. So each name goes through the real parser, and
+    the backend has to be asked for the key that was recorded.
+    """
+    from pyguitest import Session, detect
+    from pyguitest.backends.base import GUIBackend
+    from pyguitest.capabilities import Capability, CapabilitySet
+
+    from pyguitest_recorder.generator.python import _hotkey_string
+
+    class Keyboard(GUIBackend):
+        name = "keyboard"
+        capabilities = CapabilitySet({Capability.KEY_EVENT})
+
+        def __init__(self):
+            self.pressed = []
+
+        def press_key(self, key):
+            self.pressed.append(key)
+
+        def release_key(self, key):
+            pass
+
+    for name in _every_recorded_name():
+        backend = Keyboard()
+        Session(backend, detect()).send_keys(_hotkey_string(("ctrl", name)))
+        assert [key.lower() for key in backend.pressed[1:]] == [name.lower()], name

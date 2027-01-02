@@ -24,9 +24,10 @@ Wayland session exports; reading the compositor's active keymap over
 from __future__ import annotations
 
 import ctypes
+from collections.abc import Iterable
 from typing import Any
 
-from .base import PORTABLE_BASE_KEYS
+from .base import CANONICAL_KEYS, PORTABLE_BASE_KEYS
 
 __all__ = ["XkbTranslator", "keysym_text"]
 
@@ -313,11 +314,29 @@ class XkbTranslator:
             text = ""
         return keysym, text, base
 
+    def toggle_locks(self, evdev_codes: Iterable[int]) -> None:
+        """Press and release these lock keys, to match a keyboard already locked.
+
+        Through the keymap's own key handling rather than by setting a modifier
+        mask, so a layout that puts something else on Caps Lock gets what that
+        key does there instead of a lock it does not have.
+        """
+        for code in evdev_codes:
+            for direction in (_XKB_KEY_DOWN, _XKB_KEY_UP):
+                self._lib.xkb_state_update_key(
+                    self._state, code + _EVDEV_OFFSET, direction
+                )
+
     def _name(self, keysym: int) -> str:
-        """One keysym's X11 name, or its hex value where the library has none."""
+        """One keysym's X11 name, or "" where the library has none."""
         buf = ctypes.create_string_buffer(64)
         self._lib.xkb_keysym_get_name(keysym, buf, 64)
-        return buf.value.decode("ascii", "replace") or f"0x{keysym:x}"
+        name = buf.value.decode("ascii", "replace")
+        if name.startswith("0x"):
+            # The library's spelling of "no name". A number is not a key any
+            # replay can press; empty is how `RawEvent.keysym` says unnamed.
+            return ""
+        return CANONICAL_KEYS.get(name, name)
 
     def _base_spelling(self, kc: int, sym: int, keysym: str) -> str:
         """This key's unshifted name, where offering one is sound. "" otherwise.

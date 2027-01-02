@@ -926,3 +926,58 @@ class TestWindowExclusion:
 
         event = Click(target=Target(x=1, y=2, window=self._vault()))
         assert not excluded(event, ())
+
+
+def _mac_scroll(format_version, backend="macos"):
+    return {
+        "format": format_version,
+        "started_at": 0.0,
+        "environment": {"capture_backend": backend},
+        "events": [
+            {"kind": "scroll", "timestamp": 1.0, "target": {"x": 1, "y": 2}}
+            | {"dx": -3, "dy": 2}
+        ],
+        "raw": [{"kind": "scroll", "dx": -3, "dy": 2}],
+    }
+
+
+def test_an_old_mac_recording_has_its_horizontal_scrolls_righted_once():
+    recording = Recording.from_dict(_mac_scroll(1))
+    assert (recording.events[0].dx, recording.events[0].dy) == (3, 2)
+    assert recording.raw[0]["dx"] == 3
+    # Saved and loaded again -- what `--regenerate --save-session` does.
+    again = Recording.from_dict(recording.to_dict())
+    assert again.events[0].dx == 3
+
+
+def test_every_other_recording_keeps_its_scrolls():
+    assert Recording.from_dict(_mac_scroll(2)).events[0].dx == -3
+    assert Recording.from_dict(_mac_scroll(1, "win32")).events[0].dx == -3
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"kind": "hotkey", "timestamp": 1.0, "keys": []},
+        {"kind": "hotkey", "timestamp": 1.0, "keys": ["ctrl", ""]},
+        {"kind": "key_stroke", "timestamp": 1.0, "key": " "},
+    ],
+)
+def test_an_edited_key_event_that_names_no_key_is_refused(event):
+    with pytest.raises(ValueError, match="key"):
+        event_from_dict(event)
+
+
+def test_the_other_titles_a_window_may_have_had_survive_storage():
+    element = ElementRef(
+        role="push button",
+        name="Save",
+        path=(("frame", "Saved"),),
+        former_titles=("Untitled",),
+    )
+    event = Click(target=Target(x=1, y=2, element=element))
+    data = json.loads(json.dumps(event.to_dict()))
+    assert event_from_dict(data).target.element.former_titles == ("Untitled",)
+    # A session recorded before this was kept has none.
+    del data["target"]["element"]["former_titles"]
+    assert event_from_dict(data).target.element.former_titles == ()

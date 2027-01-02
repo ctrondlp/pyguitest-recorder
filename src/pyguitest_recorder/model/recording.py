@@ -19,12 +19,35 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .events import Event, event_from_dict
+from .events import Event, Scroll, event_from_dict
 
 __all__ = ["Environment", "Recording"]
 
-FORMAT_VERSION = 1
-"""Bumped when the on-disk shape changes incompatibly."""
+FORMAT_VERSION = 2
+"""Bumped when the on-disk shape changes incompatibly, or what it means does.
+
+2 has the shape of 1. It marks a macOS recording whose horizontal scrolls
+follow `Scroll`'s convention, positive to the right; a macOS recording in
+format 1 holds them the other way round (see `_right_the_mac_scrolls`).
+"""
+
+
+def _right_the_mac_scrolls(recording: Recording) -> None:
+    """Negate the horizontal scrolls of a format 1 recording made on a Mac.
+
+    The capture backend stored Quartz's delta as it came, and that is
+    positive to the left. The format number is what says it has been done:
+    the file is written back as format 2, so loading it again cannot turn
+    the scrolls round a second time.
+    """
+    if recording.environment.capture_backend != "macos":
+        return
+    for event in recording.events:
+        if isinstance(event, Scroll):
+            event.dx = -event.dx
+    for raw in recording.raw:
+        if raw.get("kind") == "scroll" and isinstance(raw.get("dx"), int):
+            raw["dx"] = -raw["dx"]
 
 
 def _text(data: dict[str, Any], key: str) -> str:
@@ -347,6 +370,8 @@ class Recording:
             raw=_list(data, "raw", of=dict),
             started_at=_number(data, "started_at"),
         )
+        if version < 2:
+            _right_the_mac_scrolls(recording)
         # Every delay is recomputed from the neighbour the sort above just gave
         # it. A delay is the interval to the event in front of it, so an event
         # the sort moved was left holding a gap measured against whichever

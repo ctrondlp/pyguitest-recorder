@@ -26,6 +26,7 @@ from pyguitest_recorder.model import (
     Target,
     TextInput,
 )
+from pyguitest_recorder.windows.resolver import _FocusUnreadable
 
 
 def drain(normalizer, raws):
@@ -592,6 +593,25 @@ def test_an_empty_field_is_read_as_empty_not_as_unknown(key):
     resolver = ReadingResolver(elements=[((0, 0, 1000, 1000), field)], field_text="")
     events = drain(Normalizer(resolver=resolver), [key(1.0, "a", "a")])
     assert events[0].prior_text == ""
+
+
+@pytest.mark.parametrize("held", ["\u2022", "\u25cf\u25cf", "\uf79a" * 4])
+def test_a_field_that_shows_masks_is_a_password_field(key, held):
+    # Qt's password field on macOS, before pyguitest knew it for one.
+    field = ElementRef(role="entry", name="PIN")
+    resolver = ReadingResolver(elements=[((0, 0, 1000, 1000), field)], field_text=held)
+    events = drain(Normalizer(resolver=resolver), [key(1.0, "a", "a")])
+    assert events[0].sensitive
+    assert events[0].prior_text is None
+
+
+def test_a_list_marker_in_a_field_is_not_a_mask(key):
+    field = ElementRef(role="entry", name="Body")
+    resolver = ReadingResolver(
+        elements=[((0, 0, 1000, 1000), field)], field_text="\u2022 milk"
+    )
+    events = drain(Normalizer(resolver=resolver), [key(1.0, "a", "a")])
+    assert not events[0].sensitive
 
 
 def test_a_password_field_is_never_read(key):
@@ -2399,6 +2419,18 @@ class TestTypingStartedBehindLiveInput:
         assert "1.1s behind" in typed.note
         assert typed.text == "pw"
 
+    def test_a_run_whose_field_could_not_be_read_is_withheld(self, key):
+        resolver = FakeResolver(focus=self._ordinary())
+
+        def unreadable():
+            raise _FocusUnreadable("the tree went stale")
+
+        resolver.focused = unreadable
+        events = drain(Normalizer(resolver=resolver), [key(1.0, "p", "p")])
+        typed = [e for e in events if isinstance(e, TextInput)][0]
+        assert typed.sensitive is True and typed.target is None
+        assert "could not be read" in typed.note
+
     def test_a_stale_run_does_not_pay_for_a_focus_read(self, key):
         _, resolver = self._typed(key, lag=1.1)
         assert resolver.focus_calls == 0
@@ -2576,3 +2608,76 @@ class TestAKeyWithNoNameAndNoText:
         typed = [event for event in events if isinstance(event, TextInput)]
         assert [event.text for event in typed] == ["5"]
         assert not [event for event in events if isinstance(event, Comment)]
+
+
+def _key(kind, at, keysym, keycode, base=None, text=""):
+    return RawEvent(
+        kind=f"key_{kind}",
+        timestamp=at,
+        keysym=keysym,
+        keycode=keycode,
+        base_keysym=base,
+        text=text,
+    )
+
+
+def test_a_modifier_released_under_another_name_is_let_go():
+    """Shift then Alt, Shift up first: the press is `Meta_L`, the release `Alt_L`."""
+    events = drain(
+        Normalizer(),
+        [
+            _key("press", 1.0, "Shift_L", 50),
+            _key("press", 1.1, "Meta_L", 64, base="Alt_L"),
+            _key("release", 1.2, "Shift_L", 50),
+            _key("release", 1.3, "Alt_L", 64),
+            _key("press", 2.0, "a", 38, text="a"),
+        ],
+    )
+    assert [type(e) for e in events] == [TextInput]
+
+
+def test_alt_pressed_under_shift_is_alt():
+    events = drain(
+        Normalizer(),
+        [
+            _key("press", 1.0, "Shift_L", 50),
+            _key("press", 1.1, "Meta_L", 64, base="Alt_L"),
+            _key("press", 1.2, "F", 41, base="f", text="F"),
+        ],
+    )
+    assert events[0].keys == ("alt", "shift", "f")
+
+
+def test_one_of_two_shifts_released_leaves_the_other_held():
+    events = drain(
+        Normalizer(),
+        [
+            _key("press", 1.0, "Control_L", 37),
+            _key("press", 1.1, "Control_R", 105),
+            _key("release", 1.2, "Control_L", 37),
+            _key("press", 1.3, "s", 39, text="s"),
+        ],
+    )
+    assert events[0].keys == ("ctrl", "s")
+
+
+def test_a_backend_that_gives_no_keycode_still_releases_by_name():
+    events = drain(
+        Normalizer(),
+        [
+            _key("press", 1.0, "Control_L", 0),
+            _key("press", 1.1, "s", 0),
+            _key("release", 1.2, "Control_L", 0),
+            _key("press", 2.0, "a", 0, text="a"),
+        ],
+    )
+    assert [type(e) for e in events] == [HotKey, TextInput]
+
+
+def test_both_names_of_page_up_match_the_same_chord():
+    from pyguitest_recorder.analyzer.normalize import chord_matches, parse_chord
+
+    for spec in ("ctrl+Page_Up", "ctrl+Prior", "Control+Prior"):
+        assert chord_matches(spec, {"ctrl"}, "Prior")
+        assert chord_matches(spec, {"ctrl"}, "Page_Up")
+    assert parse_chord("super+a") == (frozenset({"meta"}), "a")

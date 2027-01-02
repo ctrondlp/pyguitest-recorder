@@ -88,6 +88,9 @@ it without touching the desktop — so an issue can carry the exact input that
 produced the wrong output, and a fix can be checked against it without a
 second recording.
 
+**That file holds everything you typed, passwords included**, whatever the
+script withheld. Record with made-up text, or attach the script alone.
+
 Then attach:
 
 - the generated script, footer included, where each refusal to name an element

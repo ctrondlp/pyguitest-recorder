@@ -25,7 +25,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .analyzer import MODIFIERS, chord_matches, parse_chord
+from .analyzer import (
+    HeldModifiers,
+    canonical_key,
+    chord_matches,
+    modifier_of,
+    parse_chord,
+)
 from .backends.base import RawEvent
 from .config import Settings
 
@@ -60,7 +66,7 @@ def _names(event: RawEvent) -> set[str]:
     """
     resolved = getattr(event, "keysym", "") or ""
     base = getattr(event, "base_keysym", "") or ""
-    return {name for name in (resolved, base) if name}
+    return {canonical_key(name) for name in (resolved, base) if name}
 
 
 def _presses(events: list[RawEvent], key: str = "") -> int:
@@ -123,9 +129,13 @@ class StopKey:
     """
 
     _held: list[RawEvent] = field(default_factory=list, init=False)
-    """Presses collected so far for a run that may still complete."""
+    """Presses collected so far for a run that may still complete.
 
-    _mods: set[str] = field(default_factory=set, init=False)
+    With the releases, modifiers and pointer movement that arrived among them,
+    so that a run which does not complete is handed back in order.
+    """
+
+    _mods: HeldModifiers = field(default_factory=HeldModifiers, init=False)
     """Modifiers currently down, tracked from the stream itself.
 
     The stop key is read before normalization, so its modifier state cannot
@@ -162,8 +172,19 @@ class StopKey:
         part of that run either, and starts one of its own. And a press that
         belongs to the run is held, until either the run completes or something
         else ends it.
+
+        Pointer movement inside the interval is held with them rather than
+        ending the run: a hand resting on the mouse moves it, and a nudge
+        between the two presses made the stop key need pressing twice again.
+        Past the interval the run can no longer complete, so movement ends it
+        then, and is not held back any longer than that.
         """
         mods = self._modifiers_after(raw)
+        if raw.kind == "motion" and self._held:
+            last = self._last_chord_press(parse_chord(self.chord)[1])
+            if last is not None and raw.timestamp - last <= self.interval:
+                self._held.append(raw)
+                return Outcome([])
         if not self._belongs(raw, mods):
             return Outcome([*self._hand_back(), raw])
         # A press of the chord's key, as opposed to one of its modifiers
@@ -231,13 +252,11 @@ class StopKey:
 
     def _modifiers_after(self, raw: RawEvent) -> set[str]:
         """Track which modifiers are down, which the normalizer cannot do here."""
-        modifier = MODIFIERS.get(getattr(raw, "keysym", "") or "")
-        if modifier is not None:
-            if raw.kind == "key_press":
-                self._mods.add(modifier)
-            elif raw.kind == "key_release":
-                self._mods.discard(modifier)
-        return self._mods
+        if raw.kind == "key_press":
+            self._mods.press(raw)
+        elif raw.kind == "key_release":
+            self._mods.release(raw)
+        return self._mods.names
 
     def _belongs(self, raw: RawEvent, mods: set[str]) -> bool:
         """Whether this event belongs to a run of stop-key presses.
@@ -260,7 +279,7 @@ class StopKey:
         if raw.kind not in ("key_press", "key_release"):
             return False
         modifiers, key = parse_chord(self.chord)
-        if self._held and MODIFIERS.get(getattr(raw, "keysym", "") or "") in modifiers:
+        if self._held and modifier_of(raw) in modifiers:
             # One of this chord's own modifiers, mid-run: transparent, and
             # advancing nothing, because `pending_presses` counts presses of
             # the chord's key alone. Counting every press instead made a

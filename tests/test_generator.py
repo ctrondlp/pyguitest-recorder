@@ -11,6 +11,7 @@ import math
 import re
 import re as _re
 import sys
+import unicodedata
 from dataclasses import replace
 
 import pytest
@@ -82,7 +83,7 @@ def window_scope(title: str) -> str:
     import ast
 
     pattern = ast.unparse(ast.Constant("^" + _re.escape(title) + "$"))
-    return double_quoted(f"gui.window_element(re.compile({pattern}))")
+    return double_quoted(f"gui.window_element(re.compile({pattern}), timeout=10)")
 
 
 def double_quoted(source: str) -> str:
@@ -213,12 +214,80 @@ def test_a_recording_that_is_entirely_unaddressable_still_parses():
 
 
 @pytest.mark.needs_ruff
+@pytest.mark.parametrize(
+    "title",
+    [
+        "x² calc",  # a superscript: alphanumeric to str.isalnum, not to Python
+        "½ cup",  # a vulgar fraction, leading
+        "H₂O",  # a subscript
+        "① first",  # a circled digit, leading
+        "\u0663 items",  # a digit from another script, leading
+        "\u0301accent",  # a combining mark with nothing before it
+        "\uff47\uff55\uff49",  # fullwidth g, u, i: Python reads it as `gui`
+        "\uff4f\uff53",  # ... and fullwidth o, s as `os`
+        "\uff32\uff4f\uff4c\uff45",  # fullwidth R, o, l, e
+        "\ufb01le",  # the fi ligature, NFKC expands to two letters
+        "naïve café",
+        "日本語のウィンドウ",
+        "class",
+        "match",
+        "...",
+        "",
+    ],
+)
+def test_any_window_title_binds_to_a_name_python_accepts(title, save_button):
+    # The variable a window is bound to is made from its title, and a title is
+    # whatever an application chose to write there. `str.isalnum` let through
+    # characters Python does not allow in a name, so one superscript in a
+    # title made the whole script a SyntaxError -- a recording that produced a
+    # file which could not run. And a name Python normalizes to `gui` passed
+    # the reserved-name check as written and rebound the session.
+    name = generator_module._identifier(title, set(generator_module._RESERVED))
+    assert name.isidentifier(), name
+    assert name not in generator_module._RESERVED
+    assert unicodedata.normalize("NFKC", name) == name
+    titled = WindowRef(title=title, pid=99, geometry=(100, 50, 800, 600))
+    recording = Recording(
+        events=[
+            Click(
+                timestamp=1.0,
+                target=Target(x=200, y=200, window=titled, element=save_button),
+            )
+        ]
+    )
+    source = generate(recording)
+    ast.parse(source)
+    assert validate(source) == []
+
+
+def test_two_titles_python_reads_as_one_name_get_two_names():
+    taken = set(generator_module._RESERVED)
+    first = generator_module._identifier("\ufb01le", taken)
+    second = generator_module._identifier("file", taken | {first})
+    assert first == "file"
+    assert second != first
+
+
 def test_named_element_beats_a_coordinate(window, save_button):
     source = render(
         Click(target=Target(x=180, y=90, window=window, element=save_button))
     )
     assert 'gui.button("Save").click()' in source
     assert "move_mouse" not in source
+
+
+def test_a_click_that_renamed_its_window_is_looked_for_under_either_title(window):
+    element = ElementRef(
+        role="push button",
+        name="Save",
+        path=(("frame", "Saved"),),
+        former_titles=("Untitled",),
+    )
+    source = render(Click(target=Target(x=1, y=2, window=window, element=element)))
+    # It waits, too: the click that renames a window returns before the name
+    # the lookup goes by has changed.
+    lookup = "gui.window_element(re.compile('^(?:Untitled|Saved)$'), timeout=10)"
+    assert lookup in source.replace('"', "'")
 
 
 @pytest.mark.needs_ruff
@@ -672,6 +741,69 @@ class TestTypingIntoAFieldThatAlreadyHeldText:
         source = self._render("Hello", window=window)
         assert "gui.type_text(' world')" in double_quoted(source).replace('"', "'")
         assert "set_text" not in source
+
+    def _in_parts(self, element, *runs, window, clicks=()):
+        target = Target(x=300, y=240, window=window, element=element)
+        events = [Click(timestamp=1.0, target=target)]
+        for index, (text, prior, sensitive) in enumerate(runs):
+            if index in clicks:
+                events.append(Click(timestamp=index * 2 + 1.5, target=target))
+            events.append(
+                TextInput(
+                    timestamp=index * 2 + 2.0,
+                    text=text,
+                    target=target,
+                    prior_text=prior,
+                    sensitive=sensitive,
+                )
+            )
+            events.append(KeyStroke(timestamp=index * 2 + 2.5, key="Num_Lock"))
+        return double_quoted(render(*events))
+
+    def test_a_password_typed_in_parts_is_replayed_whole(self, window):
+        # Measured with a PIN typed on a keypad around presses of Num Lock:
+        # each part replaced the one before, and the field held the last.
+        secret = replace(self.FIELD, role="password text", name="PIN")
+        source = self._in_parts(
+            secret, ("47", None, True), ("19", None, True), window=window
+        )
+        assert source.count(".set_text(SECRET_1)") == 1
+        assert source.count("gui.type_text(SECRET_2)") == 1
+        # The click before the first part placed no caret the second needs.
+        assert ".focus()" in source
+        assert "gui.move_mouse(" not in source
+
+    def test_a_click_between_the_parts_places_the_caret(self, window):
+        secret = replace(self.FIELD, role="password text", name="PIN")
+        source = self._in_parts(
+            secret, ("47", None, True), ("19", None, True), window=window, clicks=(1,)
+        )
+        assert "gui.type_text(SECRET_2)" in source
+        assert source.count("gui.move_mouse(") == 1
+
+    def test_text_that_goes_on_needs_no_point_from_the_first_click(self, window):
+        source = self._in_parts(
+            self.FIELD, ("ab", "", False), ("12", "ab", False), window=window
+        )
+        assert '.set_text("ab")' in source
+        assert 'gui.type_text("12")' in source
+        assert "gui.move_mouse(" not in source
+
+    def test_the_same_secret_field_name_elsewhere_is_a_first_run(self, window):
+        one = replace(self.FIELD, role="password text", name="PIN")
+        two = replace(one, path=(("dialog", "Confirm"),))
+        source = render(
+            *(
+                TextInput(
+                    timestamp=float(index + 1),
+                    text="47",
+                    target=Target(x=300, y=240, window=window, element=element),
+                    sensitive=True,
+                )
+                for index, element in enumerate((one, two))
+            )
+        )
+        assert source.count(".set_text(") == 2
 
     def test_the_click_that_placed_the_caret_keeps_its_point(self, window):
         """The focus() rung is lossless only because set_text ignores the caret.
@@ -5308,7 +5440,10 @@ def test_a_file_dialog_and_a_message_box_scope_like_a_dialog(window):
         # Anchored by title through `window_element`, not by role: a file
         # chooser and an alert are both toplevels, and the three bridges do
         # not agree on what to call one. See _ancestor_lookup.
-        assert window_scope(title) in double_quoted(source), role
+        # Joined back together where the formatter wrapped a long title.
+        joined = _re.sub(r"\(\s+", "(", double_quoted(source))
+        joined = _re.sub(r",?\s+\)", ")", _re.sub(r",\s+", ", ", joined))
+        assert window_scope(title) in joined, role
         assert f'gui.button("Cancel", within={bound})' in source, role
         assert "TortureTest" not in source.split("def main")[1], role
         assert validate(source) == [], role
@@ -5703,3 +5838,51 @@ class TestAGeneratedCommentStaysInsideTheLineLimit:
     def test_a_short_comment_is_still_one_line(self):
         source = render(Comment(timestamp=0.0, text="checked by hand"))
         assert "# checked by hand" in source
+
+
+def test_a_pause_spent_hovering_is_waited_once():
+    """One idle stretch is recorded as a Pause and as the hover it was."""
+    target = Target(x=50, y=60)
+    source = render(
+        Pause(timestamp=1.0, seconds=5.0),
+        MouseMove(timestamp=1.0, target=target, dwell=5.0),
+    )
+    # The hover waits its two seconds where the pointer is; the pause the rest.
+    assert [float(s) for s in re.findall(r"gui\.wait\(([\d.]+)\)", source)][0] == 3.0
+    assert source.index("wait(3.00)") < source.index("move_mouse(50, 60")
+    assert source.index("move_mouse(50, 60") < source.index("wait(2.00)")
+
+
+def test_a_pause_the_hover_covers_whole_is_not_waited_at_all():
+    source = render(
+        Pause(timestamp=1.0, seconds=1.5),
+        MouseMove(timestamp=1.0, target=Target(x=50, y=60), dwell=1.5),
+    )
+    assert source.count("wait(1.50)") == 1
+
+
+def test_a_window_named_like_anothers_origin_gets_its_own_variable():
+    first = WindowRef(title="Report", pid=1, geometry=(10, 10, 100, 100))
+    second = WindowRef(title="Report X", pid=2, geometry=(200, 10, 100, 100))
+    for one, other in ((first, second), (second, first)):
+        source = render(
+            Click(timestamp=1.0, target=Target(x=20, y=20, window=one)),
+            Click(timestamp=2.0, target=Target(x=210, y=20, window=other)),
+            Click(timestamp=3.0, target=Target(x=25, y=20, window=one)),
+        )
+        bound = re.findall(r"^    (\w+)(?:, (\w+), _, _)? = gui\.", source, re.M)
+        names = [name for pair in bound for name in pair if name]
+        windows = [name for name, pair in bound if not pair]
+        assert not set(windows) & {n for pair in bound if pair[1] for n in pair}, names
+
+
+def test_a_drag_on_a_second_x_screen_says_which():
+    point = Target(x=5, y=5, screen=1)
+    source = render(Drag(timestamp=1.0, start=point, end=Target(x=90, y=5, screen=1)))
+    assert "screen=1" in source
+
+
+def test_a_comment_holding_a_nul_or_half_a_character_still_compiles():
+    source = render(Comment(timestamp=1.0, text="a\x00b\ud800c"))
+    compile(source.encode("utf-8"), "script", "exec")
+    assert r"a\x00b\ud800c" in source

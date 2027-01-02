@@ -10,9 +10,12 @@ import os
 import sys
 import threading
 import time
+from dataclasses import replace
 from unittest import mock
 
 import pytest
+from pyguitest import Capability
+from pyguitest.errors import CapabilityUnsupported, PyGUITestError
 
 from pyguitest_recorder.model import ElementRef, Target, WindowRef
 from pyguitest_recorder.platforms import (
@@ -21,6 +24,7 @@ from pyguitest_recorder.platforms import (
 )
 from pyguitest_recorder.windows import DesktopResolver, NullResolver
 from pyguitest_recorder.windows import resolver as resolver_module
+from pyguitest_recorder.windows.resolver import _FocusUnreadable
 
 
 class FakeClock:
@@ -4444,6 +4448,81 @@ def test_focus_on_an_element_with_no_pid_is_refused():
     assert any("no process id" in warning for warning in made.warnings)
 
 
+def test_a_focused_password_field_keeps_its_role_when_it_is_refused_as_a_locator():
+    # Whether focus is in a password field and whether that field can be
+    # trusted to *name* anything are separate questions. Every refusal here
+    # answered the second and threw the first away with it: `None` told the
+    # normalizer nothing was known, and a password typed into a field whose
+    # window could not be established was written out in clear. A sandboxed
+    # application on X11 is the ordinary way to arrive: its accessibility
+    # bridge and its window are different processes.
+    for pid in (4242, None):
+        target = focus_resolver(FakeElement("password text", "", pid=pid)).focused()
+        assert target is not None, pid
+        assert target.element.role == "password text"
+        # Nothing a script could be built from: no name, so it is never taken
+        # as the field the text went into, and no window.
+        assert not target.element.addressable
+        assert target.element.pid is None
+        assert target.window is None
+        assert "password field" in target.reason
+
+
+def test_a_refused_password_field_with_a_name_does_not_become_a_locator():
+    # The refusal stands. Its name came from a process nothing ties to the
+    # recorded display, so it must not reach a generated script either.
+    target = focus_resolver(
+        FakeElement("password text", "Vault passphrase", pid=4242)
+    ).focused()
+    assert target.element.name == ""
+
+
+def test_a_password_field_whose_description_cannot_be_read_is_still_one():
+    # The role is read before the description, and a description that raises
+    # (an accessible reaped mid-read) loses the locator, not the role.
+    class Vanishing(FakeElement):
+        @property
+        def description(self):
+            raise RuntimeError("no such object path")
+
+        @description.setter
+        def description(self, value):
+            pass
+
+    target = focus_resolver(Vanishing("password text", "", pid=77)).focused()
+    assert target is not None
+    assert target.element.role == "password text"
+
+
+def test_an_ordinary_field_refused_as_a_locator_is_still_no_answer():
+    # Only the secret survives a refusal. An ordinary field nothing ties to
+    # this display says nothing about where the keys are going.
+    assert focus_resolver(FakeElement("entry", "Elsewhere", pid=4242)).focused() is None
+    assert focus_resolver(FakeElement("entry", "Search", pid=None)).focused() is None
+
+
+def test_typing_into_a_password_field_no_window_accounts_for_is_withheld():
+    # End to end, through the real resolver: the keys below must not reach the
+    # generated script.
+    from pyguitest_recorder.analyzer import Normalizer
+    from pyguitest_recorder.backends.base import RawEvent
+    from pyguitest_recorder.generator import generate
+    from pyguitest_recorder.model import Recording, TextInput
+
+    made = focus_resolver(FakeElement("password text", "", pid=4242))
+    normalizer = Normalizer(resolver=made)
+    events = []
+    for offset, char in enumerate("hunter2"):
+        raw = RawEvent(
+            kind="key_press", timestamp=1.0 + offset / 10, keysym=char, text=char
+        )
+        events.extend(normalizer.feed(raw))
+    events.extend(normalizer.flush())
+    typed = [event for event in events if isinstance(event, TextInput)]
+    assert [event.sensitive for event in typed] == [True]
+    assert "hunter2" not in generate(Recording(events=events))
+
+
 def test_focus_on_a_pidless_window_backend_is_owned_by_ancestry_title():
     # COSMIC's toplevel-info publishes no window pid at
     # all, so ownership-by-process can never match there. The element's own
@@ -4620,13 +4699,47 @@ def test_no_focus_at_all_is_not_a_failure():
     assert focus_resolver(None).focused() is None
 
 
-def test_a_session_that_raises_on_focus_degrades_quietly():
+def test_a_focus_read_that_keeps_failing_is_not_no_focus():
+    # None would say nothing is known against the field, and a password typed
+    # into it would be written down.
     made = element_resolver()
 
     def boom():
         raise RuntimeError("the tree went stale")
 
     made.session.focused = boom
+    with pytest.raises(_FocusUnreadable):
+        made.focused()
+
+
+def test_an_application_that_does_not_answer_is_not_asked_about_twice():
+    # Seen live: a password typed into an application that was hung and then
+    # exited. By a second ask the focus is in something else entirely, and the
+    # password was put down as text for the field typed into before it.
+    made = focus_resolver(FakeElement("entry", "Search", pid=77))
+    after = made.session.focused()
+    answers = iter([PyGUITestError("the application did not answer"), after])
+
+    def focused():
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    made.session.focused = focused
+    with pytest.raises(_FocusUnreadable):
+        made.focused()
+    assert next(answers) is after
+
+
+def test_a_desktop_that_never_answers_for_focus_is_no_focus():
+    # Withholding here would withhold every run of every recording on it.
+    made = element_resolver()
+
+    def refused():
+        raise CapabilityUnsupported(Capability.ELEMENT_TREE, "fake")
+
+    made.session.focused = refused
     assert made.focused() is None
 
 
@@ -4643,17 +4756,23 @@ class _ElementReapedBetweenFocusAndRole:
         raise RuntimeError("atspi_error: No such object path '/org/a11y/x' (1)")
 
 
-def test_an_element_reaped_between_focus_and_its_role_degrades_quietly():
+def test_an_element_reaped_between_focus_and_its_role_is_read_again():
     # `session.focused()` and `.role` are two separate live bus reads, not
     # one atomic snapshot -- a menu closing (Escape, most often) between them
     # is enough to make the second one ask about an accessible already gone.
     # Seen live: recording stopped with Escape, Escape and the whole process
     # crashed on this exact GError, losing the recording -- not caught by
     # the try/except around `session.focused()` alone, since that call had
-    # already returned successfully.
-    made = element_resolver()
+    # already returned successfully. By the second ask the menu is gone and
+    # the bus names what has focus now.
+    made = focus_resolver(FakeElement("password text", "", pid=77))
+    answers = iter([_ElementReapedBetweenFocusAndRole(), made.session.focused()])
+    made.session.focused = lambda: next(answers)
+    assert made.focused().element.role == "password text"
+
     made.session.focused = lambda: _ElementReapedBetweenFocusAndRole()
-    assert made.focused() is None
+    with pytest.raises(_FocusUnreadable):
+        made.focused()
 
 
 def test_focus_is_not_asked_when_element_resolution_is_off():
@@ -4725,6 +4844,42 @@ def test_a_drifting_title_stays_one_window():
     # One note per window, not one per title: an editor retitling on
     # every keystroke put eight near-identical notes in one header.
     assert sum("renamed itself" in w for w in made.warnings) == 1
+
+
+def test_an_element_read_after_a_rename_says_what_its_window_was_called(monkeypatch):
+    # The click renames the window, and the element is read once it has: the
+    # script then waited for the new title before making the click.
+    clock = [10.0]
+    monkeypatch.setattr(resolver_module, "_now", lambda: clock[0])
+    session = FakeSession(window=Handled(1, title="Untitled"))
+    made = resolver(session)
+    made.resolve(1, 2)
+    clock[0] = 20.0
+    session.window = Handled(1, title="Saved")
+    made.resolve(1, 2)
+    inside = ElementRef(
+        role="push button", name="Save", pid=1234, path=(("frame", "Saved"),)
+    )
+    assert made.former_titles(inside, 15.0) == ("Untitled",)
+    # Pressed once the new title had been seen: that is the name to wait for.
+    assert made.former_titles(inside, 21.0) == ()
+    # Named for the title it always had.
+    before = replace(inside, path=(("frame", "Untitled"),))
+    assert made.former_titles(before, 15.0) == ()
+
+
+def test_a_rename_between_the_two_reads_is_not_another_window():
+    made = leak_resolver(element_pid=77, window_pid=77, path=(("frame", "Saved"),))
+    made.session.window.title = "Untitled"
+    shown = made.session.window
+
+    def windows():
+        shown.title = "Saved"
+        return [shown]
+
+    made.session.windows = windows
+    assert made.resolve(100, 100).element is not None
+    assert made.warnings == [] or "renamed itself" in made.warnings[0]
 
 
 def test_a_recycled_handle_is_a_new_window_not_a_rename():
@@ -6121,3 +6276,50 @@ def test_an_interrupt_during_the_release_phase_is_restored_too():
     # And the holds really are back: two releases must succeed.
     real.release()
     real.release()
+
+
+def _decorated(hit):
+    """A window at (100, 100, 200, 100) has focus; `hit` is what is at the point."""
+    active = FakeWindow(title="Active", pid=1)
+    session = FakeSession(window=active)
+    made = DesktopResolver(session=session, elements=False)
+    other = FakeWindow(title="Other", pid=2)
+    made._active_window = lambda: active
+    made._window_at = lambda x, y, screen: other
+    made._geometry = lambda w: (100, 100, 200, 100) if w is active else hit
+    return made
+
+
+def test_a_window_tiled_beside_the_focused_one_keeps_its_clicks():
+    made = _decorated((300, 100, 200, 100))
+    assert made._resolve_window(305, 150, 0).title == "Other"
+
+
+def test_a_window_behind_the_focused_ones_titlebar_does_not_take_its_clicks():
+    made = _decorated((0, 0, 800, 600))
+    assert made._resolve_window(150, 90, 0).title == "Active"
+
+
+def test_a_warning_that_quotes_a_point_is_given_once():
+    made = DesktopResolver(session=FakeSession(), elements=False)
+    made._warn("off by (1, 2)", about="off")
+    made._warn("off by (3, 4)", about="off")
+    assert made.warnings.count("off by (1, 2)") == 1
+    assert "off by (3, 4)" not in made.warnings
+
+
+def test_an_effect_in_a_renamed_window_still_names_the_click():
+    log = FakeEffectLog([_effect("Save", "list item", 1000.5, toplevel="*Target")])
+    made = _wayland_effect_resolver(log)
+    made.resolve(640, 400, when=900.0)
+    for known in made._identity.values():
+        known.titles.add("*Target")
+    found = made.resolve(640, 400, when=1000.4).element
+    assert found is not None and found.name == "Save"
+
+
+def test_an_effect_from_the_recorders_own_terminal_names_nothing():
+    effect = _effect("Cherry", "list item", 1000.5, selectable=True)
+    made = _wayland_effect_resolver(FakeEffectLog([effect]))
+    made.ignore_pids = {effect.pid}
+    assert made.attribute_effect_final(when=1000.0, title="Target") is None

@@ -3,6 +3,203 @@
 Notable changes, newest first. Dates are when the work landed, not when it
 was released.
 
+## [0.30.0] — 2027-01-01
+
+The pyguitest floor and `PROFILE` move to **0.41.0 / pyguitest-0.41**, which
+both of the first two entries below need.
+
+### Fixed
+
+- **A script waits for a window under its new name.** A click that renames
+  its window, or opens another, returns before the accessible name has
+  changed. Where the recording left no pause there, the script looked the
+  window up once and stopped with `WindowNotFound`. Every window lookup it
+  writes now has a `timeout`, `default_timeout` like its other waits.
+
+- **macOS: a password typed while recording is withheld from the script.**
+  A Mac password field reached the recorder as an ordinary entry, so what was
+  typed into it was written into the script in clear. The role is corrected
+  in pyguitest 0.41.0. The recorder now also treats any field that shows
+  masks for what it holds as a password field, whatever its role. **A script
+  generated on a Mac by an earlier version may hold a password; check it.**
+
+- **Moving the mouse between the two stop-key presses no longer cancels the
+  stop.** A nudge after the first Escape restarted the count, so Escape had to
+  be pressed twice more. A click or another key in between still does.
+
+- **macOS: a capital typed quickly is recorded as a capital.** macOS answers
+  what a key typed from the modifiers it has by then, not from those the key
+  was pressed with, so a Shift+X whose Shift was let go at once was recorded
+  as `x`. The application had been sent `X`. The text now follows the
+  modifiers the event itself carries.
+
+- **A password typed in more than one part is replayed whole.** What a
+  password field holds is never read, so each run of typing into one was
+  taken to start from an empty field and written as `set_text`, which
+  replaces. A PIN typed on the keypad around a press of Num Lock replayed as
+  its last part alone. A later run in the same field is now typed in, after
+  what the earlier one left.
+
+- **A window that renames itself while it is being recorded stays usable in
+  the script.** Everything recorded inside it carried the title it had at the
+  time, and the lookup matched that one title exactly, so the first step
+  after an application put the document's name in its title bar found
+  nothing. The lookup now accepts the titles the window went by:
+  `re.compile("^(?:Untitled|Report)$")`.
+
+- **A chord on the Pause key replays.** It was written `^({Pause})`, which
+  `send_keys` reads as its own wait and refuses, so the script stopped with a
+  `ValueError` partway through. It is now `^({PAU})`, and a test runs every
+  key name the recorder can write through the real `send_keys` grammar.
+
+- **A horizontal scroll recorded on a Mac goes the way it was recorded, on
+  every platform.** Quartz's horizontal delta is positive to the left, and it
+  was stored as though positive meant right. pyguitest had the same inversion,
+  so replaying on a Mac looked correct and replaying anywhere else went
+  backwards. Both are fixed together. A session saved on a Mac by an earlier
+  version is corrected when it is loaded, so `--regenerate` gives the right
+  script; that is what the saved format's step to 2 marks, and an older
+  recorder refuses a file written by this one. A script already generated on
+  a Mac needs regenerating, or its `dx` negated, once pyguitest is upgraded.
+
+- **Digits typed on the keypad are text on X11, so a PIN typed there is
+  redacted like any other.** The X11 backend treated the whole
+  miscellaneous-keys block as non-printing, which is right for Home and the
+  arrows and was wrong for what the keypad types with Num Lock on: `KP_7`
+  arrived with no text, was recorded as a bare key press, and only a run of
+  *text* carries the sensitive flag. A PIN typed on the keypad into a
+  password field was written into the script one `tap_key("KP_7")` at a
+  time, where the same keys on the Wayland and macOS capture paths were a
+  withheld run of text. It also replayed wrong — `KP_7` on a desktop with
+  Num Lock off is Home. The keypad's digits, operators, decimal point and
+  separator now carry the character they type, and a test holds that table
+  equal to libxkbcommon's answer for the same keysyms, which is what the
+  Wayland path records. Found in review.
+
+- **A password field is still a password field when it cannot be used as a
+  locator.** Keyboard focus is refused as a *name* for the field when
+  nothing ties the focused element to a window on the recorded display — it
+  publishes no process id, its process owns no window here, or its
+  description could not be read. Each refusal also threw away the role that
+  had already been read, so the normalizer was told nothing was known and a
+  password typed there went into the script in clear. A sandboxed
+  application on X11 arrives here in the ordinary way, since its
+  accessibility bridge and its window are different processes. The role now
+  survives the refusal: the text is withheld and the field still names
+  nothing. The safe direction is the cost — a password field focused on
+  another display withholds a run typed on this one. Found in review.
+
+- **Text typed while the focused field cannot be read is withheld.** A focus
+  read that failed counted as "nothing has focus", so if that field was a
+  password's, the password went into the script. Measured with a password
+  field reached by Tab in an application that had hung: the password was
+  written as text for the field typed into before it. The text is now withheld,
+  with a note saying why. A read that failed because a menu or dialog closed
+  in between is made again first. A desktop that never reports focus is
+  unaffected.
+
+- **`--regenerate ""` is refused instead of starting a recording.** An empty
+  path — an unset shell variable, usually — read as "no `--regenerate`", so
+  a command written to re-render a file fell through to the default mode and
+  began capturing the desktop. Exit 2, with nothing recorded. Found in review.
+
+- **A window title can no longer make the generated script a SyntaxError.**
+  The variable a window is bound to is made from its title, and the
+  character test was `str.isalnum`, which is true for superscripts,
+  subscripts, vulgar fractions and circled digits — none of which Python
+  allows in a name. A window titled `x² calc` produced `x²_calc = ...` and a
+  script that could not run. Titles are now NFKC-normalized, as Python
+  normalizes an identifier, and kept character by character only where the
+  language accepts them. The same normalization closes a quieter one: a
+  fullwidth `ｇｕｉ` is the identifier `gui` to the parser, so it passed the
+  reserved-name check as written and rebound the session the rest of the
+  script calls. Found in review.
+
+- **`exclude_windows` written as a string is refused.** `exclude_windows =
+  "*Bitwarden*"`, where an array was meant, was walked one character at a
+  time — and the first character is `*`, which matches every window. The
+  whole recording was discarded under a clean exit. Anything but a list is
+  now a configuration error naming the array spelling. Found in review.
+
+- **A modifier is no longer left held for the rest of the recording.** Press
+  Shift, then Alt, and let Shift go first: X11 and Wayland name the press
+  `Meta_L` and the release `Alt_L`, the two never matched, and every key after
+  that was recorded as a shortcut with the Windows key held. Modifiers are now
+  followed by physical key. The same change records Alt pressed under Shift as
+  Alt, and keeps Ctrl held when only one of two Ctrl keys is let go.
+
+- **On Wayland, Num Lock and Caps Lock are read as they were when the recording
+  started.** Both were assumed off, so a PIN typed on the keypad came out as
+  cursor keys, written into the script by name instead of being withheld, and
+  text typed under Caps Lock had the wrong case.
+
+- **A finished recording survives a closed terminal, a second Ctrl-C, or a bug
+  in the generator.** The session file was written last, after the script had
+  been generated and after several messages, and any of those failing lost the
+  recording. It is now written first. A message nobody can read is skipped, and
+  one more interrupt while the files are being written is answered with a line
+  instead of ending the program.
+
+- **A click in a window that has renamed itself is still named on Wayland.**
+  Clicks there are named from what the application reports afterward, matched
+  by window title, and the title compared was the first one the window had. Once
+  an editor marked its document modified, every later click became a
+  coordinate. A control's role is now also spelled the same as everywhere else
+  in a recording, and the recorder's own terminal can no longer name a click.
+
+- **One unreadable event no longer ends a macOS recording.** On Windows such an
+  event was dropped without a word. Both are now counted, and the script says
+  how many are missing and why.
+
+- **A click near the edge of the focused window belongs to the window that was
+  clicked.** A point within 40 pixels of the focused window was taken for its
+  title bar. Side by side, that gave one window's clicks to its neighbor; the
+  two now have to overlap.
+
+- **A pause spent hovering is waited once.** The same seconds were recorded as
+  an idle gap and as the hover, and a script waited through both.
+
+- **A window titled like another one's coordinate no longer breaks the script.**
+  Beside a window bound to `report`, one titled "Report X" was bound to
+  `report_x`, which the script also uses for the first window's position.
+
+- **Both capture paths on Linux give a key one name.** X11 recorded Page Up as
+  `Page_Up` and AltGr on some layouts as `Arabic_switch`, where Wayland recorded
+  `Prior` and `Mode_switch`. Media keys are recorded by the name X11 gives them,
+  `XF86AudioMute`, on X11, Wayland and Windows, and pyguitest 0.41.0 can press
+  them. A key with no name at all is left out with a comment rather than
+  written as a number that no replay accepts.
+
+- **`debug = true` in the configuration file works**, and `record_raw = true`
+  there no longer stops `--regenerate` from trimming.
+
+- **A drag on a second X screen says which screen**, and a hand-edited session
+  with a key event that names no key, or a comment holding a character Python
+  cannot read, no longer produces a script that cannot run.
+
+- **The helper that reads the cursor position on Wayland exits with the
+  recorder.** If the recorder was killed, it kept the screen cast open.
+
+### Changed
+
+- **A setting of the wrong kind is refused when the recorder starts.**
+  `comments = "false"` meant true, and `locators = "elements"` was quietly
+  treated as another value. `stop_key` and `check_key` are checked too: `Esc`
+  was accepted and then never matched, leaving a recording that could not be
+  stopped by key. The message suggests the right name.
+
+- **A recording on a machine with a touchpad says that its taps and two-finger
+  scrolling are not recorded.** They are gestures the desktop makes after the
+  recorder has read the device. `--doctor` also says when the installed
+  pyguitest is older than generated scripts need.
+
+- **`--exclude-window` adds to the config file's `exclude_windows` rather
+  than replacing it.** Every other flag replaces its setting, and this one
+  did too, so a config that keeps a password manager out of every recording
+  stopped doing so the moment one run named a second window — silently, and
+  in the direction that records more than was asked for. The two lists are
+  now combined.
+
 ## [0.29.0] — 2026-12-31
 
 The pyguitest floor and `PROFILE` move to **0.40.0 / pyguitest-0.40**, and
@@ -372,7 +569,7 @@ everywhere (confirmed on the wire on live X11 and BSD sessions).
   time to split the two cases -- so when the drain read anything while
   the departed device still held keys the seat lost, the note says those
   events may be recorded under a hold the desktop no longer had.
-- **`--exclude` keeps a drag's whole path out of the recording, not just
+- **`--exclude-window` keeps a drag's whole path out of the recording, not just
   its endpoints.** With `record_motion` on, a drag between two public
   windows whose route crossed an excluded one passed the check on its
   endpoints alone -- the route's own waypoints carry window attributions,

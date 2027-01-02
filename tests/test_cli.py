@@ -7,11 +7,13 @@ wins, and no end-to-end test would notice the difference.
 
 import dataclasses
 import os
+import signal
 import stat
 import sys
 
 import pytest
 
+from pyguitest_recorder import cli
 from pyguitest_recorder.cli import (
     _as_secret_as_asked,
     _generator_options,
@@ -566,6 +568,31 @@ class TestSaveSessionUnderRegenerate:
         assert code == 2
         assert "empty path" in capsys.readouterr().err
         assert not (tmp_path / "script.py").exists()
+
+    def test_an_empty_regenerate_path_never_starts_a_recording(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # `--regenerate "$REC"` with $REC unset. Every mode test asked
+        # truthiness, so the empty value read as "no --regenerate" and the run
+        # fell through to the default mode -- a command written to re-render a
+        # file began capturing the desktop's keystrokes instead.
+        from pyguitest_recorder import cli
+
+        started = []
+        monkeypatch.setattr(cli, "_record", lambda *a, **k: started.append(a) or 0)
+        code = main(
+            [
+                "--regenerate",
+                "",
+                "-o",
+                str(tmp_path / "script.py"),
+                "--config",
+                str(tmp_path / "absent.toml"),
+            ]
+        )
+        assert code == 2
+        assert started == []
+        assert "--regenerate was given an empty path" in capsys.readouterr().err
 
     def test_case_variant_spellings_are_one_file_on_macos(
         self, multi_saved, tmp_path, monkeypatch
@@ -1616,11 +1643,10 @@ class TestAnOutOfRangeDropIndexOnTheRecordPath:
     """
 
     def _run(self, tmp_path, capsys, drop):
-        from pyguitest_recorder import cli
 
         out = tmp_path / "s.py"
         session = tmp_path / "s.json"
-        code = cli.main(
+        code = main(
             [
                 "--drop",
                 drop,
@@ -2570,3 +2596,113 @@ class TestWhatEmitSaysAboutExclusionAndMotion:
         )
         self._emit(Settings(motion="recorded", record_motion=False), recording)
         assert "no route to render" not in capsys.readouterr().err
+
+
+def test_exclude_window_on_the_command_line_adds_to_the_config_list(tmp_path):
+    # Every other flag replaces its setting, and this one did too -- so a
+    # config that keeps the password manager out of every recording stopped
+    # doing so the moment one run also named a second window. Silently, and
+    # in the direction that records more than was asked for.
+    def click(t, title):
+        window = WindowRef(title=title, app_id=f"org.x.{title}", pid=9)
+        return Click(timestamp=t, target=Target(x=5, y=5, window=window))
+
+    saved = tmp_path / "three.json"
+    Recording(
+        events=[click(1.0, "Vault"), click(2.0, "Journal"), click(3.0, "Editor")]
+    ).save(saved)
+    config = tmp_path / "config.toml"
+    config.write_text('[privacy]\nexclude_windows = ["*Vault*"]\n')
+    script = tmp_path / "script.py"
+    code = main(
+        [
+            "--regenerate",
+            str(saved),
+            "--config",
+            str(config),
+            "--exclude-window",
+            "*Journal*",
+            "-o",
+            str(script),
+        ]
+    )
+    assert code == 0
+    source = script.read_text()
+    assert "Editor" in source
+    assert "Vault" not in source
+    assert "Journal" not in source
+
+
+class TestAFinishedRecordingIsWrittenWhateverHappens:
+    """Between the last event and the file, the recording is only in memory."""
+
+    @staticmethod
+    def _recording():
+        return Recording(events=[Click(timestamp=1.0, target=Target(x=1, y=1))])
+
+    def test_a_closed_terminal_does_not_stop_the_script(self, monkeypatch, tmp_path):
+        class Gone:
+            def write(self, _text):
+                raise BrokenPipeError
+
+            def flush(self):
+                raise BrokenPipeError
+
+        script = tmp_path / "out.py"
+        monkeypatch.setattr(sys, "stderr", Gone())
+        cli._emit(self._recording(), Settings(output=str(script)))
+        assert "gui.click()" in script.read_text()
+
+    def test_the_session_is_saved_before_the_script_is_made(
+        self, monkeypatch, tmp_path
+    ):
+        def fail(*_args):
+            raise RuntimeError("generator bug")
+
+        monkeypatch.setattr(cli, "generate_with_targeting", fail)
+        session = tmp_path / "session.json"
+        with pytest.raises(RuntimeError):
+            cli._emit(self._recording(), Settings(session_file=str(session)))
+        assert len(Recording.load(session).events) == 1
+
+    def test_one_more_interrupt_is_let_by_and_the_next_is_not(self, capsys):
+        before = signal.getsignal(signal.SIGINT)
+        with cli._finishing():
+            signal.raise_signal(signal.SIGINT)
+            assert "interrupt again" in capsys.readouterr().err
+            with pytest.raises(KeyboardInterrupt):
+                signal.raise_signal(signal.SIGINT)
+        assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_record_raw_in_the_configuration_does_not_block_a_trim(tmp_path, capsys):
+    session = tmp_path / "s.json"
+    Recording(
+        events=[Click(timestamp=float(i), target=Target(x=1, y=1)) for i in range(4)]
+    ).save(session)
+    config = tmp_path / "config.toml"
+    config.write_text("record_raw = true\n")
+    base = ["--config", str(config), "--regenerate", str(session), "--to", "2"]
+    assert main(base) == 0
+    capsys.readouterr()
+    assert main([*base, "--record-raw"]) == 2
+    assert "record_raw cannot be combined" in capsys.readouterr().err
+
+
+def test_debug_in_the_configuration_prints_the_settings(tmp_path, capsys):
+    session = tmp_path / "s.json"
+    Recording(events=[Click(timestamp=1.0, target=Target(x=1, y=1))]).save(session)
+    config = tmp_path / "config.toml"
+    config.write_text("debug = true\n")
+    main(["--config", str(config), "--regenerate", str(session)])
+    assert "debug = True" in capsys.readouterr().err
+
+
+def test_the_doctor_knows_an_older_pyguitest():
+    from pyguitest_recorder.generator.python import PROFILE
+
+    major, minor = PROFILE.rsplit("-", 1)[1].split(".")
+    assert cli._older_than_profile(f"{major}.{int(minor) - 1}.9")
+    assert not cli._older_than_profile(f"{major}.{minor}.0")
+    assert not cli._older_than_profile(f"{int(major) + 1}.0")
+    assert not cli._older_than_profile(None)

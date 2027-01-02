@@ -26,9 +26,10 @@ are unaffected -- `Return`, `Tab`, `Left` and the rest are matched case-insensit
 by that table already -- and `type_text` needs none of this, because it posts
 Unicode.
 
-Scrolling needs no translation at all: `kCGScrollWheelEventDeltaAxis1` is the same
-number `pyguitest` feeds back into `CGEventCreateScrollWheelEvent`, so a recorded
-scroll replays with the same sign.
+A vertical scroll needs no translation: `kCGScrollWheelEventDeltaAxis1` is the same
+number `pyguitest` feeds back into `CGEventCreateScrollWheelEvent`. The horizontal
+axis runs the other way -- positive is left -- so `dx` is negated, which is also
+what `pyguitest` does on the way out. Measured in a native scroll view.
 
 `injected` is always False here, and that is the honest answer rather than an
 oversight: a Mac's tap cannot tell a synthesised `CGEvent` from a real one --
@@ -67,7 +68,7 @@ import queue
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from ..stopkey import StopKey
@@ -555,6 +556,144 @@ def _mach_timebase() -> tuple[int, int]:
     return _timebase
 
 
+_FLAG_CAPS = 0x10000
+_FLAG_SHIFT = 0x20000
+_FLAG_CONTROL = 0x40000
+_FLAG_OPTION = 0x80000
+_FLAG_COMMAND = 0x100000
+"""`kCGEventFlagMask*`, as numbers because a flag set is one."""
+
+
+class _KeyLayout:
+    """What each key types under each modifier, on the layout in use.
+
+    `CGEventKeyboardGetUnicodeString` does not read the event's own modifiers.
+    Measured on macOS 26.7: a Shift+X whose Shift was let go at once read `x`,
+    in an event whose flags say Shift, and read `X` when Shift was held for
+    another 50 ms. What the application was sent was `X` both times. So the
+    answer is checked against the layout, under the flags the event carries.
+
+    The layout is read once, by the thread that starts the capture, because
+    the Text Input Sources calls are only safe on the main one. `current`
+    notices a layout chosen since, and nothing is corrected from then on.
+    """
+
+    _SHIFT, _CAPS, _OPTION = 2, 4, 8
+
+    def __init__(
+        self,
+        translate: Callable[[int, int], str],
+        selected: Callable[[], object] = lambda: None,
+    ) -> None:
+        """Use `translate(keycode, modifiers)`; `selected` names the layout."""
+        self._translate = translate
+        self._selected = selected
+        self._at_start = selected()
+
+    @classmethod
+    def read(cls) -> _KeyLayout | None:
+        """The layout in use now, or None where it cannot be read."""
+        if threading.current_thread() is not threading.main_thread():
+            return None
+        try:
+            return cls(_layout_translator(), _selected_input_sources)
+        except Exception:  # noqa: BLE001 - no layout means no correction
+            return None
+
+    def corrected(
+        self, text: str, keycode: int, *, shift: bool, caps: bool, option: bool
+    ) -> str:
+        """`text`, or what the key types with these modifiers where that differs.
+
+        Only where `text` is what this same key types under some *other*
+        modifiers, which is the fault above. Anything else came from a dead
+        key, an input method or another layout, and is left alone.
+        """
+        mods = (
+            (self._SHIFT if shift else 0)
+            | (self._CAPS if caps else 0)
+            | (self._OPTION if option else 0)
+        )
+        typed = self._translate(keycode, mods)
+        if not typed or typed == text:
+            return text
+        others = {self._translate(keycode, other) for other in range(0, 16, 2)}
+        if text not in others or self._selected() != self._at_start:
+            return text
+        return typed
+
+
+def _selected_input_sources() -> object:
+    """Which input source is selected, as a value to compare with a later one."""
+    import CoreFoundation as CF  # noqa: PLC0415 - only a Mac has it
+
+    domain = "com.apple.HIToolbox"
+    CF.CFPreferencesAppSynchronize(domain)
+    return str(CF.CFPreferencesCopyAppValue("AppleSelectedInputSources", domain))
+
+
+def _layout_translator() -> Callable[[int, int], str]:
+    """`UCKeyTranslate` over the current layout, as `(keycode, modifiers) -> str`."""
+    import ctypes  # noqa: PLC0415 - only macOS needs this
+
+    frameworks = "/System/Library/Frameworks"
+    carbon = ctypes.CDLL(f"{frameworks}/Carbon.framework/Carbon")
+    cf = ctypes.CDLL(f"{frameworks}/CoreFoundation.framework/CoreFoundation")
+    carbon.TISCopyCurrentKeyboardLayoutInputSource.restype = ctypes.c_void_p
+    carbon.TISGetInputSourceProperty.restype = ctypes.c_void_p
+    carbon.TISGetInputSourceProperty.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    cf.CFDataGetBytePtr.restype = ctypes.c_void_p
+    cf.CFDataGetBytePtr.argtypes = (ctypes.c_void_p,)
+    cf.CFDataGetLength.restype = ctypes.c_long
+    cf.CFDataGetLength.argtypes = (ctypes.c_void_p,)
+    cf.CFRelease.restype = None
+    cf.CFRelease.argtypes = (ctypes.c_void_p,)
+    carbon.UCKeyTranslate.argtypes = (
+        ctypes.c_char_p,
+        ctypes.c_uint16,
+        ctypes.c_uint16,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_uint16),
+    )
+    source = carbon.TISCopyCurrentKeyboardLayoutInputSource()
+    try:
+        key = ctypes.c_void_p.in_dll(carbon, "kTISPropertyUnicodeKeyLayoutData")
+        data = carbon.TISGetInputSourceProperty(source, key)
+        if not data:
+            raise OSError("this keyboard layout publishes no layout data")
+        layout = ctypes.string_at(cf.CFDataGetBytePtr(data), cf.CFDataGetLength(data))
+    finally:
+        cf.CFRelease(source)
+    keyboard = int(carbon.LMGetKbdType())
+
+    def translate(keycode: int, modifiers: int) -> str:
+        """What the key types, or "" for a dead key and for none at all."""
+        dead, length = ctypes.c_uint32(0), ctypes.c_ulong(0)
+        typed = (ctypes.c_uint16 * 8)()
+        error = carbon.UCKeyTranslate(
+            layout,
+            keycode,
+            0,  # kUCKeyActionDown
+            modifiers,
+            keyboard,
+            0,
+            ctypes.byref(dead),
+            len(typed),
+            ctypes.byref(length),
+            typed,
+        )
+        if error or dead.value:
+            return ""
+        return bytes(typed)[: 2 * length.value].decode("utf-16-le", "replace")
+
+    return translate
+
+
 class MacosCaptureBackend:
     """Capture keyboard and pointer input through a `CGEventTap`.
 
@@ -605,6 +744,7 @@ class MacosCaptureBackend:
         self._queue: queue.Queue[Any] = queue.Queue()
         self._kinds: dict[int, str] = {}
         self._disabled: set[int] = set()
+        self._layout: _KeyLayout | None = None
 
     def start(self) -> None:
         """Create the tap, then start the thread that owns its run loop.
@@ -638,6 +778,7 @@ class MacosCaptureBackend:
         )
         if self._tap is None:
             raise CaptureUnavailable(_REFUSED)
+        self._layout = _KeyLayout.read()
         self._ready.clear()
         self._thread = threading.Thread(
             target=self._run, name="cgevent-tap-capture", daemon=True
@@ -667,6 +808,21 @@ class MacosCaptureBackend:
         finally:
             self._queue.put(_SENTINEL)
 
+    missed_events = 0
+    """How many events arrived that could not be read, so are not recorded.
+
+    One unreadable event does not end a recording, and it is not silently
+    skipped either: the recorder turns this into a note."""
+
+    def _missed(self, error: Exception) -> None:
+        """Count an event that could not be read, keeping the first reason."""
+        if not self.missed_events:
+            self.missed_reason = f"{type(error).__name__}: {error}"
+        self.missed_events += 1
+
+    missed_reason = ""
+    """Why the first of `missed_events` could not be read."""
+
     def _callback(self, proxy: Any, kind: int, event: Any, user_info: Any) -> Any:
         """One tapped event: translate it, queue it, and keep the loop running.
 
@@ -677,9 +833,9 @@ class MacosCaptureBackend:
         types.
 
         An event that cannot be translated must not end the run: one unrecognised
-        `CGEvent` is no reason to lose the rest of a recording. The failure is queued,
-        where `events` raises it and `drain` skips it, exactly as `x11` treats an error
-        from its pump.
+        `CGEvent` is no reason to lose the rest of a recording. It is counted in
+        `missed_events`, which the recorder reports. Queueing the failure, as this
+        used to, ended the recording there: `events` raises what it finds queued.
         """
         if self._finished:
             return event
@@ -689,7 +845,7 @@ class MacosCaptureBackend:
         try:
             raw = self._translate(kind, event)
         except Exception as exc:  # noqa: BLE001 - see the docstring
-            self._queue.put(exc)
+            self._missed(exc)
             return event
         if raw is None:
             return event
@@ -752,7 +908,8 @@ class MacosCaptureBackend:
                 x=x,
                 y=y,
                 screen=self.screen,
-                dx=int(self._field(event, "kCGScrollWheelEventDeltaAxis2")),
+                # Quartz's horizontal delta is positive to the left.
+                dx=-int(self._field(event, "kCGScrollWheelEventDeltaAxis2")),
                 dy=int(self._field(event, "kCGScrollWheelEventDeltaAxis1")),
             )
         if name in ("kCGEventKeyDown", "kCGEventKeyUp"):
@@ -780,6 +937,8 @@ class MacosCaptureBackend:
         if down and self._field(event, "kCGKeyboardEventAutorepeat"):
             return None
         code = int(self._field(event, "kCGKeyboardEventKeycode"))
+        # `keycode` below is one more than this, since the A key is 0 on a Mac
+        # and 0 is how `RawEvent.keycode` says nothing.
         return RawEvent(
             kind="key_press" if down else "key_release",
             timestamp=now,
@@ -787,7 +946,8 @@ class MacosCaptureBackend:
             y=y,
             screen=self.screen,
             keysym=_KEYCODES.get(code, ""),
-            text=self._text(event) if down else "",
+            text=self._as_sent(event, code) if down else "",
+            keycode=code + 1,
         )
 
     def _flags_changed(self, event: Any, now: float, x: int, y: int) -> RawEvent | None:
@@ -809,6 +969,7 @@ class MacosCaptureBackend:
             y=y,
             screen=self.screen,
             keysym=_KEYCODES.get(code, ""),
+            keycode=code + 1,
         )
 
     def _field(self, event: Any, name: str) -> int:
@@ -848,6 +1009,25 @@ class MacosCaptureBackend:
         """
         point = self._q.CGEventGetLocation(event)
         return int(point.x), int(point.y)
+
+    def _as_sent(self, event: Any, code: int) -> str:
+        """The character the application was sent. See `_KeyLayout`.
+
+        Not asked about a Control or Command chord, which types nothing.
+        """
+        text = self._text(event)
+        flags = self._flags(event)
+        if not text or self._layout is None or flags & (_FLAG_CONTROL | _FLAG_COMMAND):
+            return text
+        return _typed(
+            self._layout.corrected(
+                text,
+                code,
+                shift=bool(flags & _FLAG_SHIFT),
+                caps=bool(flags & _FLAG_CAPS),
+                option=bool(flags & _FLAG_OPTION),
+            )
+        )
 
     def _text(self, event: Any) -> str:
         """The character this keystroke produced, or "" where it made none.

@@ -48,6 +48,7 @@ a recording, which is what the process isolation is for.
 from __future__ import annotations
 
 import contextlib
+import os
 import subprocess
 import sys
 import threading
@@ -153,13 +154,16 @@ def _helper_main() -> int:
 def _emit(x: int, y: int) -> None:
     """Print one position line, flushed, for the parent to read.
 
-    Suppresses a broken pipe: when the parent stops reading (CursorSource.stop
-    terminates the helper), a mid-flight flush would otherwise raise inside the
-    ctypes callback and print an ignored-exception traceback for nothing.
+    Ends the helper once nobody is reading: the parent has stopped it, or died.
     """
-    with contextlib.suppress(OSError, ValueError):
+    try:
         sys.stdout.write(f"{x} {y}\n")
         sys.stdout.flush()
+    except (OSError, ValueError):
+        # `_exit`, because nothing raised here gets out of a ctypes callback:
+        # a helper whose recorder was killed used to go on holding the screen
+        # cast open, with its indicator showing, for the rest of the session.
+        os._exit(0)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import fnmatch
 import math
-from dataclasses import asdict, dataclass, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from enum import Enum
 from types import UnionType
 from typing import Any, ClassVar, Union, get_args, get_origin, get_type_hints
@@ -131,6 +131,13 @@ class ElementRef:
     fallback as `expanded`: `None` covers both "not selectable" and
     "recorded before this field existed", and an old session keeps whatever
     it used to render."""
+    former_titles: tuple[str, ...] = field(default=(), compare=False)
+    """What else the window in `path` may have been called at the time.
+
+    `path` is read after the event, so a click that renames its own window is
+    recorded inside the new name, which the window does not have until that
+    click is replayed. Set only where the window was first seen under that
+    name after the event was captured."""
 
     @property
     def addressable(self) -> bool:
@@ -683,6 +690,7 @@ def _rebuild(cls: type, data: Any) -> Any:
         actions=tuple(raw_actions) if raw_actions is not None else None,
         expanded=data.get("expanded"),
         selectable=data.get("selectable"),
+        former_titles=tuple(data.get("former_titles", ())),
     )
 
 
@@ -753,6 +761,8 @@ def _keys(value: Any) -> tuple[str, ...]:
         raise ValueError(f"'keys' is not a list (got {type(value).__name__})")
     if any(not isinstance(name, str) for name in value):
         raise ValueError(f"'keys' holds something that is not a key name: {value!r}")
+    if not value or not all(name.strip() for name in value):
+        raise ValueError(f"'keys' has to name at least one key, got {value!r}")
     return tuple(value)
 
 
@@ -813,6 +823,8 @@ def event_from_dict(data: dict[str, Any]) -> Event:
                 payload[name] = _rebuild(context, payload[name])
         if "keys" in payload:
             payload["keys"] = _keys(payload["keys"])
+        if isinstance(payload.get("key"), str) and not payload["key"].strip():
+            raise ValueError("'key' is empty, which names no key")
         if "count" in payload:
             payload["count"] = _whole_count(payload["count"])
     except (KeyError, TypeError, ValueError) as exc:

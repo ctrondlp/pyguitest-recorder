@@ -759,6 +759,9 @@ def _build_keysym_table(vk: dict[str, int]) -> dict[int, str]:
     }
     named.update({f"VK_F{n}": f"F{n}" for n in range(1, 25)})
     named.update({f"VK_NUMPAD{n}": f"KP_{n}" for n in range(10)})
+    from pyguitest.backends.base import MEDIA_KEYS  # noqa: PLC0415
+
+    named.update({name: keysym for keysym, (_, _, name, _) in MEDIA_KEYS.items()})
     return {vk[name]: keysym for name, keysym in named.items() if name in vk}
 
 
@@ -1117,6 +1120,21 @@ class Win32CaptureBackend:
         self._health_stop = threading.Event()
         self._health_thread: threading.Thread | None = None
 
+    missed_events = 0
+    """How many events arrived that could not be read, so are not recorded.
+
+    One unreadable event does not end a recording, and it is not silently
+    skipped either: the recorder turns this into a note."""
+
+    def _missed(self, error: Exception) -> None:
+        """Count an event that could not be read, keeping the first reason."""
+        if not self.missed_events:
+            self.missed_reason = f"{type(error).__name__}: {error}"
+        self.missed_events += 1
+
+    missed_reason = ""
+    """Why the first of `missed_events` could not be read."""
+
     hook_lost_seconds: float | None = None
     """How much input went unseen by these hooks, or None if none did.
 
@@ -1229,6 +1247,7 @@ class Win32CaptureBackend:
         # stale value here would silently survive into a recording whose hooks
         # never missed a beat.
         self.hook_lost_seconds = None
+        self.missed_events = 0
         self._thread = threading.Thread(
             target=self._run, name="pyguitest-recorder-win32", daemon=True
         )
@@ -1498,8 +1517,10 @@ class Win32CaptureBackend:
             # than one that misses an event, and `_text_for` alone makes four
             # user32 calls. `_KeyboardState.press` already guards its own
             # out-of-range case for this reason; this covers every step.
-            with contextlib.suppress(Exception):
+            try:
                 self._record_key(lib, wparam, lparam)
+            except Exception as exc:  # noqa: BLE001 - see above
+                self._missed(exc)
         return int(lib.CallNextHookEx(None, code, wparam, lparam))
 
     def _altgr_named(self, keysym: str, vk_code: int, pressed: bool) -> str:
@@ -1613,6 +1634,7 @@ class Win32CaptureBackend:
                 keysym=keysym,
                 text=text,
                 injected=injected,
+                keycode=int(vk_code),
             )
         )
 
@@ -1625,8 +1647,10 @@ class Win32CaptureBackend:
             self._last_mouse_event = time.monotonic()
             # Guarded for `_on_keyboard_event`'s reason: an escaping exception
             # would cost the pointer event the rest of its hook chain.
-            with contextlib.suppress(Exception):
+            try:
                 self._record_mouse(wparam, lparam)
+            except Exception as exc:  # noqa: BLE001 - see above
+                self._missed(exc)
         return int(lib.CallNextHookEx(None, code, wparam, lparam))
 
     def _record_mouse(self, wparam: int, lparam: int) -> None:

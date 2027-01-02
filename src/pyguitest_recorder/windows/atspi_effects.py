@@ -65,6 +65,8 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from pyguitest.roles import Role, canonical_role
+
 __all__ = ["AtspiEffect", "AtspiEffectLog"]
 
 # The effects whose source is the widget that reacted. `state-changed:selected`
@@ -131,6 +133,35 @@ transient -- a reaped accessible caught mid-dispatch -- reaches it, short
 enough that a context which cannot be iterated at all stops being retried a
 hundred times a second for the rest of the recording. Reset by any slice that
 succeeds, so it counts a broken context and not a busy one."""
+
+
+def _role_of(source: Any) -> str:
+    """The role of `source`, spelled the way pyguitest reads one back.
+
+    The rest of a recording gets its roles from pyguitest, which settles the
+    differences between toolkit versions: `button` is `push button`, a
+    single-line `text` is an `entry`, and GTK 4.22's toplevels, published as
+    `filler`, are frames. Read raw, a click named from its effect carried a
+    role no other click had, and a window's own focus was taken for a widget.
+    """
+    role = canonical_role(source.get_role_name() or "")
+    if role == Role.TEXT:
+        states = source.get_state_set()
+        editable = states.contains(_atspi_state("EDITABLE"))
+        if editable and not states.contains(_atspi_state("MULTI_LINE")):
+            return Role.ENTRY
+    elif role == Role.FILLER:
+        parent = source.get_parent()
+        if parent is not None and parent.get_role_name() == "application":
+            return Role.FRAME
+    return role
+
+
+def _atspi_state(name: str) -> Any:
+    """One `Atspi.StateType`, from the module `start` has already imported."""
+    from gi.repository import Atspi  # noqa: PLC0415
+
+    return getattr(Atspi.StateType, name)
 
 
 @dataclass(frozen=True)
@@ -486,7 +517,7 @@ class AtspiEffectLog:
         self,
         after: float,
         within: float,
-        toplevel: str,
+        toplevel: str | frozenset[str],
         before: float | None = None,
         pid: int | None = None,
     ) -> AtspiEffect | None:
@@ -496,7 +527,8 @@ class AtspiEffectLog:
         is still its effect. Earliest rather than latest: the first thing to
         react to a press is what the press did; later effects are its
         consequences. `toplevel` ties it to the clicked window by the window's
-        own title, since the window backend may publish no pid to match on.
+        own title, since the window backend may publish no pid to match on --
+        or by any of several, for a window that has renamed itself.
 
         `pid` is the fallback where the title key cannot work, measured live
         in two shapes on Wayland GNOME. A popup surface: a Qt menu hit-tests
@@ -556,7 +588,8 @@ class AtspiEffectLog:
         # only a handful of walks happen -- and never while holding the lock
         # the listener needs to append. The pid path walks nothing at all.
         if toplevel:
-            titled = [e for e in candidates if self._toplevel_of(e) == toplevel]
+            wanted = {toplevel} if isinstance(toplevel, str) else toplevel
+            titled = [e for e in candidates if self._toplevel_of(e).strip() in wanted]
             if not titled and pid is not None:
                 # The menu rescue, and only PID-VERIFIED: an unverified one
                 # would let a lagging pump hand application B's delayed
@@ -917,7 +950,7 @@ class AtspiEffectLog:
             return
         try:
             name = effect.source.get_name() or ""
-            role = effect.source.get_role_name() or ""
+            role = _role_of(effect.source)
             pid = effect.source.get_process_id()
         except Exception:  # noqa: BLE001 - a reaped accessible names nothing
             # All three reset together: a partial read (a name without its

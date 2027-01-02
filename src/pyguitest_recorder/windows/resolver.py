@@ -34,6 +34,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 
+from pyguitest.errors import CapabilityUnsupported, PyGUITestError
+
 from ..model import ElementRef, Target, WindowRef
 from ..platforms import (
     foreign_element_reason,
@@ -430,6 +432,15 @@ def _placed(rect: tuple[int, int, int, int]) -> bool:
     return rect[0] > _UNPLACED and rect[1] > _UNPLACED and rect[2] > 1 and rect[3] > 1
 
 
+class _FocusUnreadable(Exception):
+    """Keyboard focus was asked about and the question failed.
+
+    Not the same as nothing having focus. What was typed may have gone into a
+    password field, so a caller deciding whether to write it down has to treat
+    the field as unknown rather than as ordinary.
+    """
+
+
 class _NoPopup:
     """The type of `_NO_POPUP`, so that answer can be told from the others."""
 
@@ -590,7 +601,10 @@ class ContextResolver(Protocol):
         """Return the target at this point along with what it currently reads."""
 
     def focused(self) -> Target | None:
-        """Return the element holding keyboard focus, where that is knowable."""
+        """Return the element holding keyboard focus, where that is knowable.
+
+        Raises `_FocusUnreadable` where it was asked and the read failed.
+        """
 
     def prime(self) -> None:
         """Note what is already open, before any of it has reacted to input."""
@@ -732,6 +746,22 @@ class NullResolver:
         return None
 
 
+def _overlap(
+    one: tuple[int, int, int, int] | None, other: tuple[int, int, int, int]
+) -> bool:
+    """Whether two rectangles share any area. True where one is unknown."""
+    if one is None:
+        return True
+    ax, ay, awidth, aheight = one
+    bx, by, bwidth, bheight = other
+    return (
+        ax < bx + bwidth
+        and bx < ax + awidth
+        and ay < by + bheight
+        and by < ay + aheight
+    )
+
+
 @dataclass
 class _Identity:
     """One live window's identity, held steady while its title moves."""
@@ -739,6 +769,12 @@ class _Identity:
     app_id: str
     title: str
     """The *first* title this window was seen with -- see `_identify`."""
+
+    titles: set[str] = field(default_factory=set)
+    """Every title it has had, which is what the accessible tree knows it by."""
+
+    renames: list[tuple[float, str]] = field(default_factory=list)
+    """When each title was first seen after the one before it, oldest first."""
 
     stable: bool = True
     app_id_ambiguous: bool = False
@@ -841,6 +877,7 @@ class DesktopResolver:
     """How many times this resolver currently holds the effect log's dispatch
     lock -- see `_dispatching` and `_dispatch_released`."""
     _warned: list[str] = field(default_factory=list, init=False)
+    _warned_about: set[str] = field(default_factory=set, init=False)
     _scaled: bool = field(default=False, init=False)
     _motion_cache: _Lookup | None = field(default=None, init=False)
     """The last window lookup, for a recorded move to reuse while it is fresh --
@@ -1978,8 +2015,13 @@ class DesktopResolver:
         )
         while True:
             effect = self.effects.nearest(
-                after=when, within=self._EFFECT_WINDOW, toplevel=title, pid=pid
+                after=when,
+                within=self._EFFECT_WINDOW,
+                toplevel=self._every_title(title, pid),
+                pid=pid,
             )
+            if effect is not None and effect.pid in self.ignore_pids:
+                return None
             if effect is not None:
                 # An element named from a *selection* effect is selectable by
                 # construction -- it was just selected -- so carry that onto the
@@ -2016,6 +2058,21 @@ class DesktopResolver:
             # something that cannot happen. See `_dispatch_released`.
             with self._dispatch_released():
                 time.sleep(0.03)
+
+    def _every_title(self, title: str, pid: int | None) -> str | frozenset[str]:
+        """The titles an effect in this window may be found under.
+
+        `title` is the first one the window was seen with, and the accessible
+        tree only knows the one it has now -- so once an editor had marked its
+        document modified, no effect in it matched and every later click there
+        fell back to a coordinate.
+        """
+        found = {title}
+        for known in self._identity.values():
+            same_process = None in (pid, known.pid) or self._bus_pid(known.pid) == pid
+            if title and known.title == title and same_process:
+                found |= known.titles
+        return title if found == {title} else frozenset(found - {""})
 
     def names_clicks_from_effects(self) -> bool:
         """Whether an effect log is live behind this resolver.
@@ -2152,11 +2209,11 @@ class DesktopResolver:
             effect = self.effects.nearest(
                 after=when,
                 within=self._EFFECT_WINDOW_FINAL,
-                toplevel=title,
+                toplevel=self._every_title(title, pid),
                 before=until,
                 pid=pid,
             )
-        if effect is None:
+        if effect is None or effect.pid in self.ignore_pids:
             return None
         if effect.role in _MENU_EFFECT_ROLES and (
             element is None
@@ -2627,26 +2684,44 @@ class DesktopResolver:
         against. The owning window is the only evidence there is, so an
         element no window on the recorded display accounts for is refused
         outright rather than guessed at.
+
+        Raises `_FocusUnreadable` where the question was asked and failed. That
+        is not "nothing has focus": the field may be a password's, and the
+        caller is about to decide whether what was typed can be written down.
         """
         if not self._resolves_elements:
             return None
         try:
-            # Under the pump's lock like every other accessibility read here.
-            # The first version of this fix held it for these two calls only
-            # and let `_describe_element` below read the live element outside
-            # it -- so the collision stayed reachable on the half that reads
-            # the most. The whole method is inside it now; see `_dispatching`.
-            with self._dispatching():
-                return self._focused_locked()
-        except Exception:  # noqa: BLE001 - an unreadable tree is no answer
-            # `.role` reads the live bus same as `.focused()` did, and can go
-            # stale between the two calls -- reliably so right after a key
-            # like Escape, which is as likely to be closing the very menu
-            # that just had focus as it is to be recorded text. A GLib
-            # GError over "no such object path" here is dogtail asking the
-            # bus about an accessible that has already been reaped, not a
-            # bug worth stopping a recording for.
+            return self._read_focus()
+        except CapabilityUnsupported:
+            # This desktop never answers it, so the run is no more in doubt
+            # than any other recorded here.
             return None
+        except PyGUITestError as exc:
+            # pyguitest's own refusal: the application the keys went to did
+            # not answer, or has exited. Asking again would name whatever has
+            # focus once it is gone, which is not where they went.
+            raise _FocusUnreadable(str(exc)) from exc
+        except Exception:  # noqa: BLE001 - asked again just below
+            # Usually the element that had focus being reaped between the two
+            # reads -- reliably so right after a key like Escape, which closes
+            # the very menu that held it. Asking again names whatever has
+            # focus now that it is gone.
+            pass
+        try:
+            return self._read_focus()
+        except Exception as exc:
+            raise _FocusUnreadable(str(exc)) from exc
+
+    def _read_focus(self) -> Target | None:
+        """One read of keyboard focus, under the accessibility lock."""
+        # Under the pump's lock like every other accessibility read here. The
+        # first version of this fix held it for the focus query alone and let
+        # `_describe_element` read the live element outside it -- so the
+        # collision stayed reachable on the half that reads the most. The
+        # whole method is inside it now; see `_dispatching`.
+        with self._dispatching():
+            return self._focused_locked()
 
     def _focused_locked(self) -> Target | None:
         """`focused`'s body, with the dispatch lock already held.
@@ -2657,16 +2732,21 @@ class DesktopResolver:
         for what any of it means.
         """
         element = self.session.focused()
-        is_window = element is not None and element.role in WINDOW_ROLES
-        if element is None or is_window:
+        role = element.role if element is not None else None
+        if element is None or role in WINDOW_ROLES:
             return None
+        # Read before anything that can refuse the element, and kept when it
+        # is refused: whether focus is in a password field and whether that
+        # field can be trusted as a *locator* are separate questions, and
+        # every refusal below answers only the second. See `_secret_focus`.
+        secret = role == PASSWORD_ROLE
         try:
             ref = self._describe_element(element)
         except Exception:  # noqa: BLE001
-            return None
+            return _secret_focus() if secret else None
         window = self._window_owning(ref)
         if window is None:
-            return None
+            return _secret_focus() if secret else None
         # Focus has no coordinates of its own. The window's own origin is used
         # rather than the pointer's position, so that if anything ever does
         # read a coordinate off this target it gets one inside the right
@@ -2806,7 +2886,8 @@ class DesktopResolver:
         self._warn(
             f"ignored accessible answers that bottomed out at the window "
             f"itself ({element.role!r} {element.name!r}); this toolkit does "
-            "not place its widgets in screen coordinates"
+            "not place its widgets in screen coordinates",
+            about="window itself",
         )
         return False
 
@@ -2837,7 +2918,8 @@ class DesktopResolver:
         self._warn(
             f"ignored accessible elements whose own extents do not contain the "
             f"point they were looked up at ({element.role!r} at {element.extents} "
-            f"for ({x}, {y})); this toolkit's hit-testing cannot be trusted"
+            f"for ({x}, {y})); this toolkit's hit-testing cannot be trusted",
+            about="extents miss the point",
         )
         return False
 
@@ -3129,7 +3211,52 @@ class DesktopResolver:
         named = self._path_toplevel(element)
         if named is None or named[1] == window.title:
             return None
+        if self._now_called() == named[1]:
+            # Renamed between the window list being read and the element.
+            return None
         return named[1]
+
+    def _now_called(self) -> str | None:
+        """What the window of this lookup is called now, or None."""
+        if self._live_window is None:
+            return None
+        key = self._identity_key(self._live_window)
+        try:
+            listed = list(self.session.windows())
+        except Exception:  # noqa: BLE001 - unread, so nothing is known
+            return None
+        for window in listed:
+            if self._identity_key(window) == key:
+                self._identify(window, among=listed)
+                return (window.title or "").strip()
+        return None
+
+    def former_titles(self, element: ElementRef, when: float) -> tuple[str, ...]:
+        """What else `element`'s window may have been called at `when`.
+
+        Empty where the name its path carries had already been seen by then.
+        Otherwise the click may be what renamed the window, or may have come
+        after the rename, and nothing recorded can tell which.
+        """
+        named = self._path_toplevel(element)
+        if named is None:
+            return ()
+        for known in self._identity.values():
+            if known.pid is not None and not self._publishes(element.pid, known.pid):
+                continue
+            titles = [title for _, title in known.renames]
+            if named[1] not in titles:
+                continue
+            last = len(titles) - 1 - titles[::-1].index(named[1])
+            if known.renames[last][0] <= when:
+                return ()
+            first = max(
+                (i for i, (seen, _) in enumerate(known.renames) if seen <= when),
+                default=0,
+            )
+            others = dict.fromkeys(t for t in titles[first:last] if t and t != named[1])
+            return tuple(others)[:_MAX_FORMER_TITLES]
+        return ()
 
     def _path_toplevel(self, element: ElementRef) -> tuple[str, str] | None:
         """The (role, name) of the nearest toplevel `element`'s ancestry names.
@@ -3447,7 +3574,8 @@ class DesktopResolver:
         self._warn(
             f"ignored accessible elements whose {ewidth}x{eheight} extents do "
             f"not fit the {width}x{height} window under the same point; they "
-            "describe a different screen from the one being recorded"
+            "describe a different screen from the one being recorded",
+            about="extents do not fit",
         )
         return False
 
@@ -3468,9 +3596,14 @@ class DesktopResolver:
             return None
         return _contains(geometry, extents)
 
-    def _warn(self, message: str) -> None:
-        """Record a degradation once, however many events hit it."""
-        if message not in self._warned:
+    def _warn(self, message: str, about: str = "") -> None:
+        """Record a degradation once, however many events hit it.
+
+        `about` names the degradation where the message quotes the event that
+        met it -- a point, a size -- and so differs every time it is hit.
+        """
+        if (about or message) not in self._warned_about:
+            self._warned_about.add(about or message)
             self._warned.append(message)
 
     def prime(self) -> None:
@@ -3616,6 +3749,11 @@ class DesktopResolver:
             # already agrees, or disagrees for some other reason this slack
             # is not about.
             return window
+        if window is not None and not _overlap(self._geometry(window), geometry):
+            # A window beside this one, not behind it: nothing of it is
+            # covered, so what was clicked is that window's own content. Two
+            # tiled windows put a strip of each within the slack of the other.
+            return window
         near = (
             ax - DECORATION_SLACK <= x < ax + awidth + DECORATION_SLACK
             and ay - DECORATION_SLACK <= y < ay + aheight + DECORATION_SLACK
@@ -3735,8 +3873,13 @@ class DesktopResolver:
                 app_id_ambiguous=self._app_id_ambiguous(window, among),
                 pid=window.pid,
             )
+            known.titles.add(title)
+            known.renames.append((_now(), title))
             self._identity[key] = known
             return known
+        known.titles.add(title)
+        if title != known.renames[-1][1]:
+            known.renames.append((_now(), title))
         if known.pid is None and window.pid is not None:
             # A pid learned late still guards every later hit.
             known.pid = window.pid
@@ -4467,6 +4610,48 @@ class DesktopResolver:
             return None
         x, y, width, height = (int(v) for v in rect)
         return (x, y, width, height)
+
+
+_MAX_FORMER_TITLES = 4
+"""How many earlier titles one lookup may accept. An editor retitles itself on
+every keystroke, and the earliest is the one the window most likely had."""
+
+PASSWORD_ROLE = "password text"
+"""The role a password field reads back as, in pyguitest's vocabulary."""
+
+
+def _secret_focus() -> Target:
+    """Keyboard focus is in a password field that cannot be used as a locator.
+
+    `focused` refuses an element it cannot tie to a window on the recorded
+    display -- one that publishes no process id, one whose process owns no
+    window here, one whose description could not be read. Each refusal is
+    right about *naming* the field and was wrong about what it threw away
+    with it: the role had already been read, and `None` told the normalizer
+    nothing was known about where the keys were going. So a password typed
+    into a field whose window could not be established was written into the
+    script in clear -- a sandboxed application on X11 is the ordinary way to
+    get there, since its accessibility bridge and its window belong to
+    different processes.
+
+    What comes back carries the role and nothing a script could be built
+    from: no name, so it is never taken as the field the text went into, no
+    window and no position. It is the same shape as a password entry that
+    publishes no accessible name, which the normalizer already withholds.
+    The cost is the safe one -- where the focused password field really does
+    belong to another display, a run typed here is withheld rather than
+    recorded.
+    """
+    return Target(
+        x=0,
+        y=0,
+        element=ElementRef(role=PASSWORD_ROLE),
+        reason=(
+            "keyboard focus was in a password field that no window on the "
+            "recorded display accounts for, so it names nothing and the text "
+            "typed there is withheld"
+        ),
+    )
 
 
 _GA_ROOTOWNER = 3

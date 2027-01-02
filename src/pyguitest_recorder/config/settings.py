@@ -16,7 +16,8 @@ import os
 import sys
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Literal
+from types import UnionType
+from typing import Any, Literal, get_args, get_origin, get_type_hints
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -409,6 +410,7 @@ class Settings:
         replaced, since substituting a default for a value someone actually
         set would hide the mistake instead of reporting it.
         """
+        self._validate_types()
         self._validate_timeout_numbers()
         self._validate_timeout_ordering()
         self._validate_event_delay()
@@ -419,10 +421,65 @@ class Settings:
         # true of a run that captures. See its own docstring, and `_validate_trim`
         # in cli.py for the same shape -- a check that depends on the mode of
         # invocation belongs where the mode is known.
+        self._validate_chords()
         self._validate_check_key_is_not_the_stop_key()
         self._validate_header_needs_include_header()
         self._validate_exclude_windows()
         self._validate_sensitive_with_record_raw()
+
+    def _validate_types(self) -> None:
+        """Reject a value of the wrong kind, or a word a choice does not have.
+
+        A configuration file is typed by hand: `comments = "false"` is a
+        non-empty string, so it meant *true*, and `locators = "elements"`
+        matched none of the three the generator compares against and quietly
+        became the last of them. The numbers are left to the checks below,
+        which also say what range they need.
+        """
+        hints = get_type_hints(type(self))
+        for setting in fields(self):
+            value = getattr(self, setting.name)
+            hint = hints[setting.name]
+            kinds = get_args(hint) if get_origin(hint) is UnionType else (hint,)
+            if type(None) in kinds and value is None:
+                continue
+            if bool in kinds and not isinstance(value, bool):
+                raise ConfigError(
+                    f"{setting.name} must be true or false, got {value!r}"
+                )
+            if str in kinds and not isinstance(value, str):
+                raise ConfigError(f"{setting.name} must be text, got {value!r}")
+            if get_origin(hint) is Literal and value not in get_args(hint):
+                raise ConfigError(
+                    f"{setting.name} must be one of "
+                    f"{', '.join(get_args(hint))}, got {value!r}"
+                )
+
+    def _validate_chords(self) -> None:
+        """Reject a stop or check key that no key press can ever match.
+
+        Imported here rather than at the top for the reason
+        `_validate_check_key_is_not_the_stop_key` gives.
+        """
+        from ..analyzer.normalize import CHORD_MODIFIERS, parse_chord  # noqa: PLC0415
+        from ..backends._keynames import key_name_problem  # noqa: PLC0415
+
+        for name in ("stop_key", "check_key"):
+            spec = getattr(self, name)
+            modifiers, key = parse_chord(spec)
+            if not key:
+                if name == "stop_key" or spec:
+                    raise ConfigError(f"{name} names no key, got {spec!r}")
+                continue
+            unknown = sorted(modifiers - CHORD_MODIFIERS)
+            if unknown:
+                raise ConfigError(
+                    f"{name} = {spec!r}: {unknown[0]!r} is not a modifier; they "
+                    f"are {', '.join(sorted(CHORD_MODIFIERS))}"
+                )
+            problem = key_name_problem(key)
+            if problem is not None:
+                raise ConfigError(f"{name} = {spec!r}: {problem}")
 
     def _validate_timeout_numbers(self) -> None:
         """Reject a `timeout_factor`, `default_timeout` or `max_timeout` unusable value.
@@ -713,6 +770,17 @@ class Settings:
         of the kind, which is worse than either setting alone.
         """
         patterns = self.exclude_windows
+        if not isinstance(patterns, list | tuple):
+            # A bare string above all: `exclude_windows = "*Vault*"` where an
+            # array was meant. A string is iterable, so it was walked one
+            # character at a time -- and the first character of that pattern
+            # is `*`, which matches every window there is. The whole recording
+            # was discarded, with a clean exit and "Excluded 2 of 2 events".
+            raise ConfigError(
+                "exclude_windows must be a list of patterns, got "
+                f"{patterns!r} -- write it as an array, e.g. "
+                'exclude_windows = ["*Vault*"]'
+            )
         if isinstance(patterns, list):
             patterns = tuple(patterns)
             self.exclude_windows = patterns

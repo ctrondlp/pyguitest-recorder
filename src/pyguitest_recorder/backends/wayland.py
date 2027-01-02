@@ -510,6 +510,7 @@ class WaylandCaptureBackend:
         self._devices: list[Any] = []
         self._abs_ranges: dict[int, tuple[int, int, int, int]] = {}
         self._padlike_fds: set[int] = set()
+        self._touchpad = False
         """Fds whose ABS stream is not a screen position and must be ignored:
         a touchpad's pad-local finger coordinates, a gamepad's sticks, a
         sensor's axes. Their button events still decode normally."""
@@ -632,6 +633,8 @@ class WaylandCaptureBackend:
         # Layout-aware key decoding through libxkbcommon where it is present;
         # None falls back to the fixed US table in `_decode_key`.
         self._xkb = XkbTranslator.create()
+        if self._xkb is not None:
+            self._xkb.toggle_locks(self._lit_locks(e))
         self._untracked_pointer = self._has_untracked_relative_pointer(e)
         if self._cursor is not None:
             # Still best-effort -- a failed or denied cursor source must
@@ -668,8 +671,43 @@ class WaylandCaptureBackend:
                 "the wrong window. Set `screencast_cursor = true` in the "
                 "configuration for the true position instead."
             )
+        if self._touchpad:
+            self.notes.append(
+                "a touchpad is present: a tap, and scrolling with two fingers, "
+                "are gestures the desktop makes out of finger movement after "
+                "this recorder has read it, so neither is recorded. Use the "
+                "touchpad's buttons, or a mouse."
+            )
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def _lit_locks(self, e: Any) -> list[int]:
+        """The lock keys already on when the recording starts, as key codes.
+
+        A translator starts with every lock off, and the keyboard did not: Num
+        Lock is on at login on most desktops. Read as off, the keypad's digits
+        arrived as `KP_End`, `KP_Down` and the rest -- key *names*, which carry
+        no text, so a PIN typed on the keypad was neither typed back nor
+        recognised as the text of a password field. Caps Lock the same way
+        recorded the wrong case for everything typed under it.
+
+        The keyboard's own lights are the one place this is published: the
+        compositor sets them, and evdev reads them back. Lit on any keyboard
+        counts, since a compositor lights them all and a device that has no
+        lights says nothing.
+        """
+        lit: set[int] = set()
+        for dev in self._devices:
+            with contextlib.suppress(OSError, AttributeError):
+                lit.update(dev.leds())
+        return [
+            key
+            for light, key in (
+                (e.LED_NUML, e.KEY_NUMLOCK),
+                (e.LED_CAPSL, e.KEY_CAPSLOCK),
+            )
+            if light in lit
+        ]
 
     def _has_untracked_relative_pointer(self, e: Any) -> bool:
         """Whether a pointer was opened and nothing can correct its position.
@@ -842,6 +880,7 @@ class WaylandCaptureBackend:
             return
         if e.BTN_TOOL_FINGER in keys:
             self._padlike_fds.add(dev.fileno())
+            self._touchpad = True
             return
         absinfo = dict(caps[e.EV_ABS])
         ax, ay = absinfo.get(e.ABS_X), absinfo.get(e.ABS_Y)
@@ -1563,6 +1602,7 @@ class WaylandCaptureBackend:
                 # nothing else -- the same shape the x11 backend's `_key`
                 # uses, and see `RawEvent.base_keysym` for who wants which.
                 base_keysym=None if not base or base == keysym else base,
+                keycode=code,
                 text=text,
             )
         )

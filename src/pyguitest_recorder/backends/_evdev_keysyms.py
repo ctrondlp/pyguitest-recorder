@@ -33,6 +33,7 @@ keypad is accepted there at all.
 from __future__ import annotations
 
 from evdev import ecodes as _e
+from pyguitest.backends.base import MEDIA_KEYS
 
 __all__ = ["keysym_and_text"]
 
@@ -124,6 +125,10 @@ _KEYSYMS: dict[int, tuple[str, str, str]] = {
     _e.KEY_SYSRQ: ("Print", "", ""),
     _e.KEY_PAUSE: ("Pause", "", ""),
     _e.KEY_COMPOSE: ("Menu", "", ""),
+    **{
+        getattr(_e, f"KEY_{kernel}"): (keysym, "", "")
+        for keysym, (_, kernel, _, _) in MEDIA_KEYS.items()
+    },
 }
 
 
