@@ -950,6 +950,14 @@ def test_an_old_mac_recording_has_its_horizontal_scrolls_righted_once():
     assert again.events[0].dx == 3
 
 
+def test_righting_the_scrolls_leaves_the_callers_data_alone():
+    data = _mac_scroll(1)
+    first = Recording.from_dict(data)
+    second = Recording.from_dict(data)
+    assert data["raw"][0]["dx"] == -3
+    assert (first.raw[0]["dx"], second.raw[0]["dx"]) == (3, 3)
+
+
 def test_every_other_recording_keeps_its_scrolls():
     assert Recording.from_dict(_mac_scroll(2)).events[0].dx == -3
     assert Recording.from_dict(_mac_scroll(1, "win32")).events[0].dx == -3

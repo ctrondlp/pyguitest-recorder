@@ -33,6 +33,21 @@ both of the first two entries below need.
   as `x`. The application had been sent `X`. The text now follows the
   modifiers the event itself carries.
 
+- **macOS: pressing both Controls, Commands, Options or Shifts at once no
+  longer leaves one held.** The flag that says a modifier is down is shared by
+  the left and right keys, so letting go of the first with the second still
+  down read as another press of it. Every key after that was recorded as part
+  of a chord, a password's characters included, and a bare stop key no longer
+  matched. Each key's own flag is read now.
+
+- **A lock key pressed as the recording starts is counted once (Wayland).**
+  Num Lock pressed between the devices opening and their lights being read was
+  in the light and in the queue both, so the keypad's digits were recorded as
+  `KP_End`, `KP_Down` and the rest.
+
+- **`--doctor` reports a missing pyguitest again.** It stopped with a traceback
+  instead, because checking the stop key's name needs pyguitest's key tables.
+
 - **A password typed in more than one part is replayed whole.** What a
   password field holds is never read, so each run of typing into one was
   taken to start from an empty field and written as `set_text`, which

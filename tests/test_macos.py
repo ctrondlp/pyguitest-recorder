@@ -551,6 +551,42 @@ class TestTranslation:
         assert backend._translate(changed, pressed).keysym == "Shift_L"
         assert backend._translate(changed, released).kind == "key_release"
 
+    @pytest.mark.parametrize(
+        ("left", "right", "shared", "bits"),
+        [
+            (59, 62, "kCGEventFlagMaskControl", (0x1, 0x2000)),
+            (56, 60, "kCGEventFlagMaskShift", (0x2, 0x4)),
+            (55, 54, "kCGEventFlagMaskCommand", (0x8, 0x10)),
+            (58, 61, "kCGEventFlagMaskAlternate", (0x20, 0x40)),
+        ],
+    )
+    @pytest.mark.parametrize("per_key", [True, False])
+    def test_overlapping_left_and_right_modifiers_are_both_let_go(
+        self, monkeypatch, left, right, shared, bits, per_key
+    ):
+        # The flag sets are the ones measured on macOS 26.7: a keyboard's
+        # events carry a flag per key, and pyguitest's the shared one alone.
+        from pyguitest_recorder.analyzer import HeldModifiers
+
+        quartz = FakeQuartz()
+        backend = started(monkeypatch, quartz)
+        flag = getattr(quartz, shared) << 16  # clear of the per-key flags
+        quartz.flags[shared] = flag
+        one, other = bits if per_key else (0, 0)
+        changed = event_type(backend, "kCGEventFlagsChanged")
+        held, seen = HeldModifiers(), []
+        for code, flags in (
+            (left, flag | one),
+            (right, flag | one | other),
+            (left, flag | other),
+            (right, 0),
+        ):
+            raw = backend._translate(changed, FakeEvent(keycode=code, flags=flags))
+            (held.press if raw.kind == "key_press" else held.release)(raw)
+            seen.append(raw.kind)
+        assert seen == ["key_press"] * 2 + ["key_release"] * 2
+        assert not held.names
+
     def test_a_flags_changed_for_a_key_with_no_flag_is_ignored(self, monkeypatch):
         backend = started(monkeypatch, FakeQuartz())
         assert (
@@ -950,17 +986,19 @@ class TestTheTextIsWhatTheApplicationWasSent:
     US: ClassVar = {
         (7, 0): "x", (7, 2): "X", (7, 4): "X", (7, 6): "X", (7, 8): "\u2248",
         (18, 0): "1", (18, 2): "!", (18, 4): "1", (18, 6): "!",
+        (0, 0): "a", (0, 2): "A", (0, 4): "A", (0, 6): "A",
         (14, 0): "e", (14, 2): "E", (14, 4): "E", (14, 6): "E",
     }  # fmt: skip
     SHIFT, CAPS, CONTROL, OPTION = 0x20000, 0x10000, 0x40000, 0x80000
 
-    def _typed(self, monkeypatch, code, text, flags, selected=lambda: "US"):
+    def _typed(self, monkeypatch, code, text, flags, selected=lambda: "US", pid=0):
         quartz = FakeQuartz()
         backend = started(monkeypatch, quartz)
         backend._layout = macos_module._KeyLayout(
             lambda key, mods: self.US.get((key, mods), ""), selected
         )
-        event = FakeEvent(keycode=code, text=text, flags=flags)
+        fields = {"kCGEventSourceUnixProcessID": pid}
+        event = FakeEvent(keycode=code, text=text, flags=flags, fields=fields)
         return backend._as_sent(event, code)
 
     @pytest.mark.parametrize(
@@ -980,6 +1018,14 @@ class TestTheTextIsWhatTheApplicationWasSent:
         self, monkeypatch, code, text, flags, sent
     ):
         assert self._typed(monkeypatch, code, text, flags) == sent
+
+    def test_text_a_program_posted_is_left_alone(self, monkeypatch):
+        # `type_text("A")`: keycode 0, no Shift, and the posting process.
+        assert self._typed(monkeypatch, 0, "A", 0, pid=8369) == "A"
+        # A keyboard's own A key has no process, and is corrected as before.
+        assert self._typed(monkeypatch, 0, "A", 0) == "a"
+        # So is a posted Shift+A whose Shift was let go at once.
+        assert self._typed(monkeypatch, 0, "a", self.SHIFT, pid=8369) == "A"
 
     def test_a_dead_keys_text_is_left_alone(self, monkeypatch):
         # Option+E types nothing by itself, and the letter after it comes out

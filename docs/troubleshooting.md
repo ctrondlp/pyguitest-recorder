@@ -202,7 +202,8 @@ pause and check before pressing again. That pause has to land within
 `stop_key_interval` (2.0s by default) for the two presses to count as one
 run; slower than that, the first press is handed on as a keystroke and the
 count restarts. A click or another key between the presses restarts it too;
-moving the mouse does not. Recording now prints `Escape (1/2) — press again within
+moving the mouse does not, and neither does letting go of the stop key's own
+modifiers and pressing them again. Recording now prints `Escape (1/2) — press again within
 2s to stop.` the moment the first press registers, precisely so there is no
 need to guess whether it was seen. If it is still happening with presses
 close together in time, check which backend is capturing — the recording's

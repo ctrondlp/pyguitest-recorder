@@ -590,6 +590,13 @@ class WaylandCaptureBackend:
         atomic under the GIL, and nothing here reads it in between.
         """
         self.stop_pressed_at: float | None = None
+        self._lights_read_at = float("-inf")
+        """When the lock lights were read, on the clock events are stamped by.
+
+        A lock pressed between the devices opening and this moment is still
+        waiting to be read, and its light may or may not have changed yet. So
+        the press is not counted: if the light had changed the lock is already
+        right, and if it had not, the change arrives as an event of its own."""
 
     # -- CaptureBackend protocol --------------------------------------------
     def start(self) -> None:
@@ -633,8 +640,7 @@ class WaylandCaptureBackend:
         # Layout-aware key decoding through libxkbcommon where it is present;
         # None falls back to the fixed US table in `_decode_key`.
         self._xkb = XkbTranslator.create()
-        if self._xkb is not None:
-            self._xkb.toggle_locks(self._lit_locks(e))
+        self._read_lights(e)
         self._untracked_pointer = self._has_untracked_relative_pointer(e)
         if self._cursor is not None:
             # Still best-effort -- a failed or denied cursor source must
@@ -680,6 +686,27 @@ class WaylandCaptureBackend:
             )
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def _read_lights(self, e: Any) -> None:
+        """Start the translator's locks where the keyboard's lights say they are."""
+        if self._xkb is not None:
+            self._xkb.toggle_locks(self._lit_locks(e))
+            if self._has_lights(e):
+                self._lights_read_at = time.monotonic()
+
+    def _has_lights(self, e: Any) -> bool:
+        """Whether any keyboard here can show a lock, so `_lit_locks` was told."""
+        for dev in self._devices:
+            with contextlib.suppress(OSError, AttributeError):
+                if e.LED_NUML in dev.capabilities().get(e.EV_LED, ()):
+                    return True
+        return False
+
+    def _decode_light(self, e: Any, ev: Any) -> None:
+        """Pass on a change of a lock's light. See `_lights_read_at`."""
+        lock = {e.LED_NUML: "Num_Lock", e.LED_CAPSL: "Caps_Lock"}.get(ev.code, "")
+        if lock and self._xkb is not None:
+            self._xkb.match_light(lock, bool(ev.value))
 
     def _lit_locks(self, e: Any) -> list[int]:
         """The lock keys already on when the recording starts, as key codes.
@@ -1188,6 +1215,8 @@ class WaylandCaptureBackend:
             return
         if ev.type == e.EV_KEY:
             self._decode_key(e, ev, ts, fd)
+        elif ev.type == e.EV_LED:
+            self._decode_light(e, ev)
         elif ev.type == e.EV_REL:
             self._decode_rel(e, ev, ts, fd)
         elif ev.type == e.EV_ABS:
@@ -1566,7 +1595,8 @@ class WaylandCaptureBackend:
         if self._xkb is not None:
             # xkb tracks every modifier itself (Shift, AltGr/level3, Caps) and
             # decodes under the session's real layout; feed it every key.
-            keysym, text, base = self._xkb.key(code, pressed)
+            early = ts <= self._lights_read_at
+            keysym, text, base = self._xkb.key(code, pressed, lock_already_read=early)
         else:
             from ._evdev_keysyms import keysym_and_text  # noqa: PLC0415
 

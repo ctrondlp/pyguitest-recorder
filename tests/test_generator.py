@@ -5870,9 +5870,11 @@ def test_a_window_named_like_anothers_origin_gets_its_own_variable():
             Click(timestamp=2.0, target=Target(x=210, y=20, window=other)),
             Click(timestamp=3.0, target=Target(x=25, y=20, window=one)),
         )
-        bound = re.findall(r"^    (\w+)(?:, (\w+), _, _)? = gui\.", source, re.M)
+        bound = re.findall(r"^ +(\w+)(?:, (\w+), _, _)? = gui\.", source, re.M)
         names = [name for pair in bound for name in pair if name]
         windows = [name for name, pair in bound if not pair]
+        assert len(windows) == 2, source
+        assert len(bound) > len(windows), source
         assert not set(windows) & {n for pair in bound if pair[1] for n in pair}, names
 
 

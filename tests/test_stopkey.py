@@ -295,3 +295,29 @@ def test_a_stop_key_with_no_base_spelling_is_unaffected():
     stop = StopKey(presses=1)  # Escape by default: no shifted variant
     event = RawEvent(kind="key_press", timestamp=1.0, keysym="Escape")
     assert stop.feed(event).stop
+
+
+def test_movement_between_the_presses_is_not_searched_again_each_time(monkeypatch):
+    from pyguitest_recorder import stopkey
+
+    asked = []
+    real = stopkey._is_chord_press
+    monkeypatch.setattr(
+        stopkey, "_is_chord_press", lambda *a: asked.append(1) or real(*a)
+    )
+    stop = StopKey()
+    stop.feed(key(1.0))
+    asked.clear()
+    for n in range(500):
+        assert stop.feed(motion(1.0 + n / 1000)) == Outcome([])
+    assert not asked
+    assert stop.feed(key(1.9)).stop
+
+
+def test_a_run_that_was_handed_back_does_not_time_the_next_one():
+    stop = StopKey()
+    stop.feed(key(1.0))
+    stop.feed(key(1.1, "a"))
+    assert stop.feed(motion(1.2)) == Outcome([motion(1.2)])
+    assert stop.feed(key(9.0)) == Outcome([], registered=True)
+    assert stop.feed(key(9.5)).stop

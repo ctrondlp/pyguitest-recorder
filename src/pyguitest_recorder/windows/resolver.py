@@ -34,8 +34,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 
-from pyguitest.errors import CapabilityUnsupported, PyGUITestError
-
 from ..model import ElementRef, Target, WindowRef
 from ..platforms import (
     foreign_element_reason,
@@ -1023,6 +1021,11 @@ class DesktopResolver:
     outlasted the gap between the two. Kept so `effect_attribution_stands`
     can answer once the next press is known; an entry is consumed by that
     question, so this holds only the presses still awaiting their bound."""
+    _pressed_in: dict[float, _Identity] = field(default_factory=dict, init=False)
+    """Press stamp -> the window it landed in, for `attribute_effect_final`.
+
+    That pass is given a title and a process, which two windows of one
+    application can share."""
     _effect_selected: dict[float, float] = field(default_factory=dict, init=False)
     """Press stamp -> stamp of the *selection* the live name was marked
     selectable by, where one was found.
@@ -1981,6 +1984,11 @@ class DesktopResolver:
         pid = self._bus_pid(getattr(window, "pid", None)) or self._click_pid
         if not title and not pid:
             return None
+        pressed = None
+        if self._live_window is not None:
+            pressed = self._identity.get(self._identity_key(self._live_window))
+        if pressed is not None:
+            self._pressed_in[when] = pressed
         # `time.monotonic()` directly, not the module `_now` seam the tests
         # freeze for popup timing: this is a real-wall-clock wait for an effect
         # to arrive, and a frozen clock would spin it forever.
@@ -2017,7 +2025,7 @@ class DesktopResolver:
             effect = self.effects.nearest(
                 after=when,
                 within=self._EFFECT_WINDOW,
-                toplevel=self._every_title(title, pid),
+                toplevel=self._every_title(title, pid, pressed),
                 pid=pid,
             )
             if effect is not None and effect.pid in self.ignore_pids:
@@ -2059,20 +2067,36 @@ class DesktopResolver:
             with self._dispatch_released():
                 time.sleep(0.03)
 
-    def _every_title(self, title: str, pid: int | None) -> str | frozenset[str]:
+    def _every_title(
+        self, title: str, pid: int | None, pressed: _Identity | None
+    ) -> str | frozenset[str]:
         """The titles an effect in this window may be found under.
 
         `title` is the first one the window was seen with, and the accessible
         tree only knows the one it has now -- so once an editor had marked its
         document modified, no effect in it matched and every later click there
         fell back to a coordinate.
+
+        `pressed` is the window itself, where the press is known to have landed
+        in one. Without it `title` has to single a window out: two documents
+        that both began as "Untitled" are not one window with two names, and
+        an effect in either would name a click in the other.
         """
-        found = {title}
-        for known in self._identity.values():
-            same_process = None in (pid, known.pid) or self._bus_pid(known.pid) == pid
-            if title and known.title == title and same_process:
-                found |= known.titles
-        return title if found == {title} else frozenset(found - {""})
+        if not title:
+            return title
+        if pressed is not None and pressed.title == title:
+            histories = [pressed.titles]
+        else:
+            histories = [
+                known.titles
+                for known in self._identity.values()
+                if known.title == title
+                and (None in (pid, known.pid) or self._bus_pid(known.pid) == pid)
+            ]
+        if len(histories) != 1:
+            return title
+        found = {title, *histories[0]} - {""}
+        return title if found == {title} else frozenset(found)
 
     def names_clicks_from_effects(self) -> bool:
         """Whether an effect log is live behind this resolver.
@@ -2196,6 +2220,7 @@ class DesktopResolver:
         opening, and the press keeps the opener the hit test found -- see
         the menu branch below.
         """
+        pressed = self._pressed_in.pop(when, None)
         if self.effects is None or (not title and not pid):
             return None
         pid = self._bus_pid(pid)
@@ -2209,7 +2234,7 @@ class DesktopResolver:
             effect = self.effects.nearest(
                 after=when,
                 within=self._EFFECT_WINDOW_FINAL,
-                toplevel=self._every_title(title, pid),
+                toplevel=self._every_title(title, pid, pressed),
                 before=until,
                 pid=pid,
             )
@@ -2691,6 +2716,11 @@ class DesktopResolver:
         """
         if not self._resolves_elements:
             return None
+        from pyguitest.errors import (  # noqa: PLC0415
+            CapabilityUnsupported,
+            PyGUITestError,
+        )
+
         try:
             return self._read_focus()
         except CapabilityUnsupported:

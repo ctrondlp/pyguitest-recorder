@@ -316,7 +316,7 @@ setting too, for [config.example.toml](../config.example.toml).
 
 ```sh
 pyguitest-recorder --header "SPDX-License-Identifier: MIT"
-pyguitest-recorder --no-header        # drop the provenance footer
+pyguitest-recorder --no-header        # drop the provenance docstring
 pyguitest-recorder --no-comments      # drop the explanatory comments
 ```
 

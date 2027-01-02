@@ -277,12 +277,12 @@ class TestEvdevTable:
             from evdev import ecodes
 
             from pyguitest_recorder.backends._evdev_keysyms import (
-                _KEYSYMS,
+                _table,
                 keysym_and_text,
             )
         except Exception as exc:  # noqa: BLE001 - FreeBSD ships a partial evdev
             pytest.skip(f"evdev is not usable here: {exc}")
-        return ecodes, _KEYSYMS, keysym_and_text
+        return ecodes, _table(), keysym_and_text
 
     def test_the_keypad_is_named_in_the_portable_spelling(self):
         # `KP7`/`KPPLUS` are what the fallback produced, and only uinput

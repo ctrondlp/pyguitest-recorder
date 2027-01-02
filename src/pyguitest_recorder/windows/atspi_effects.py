@@ -65,8 +65,6 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from pyguitest.roles import Role, canonical_role
-
 __all__ = ["AtspiEffect", "AtspiEffectLog"]
 
 # The effects whose source is the widget that reacted. `state-changed:selected`
@@ -144,6 +142,8 @@ def _role_of(source: Any) -> str:
     `filler`, are frames. Read raw, a click named from its effect carried a
     role no other click had, and a window's own focus was taken for a widget.
     """
+    from pyguitest.roles import Role, canonical_role  # noqa: PLC0415
+
     role = canonical_role(source.get_role_name() or "")
     if role == Role.TEXT:
         states = source.get_state_set()

@@ -45,9 +45,14 @@ def _right_the_mac_scrolls(recording: Recording) -> None:
     for event in recording.events:
         if isinstance(event, Scroll):
             event.dx = -event.dx
-    for raw in recording.raw:
-        if raw.get("kind") == "scroll" and isinstance(raw.get("dx"), int):
-            raw["dx"] = -raw["dx"]
+    # Copies: these records are still the caller's own, and turning them round
+    # in place undid itself when the same data was loaded a second time.
+    recording.raw = [
+        {**raw, "dx": -raw["dx"]}
+        if raw.get("kind") == "scroll" and isinstance(raw.get("dx"), int)
+        else raw
+        for raw in recording.raw
+    ]
 
 
 def _text(data: dict[str, Any], key: str) -> str:

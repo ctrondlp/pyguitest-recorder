@@ -477,7 +477,7 @@ class Settings:
                     f"{name} = {spec!r}: {unknown[0]!r} is not a modifier; they "
                     f"are {', '.join(sorted(CHORD_MODIFIERS))}"
                 )
-            problem = key_name_problem(key)
+            problem = key_name_problem(key, self.backend)
             if problem is not None:
                 raise ConfigError(f"{name} = {spec!r}: {problem}")
 

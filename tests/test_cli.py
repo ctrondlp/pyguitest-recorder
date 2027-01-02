@@ -2706,3 +2706,18 @@ def test_the_doctor_knows_an_older_pyguitest():
     assert not cli._older_than_profile(f"{major}.{minor}.0")
     assert not cli._older_than_profile(f"{int(major) + 1}.0")
     assert not cli._older_than_profile(None)
+
+
+def test_the_doctor_says_that_pyguitest_is_missing(tmp_path):
+    """In a process of its own, since pyguitest is imported here already."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys\n"
+        "sys.modules['pyguitest'] = None\n"
+        "from pyguitest_recorder.cli import main\n"
+        "main(['--doctor'])\n"
+    )
+    ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert "not importable" in ran.stdout, ran.stderr

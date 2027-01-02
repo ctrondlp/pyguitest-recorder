@@ -11,6 +11,8 @@ import ctypes
 import difflib
 import sys
 
+from .base import CaptureUnavailable
+
 __all__ = ["key_name_problem"]
 
 _COMMON = {
@@ -50,14 +52,25 @@ def _is_keysym(name: str) -> bool | None:
     return bool(lookup(name.encode("utf-8"), 0))
 
 
-def key_name_problem(name: str) -> str | None:
-    """Why `name` is not a key name, with the likely one, or None if it is."""
+def key_name_problem(name: str, backend: str = "auto") -> str | None:
+    """Why `name` is not a key name, with the likely one, or None if it is.
+
+    `backend` is the configured one. `xrecord` chosen by name reads an X
+    server on any host, so what it can see is X11's vocabulary even where the
+    platform's own backend would never send the key.
+    """
     if len(name) == 1:
         return None
-    names = _table_names()
+    try:
+        names = _table_names()
+    except CaptureUnavailable:
+        # No pyguitest to take the names from. That is for `--doctor` to say,
+        # and it cannot if the settings are refused first.
+        return None
     if name in names:
         return None
-    if sys.platform not in ("win32", "darwin") and _is_keysym(name) is not False:
+    reads_x11 = backend == "xrecord" or sys.platform not in ("win32", "darwin")
+    if reads_x11 and _is_keysym(name) is not False:
         # Known to X11, or there is nothing here to ask: no reason to refuse.
         return None
     folded = {known.lower(): known for known in names} | _COMMON

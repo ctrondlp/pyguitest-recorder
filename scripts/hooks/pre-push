@@ -22,10 +22,21 @@ if [[ -x $ROOT/.venv/bin/python3 ]]; then
 fi
 
 commits=()
-while read -r _ local_sha _ _; do
+while read -r _ local_sha _ remote_sha; do
     [[ $local_sha =~ ^0+$ ]] && continue   # deleting a remote ref
-    commit="$(git rev-parse --verify "$local_sha^{commit}")" || exit 1
-    [[ " ${commits[*]-} " == *" $commit "* ]] || commits+=("$commit")
+    tip="$(git rev-parse --verify "$local_sha^{commit}")" || exit 1
+    # What the remote has already: its branches as last fetched, and the ref
+    # being moved. A new ref has no old value, and a ref somebody else moved
+    # may have one that is not in this clone.
+    known=(--remotes)
+    if git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+        known+=("$remote_sha")
+    fi
+    incoming="$(git rev-list --reverse "$tip" --not "${known[@]}")" || exit 1
+    # The tip always: a tag or a moved branch can name a commit already there.
+    for commit in $incoming "$tip"; do
+        [[ " ${commits[*]-} " == *" $commit "* ]] || commits+=("$commit")
+    done
 done
 ((${#commits[@]})) || exit 0
 

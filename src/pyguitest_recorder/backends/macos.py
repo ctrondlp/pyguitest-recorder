@@ -116,6 +116,7 @@ _QUARTZ_NEEDED = (
     "kCGEventFlagsChanged",
     "kCGKeyboardEventKeycode",
     "kCGKeyboardEventAutorepeat",
+    "kCGEventSourceUnixProcessID",
     "kCGScrollWheelEventDeltaAxis1",
     "kCGScrollWheelEventDeltaAxis2",
 )
@@ -564,6 +565,23 @@ _FLAG_COMMAND = 0x100000
 """`kCGEventFlagMask*`, as numbers because a flag set is one."""
 
 
+_DEVICE_FLAGS = {
+    59: 0x1,  # left Control
+    62: 0x2000,
+    56: 0x2,  # left Shift
+    60: 0x4,
+    55: 0x8,  # left Command
+    54: 0x10,
+    58: 0x20,  # left Option
+    61: 0x40,
+}
+"""Modifier keycode -> the flag that is set while that one key is down.
+
+`NX_DEVICE*KEYMASK` from IOKit's `IOLLEvent.h`, each measured on macOS 26.7.
+The `kCGEventFlagMask*` flags do not tell the left key from the right.
+"""
+
+
 class _KeyLayout:
     """What each key types under each modifier, on the layout in use.
 
@@ -745,6 +763,7 @@ class MacosCaptureBackend:
         self._kinds: dict[int, str] = {}
         self._disabled: set[int] = set()
         self._layout: _KeyLayout | None = None
+        self._modifiers_down: set[int] = set()
 
     def start(self) -> None:
         """Create the tap, then start the thread that owns its run loop.
@@ -779,6 +798,7 @@ class MacosCaptureBackend:
         if self._tap is None:
             raise CaptureUnavailable(_REFUSED)
         self._layout = _KeyLayout.read()
+        self._modifiers_down.clear()
         self._ready.clear()
         self._thread = threading.Thread(
             target=self._run, name="cgevent-tap-capture", daemon=True
@@ -961,7 +981,7 @@ class MacosCaptureBackend:
         mask_name = _MODIFIER_MASKS.get(code)
         if mask_name is None:
             return None
-        down = bool(int(self._flags(event)) & int(getattr(self._q, mask_name)))
+        down = self._modifier_down(code, mask_name, self._flags(event))
         return RawEvent(
             kind="key_press" if down else "key_release",
             timestamp=now,
@@ -971,6 +991,33 @@ class MacosCaptureBackend:
             keysym=_KEYCODES.get(code, ""),
             keycode=code + 1,
         )
+
+    def _modifier_down(self, code: int, mask_name: str, flags: int) -> bool:
+        """Whether the modifier that just changed is down now.
+
+        The shared flag alone cannot say once both keys of a pair are in play:
+        it stays set while either is down, so letting go of left Control with
+        right Control held read as a second press of the left one. Nothing ever
+        let that press go, and every key after it was recorded as part of a
+        chord -- a password among them, which a chord does not withhold.
+
+        A real keyboard's events carry a flag for each key. A program that
+        posts a modifier with the shared flag only, as pyguitest does, leaves
+        the order to go by: a key already down that changes has come up.
+        """
+        pair = {key for key, name in _MODIFIER_MASKS.items() if name == mask_name}
+        if not flags & int(getattr(self._q, mask_name)):
+            self._modifiers_down -= pair
+            return False
+        if any(flags & _DEVICE_FLAGS.get(key, 0) for key in pair):
+            down = bool(flags & _DEVICE_FLAGS.get(code, 0))
+        else:
+            down = len(pair) == 1 or code not in self._modifiers_down
+        if down:
+            self._modifiers_down.add(code)
+        else:
+            self._modifiers_down.discard(code)
+        return down
 
     def _field(self, event: Any, name: str) -> int:
         """One integer field of an event, by the name PyObjC publishes it under.
@@ -1013,11 +1060,22 @@ class MacosCaptureBackend:
     def _as_sent(self, event: Any, code: int) -> str:
         """The character the application was sent. See `_KeyLayout`.
 
-        Not asked about a Control or Command chord, which types nothing.
+        Not asked about a Control or Command chord, which types nothing. Nor
+        about text a program posted as such, which is what it says whatever
+        the key: `type_text` and text expanders put it on keycode 0, and a
+        capital arrives there with no Shift, as "a" typed just after a Shift
+        also can. Who posted it is what separates the two, so a real
+        keyboard's A key is still corrected.
         """
         text = self._text(event)
         flags = self._flags(event)
         if not text or self._layout is None or flags & (_FLAG_CONTROL | _FLAG_COMMAND):
+            return text
+        if (
+            code == 0
+            and not flags & (_FLAG_SHIFT | _FLAG_OPTION)
+            and self._field(event, "kCGEventSourceUnixProcessID")
+        ):
             return text
         return _typed(
             self._layout.corrected(

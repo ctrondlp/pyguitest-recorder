@@ -588,7 +588,10 @@ def test_a_value_of_the_wrong_kind_is_refused_by_name(field, value, said):
         ("", "names no key"),
     ],
 )
-def test_a_stop_key_nothing_can_press_is_refused(spec, said):
+def test_a_stop_key_nothing_can_press_is_refused(monkeypatch, spec, said):
+    # The library's own answer, given for it: a host without libxkbcommon has
+    # nothing to ask, and then refuses nothing.
+    monkeypatch.setattr(_keynames, "_is_keysym", lambda name: False)
     with pytest.raises(ConfigError, match=said):
         Settings(stop_key=spec)
 
@@ -610,8 +613,17 @@ def test_an_x11_only_stop_key_is_accepted_only_where_it_can_arrive(
     checks all three answers.
     """
     monkeypatch.setattr(_keynames, "sys", _FakePlatform(platform))
+    # By name, `xrecord` reads an X server on every one of them.
+    named = Settings(stop_key="Cyrillic_ef", backend="xrecord")
+    assert named.stop_key == "Cyrillic_ef"
     if accepted:
         assert Settings(stop_key="Cyrillic_ef").stop_key == "Cyrillic_ef"
     else:
         with pytest.raises(ConfigError, match="'Cyrillic_ef' is not a key name"):
             Settings(stop_key="Cyrillic_ef")
+
+
+def test_without_libxkbcommon_an_unknown_key_name_is_let_through(monkeypatch):
+    monkeypatch.setattr(_keynames, "sys", _FakePlatform("linux"))
+    monkeypatch.setattr(_keynames, "_is_keysym", lambda name: None)
+    assert Settings(stop_key="Cyrillic_ef").stop_key == "Cyrillic_ef"

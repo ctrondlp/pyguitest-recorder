@@ -6323,3 +6323,46 @@ def test_an_effect_from_the_recorders_own_terminal_names_nothing():
     made = _wayland_effect_resolver(FakeEffectLog([effect]))
     made.ignore_pids = {effect.pid}
     assert made.attribute_effect_final(when=1000.0, title="Target") is None
+
+
+def _two_untitled(log, titles_after):
+    """Two windows of one process that both began as "Untitled"."""
+    made = _wayland_effect_resolver(log)
+    windows = [Handled(n, title="Untitled", pid=77) for n in (1, 2)]
+    for window in windows:
+        made._identify(window)
+    for window, title in zip(windows, titles_after, strict=True):
+        window.title = title
+        made._identify(window)
+    return made, windows
+
+
+def test_an_effect_in_one_renamed_window_does_not_name_a_click_in_another():
+    log = FakeEffectLog(
+        [_effect("Row", "list item", 1000.5, toplevel="Beta", selectable=True)]
+    )
+    made, (alpha, beta) = _two_untitled(log, ("Alpha", "Beta"))
+    for window, named in ((alpha, None), (beta, "Row")):
+        for when in (1000.4, 1000.45):
+            found = made._effect_element_in(made._describe(window), when)
+            assert getattr(found, "name", None) == named
+            # And after the recording, when only the press says which it was.
+            final = made.attribute_effect_final(when, "Untitled", pid=77)
+            assert getattr(final, "name", None) == named
+    assert not made._pressed_in
+
+
+def test_a_title_two_windows_share_is_not_widened_to_either_ones_names():
+    made, _ = _two_untitled(FakeEffectLog(), ("Alpha", "Beta"))
+    assert made._every_title("Untitled", 77, None) == "Untitled"
+
+
+def test_importing_the_cli_does_not_import_pyguitest():
+    import subprocess
+    import sys
+
+    code = "import sys, pyguitest_recorder.cli; print('pyguitest' in sys.modules)"
+    ran = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert ran.stdout.strip() == "False"
